@@ -34,6 +34,7 @@ from .agents import (
     BUBBLE_MIN_VERSION,
     BUBBLE_REPO,
     KIRO_BUBBLE_MIN_VERSION,
+    AuthoringProfile,
     BuildCacheWait,
     _agy_keyring_token,
     _agy_source_auth_dir,
@@ -48,6 +49,8 @@ from .agents import (
     ensure_fork_proxy_current,
     installed_bubble_version,
     isolate_home,
+    pi_executable,
+    pin_pi_installation,
     resolve_authoring_profile,
     run_in_bubble,
     tauceti_cache_unreachable_reason,
@@ -96,6 +99,8 @@ from .constants import (
     EX_NOPROGRESS,
     EXPLICIT_TASKS,
     OPENROUTER_MODELS,
+    PI_TASKS,
+    PI_THINKING_LEVELS,
     PR_TASKS,
     TAUCETI,
     WORK_TASKS,
@@ -218,6 +223,7 @@ environment (each flag overrides its matching variable; full reference linked be
   TAUCETI_PACE_CLAUDE / _CODEX   pacing curve for one provider's windows (default = TAUCETI_PACE)
   TAUCETI_AUTHORING_CODEX_MODEL / _EFFORT   exact Codex authoring profile
   TAUCETI_AUTHORING_CLAUDE_MODEL / _EFFORT exact Claude authoring profile
+  TAUCETI_AUTHORING_PI_PROVIDER / _MODEL / _EFFORT  host Pi authoring profile
   TAUCETI_STREAM=1       same as --stream
   TAUCETI_AUTO_REFRESH=1 same as --auto-refresh (renew an expired Claude token; see --auto-refresh)
   TAUCETI_CODEX_AUTO_REFRESH=1  renew an expired Codex token (only if nothing else uses auth.json; docs/quota.md)
@@ -302,13 +308,19 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "--agent",
-        choices=AGENTS,
+        choices=[*AGENTS, "pi"],
         default=None,
         help="which agent to run: auto (Codex preferred, Opus fallback), codex, claude, "
         "agy (Antigravity CLI, exact model, subscription-paced, explicit-only), "
-        "kiro (exact model, subscription credits), or deepseek/minimax (pay-per-token "
-        "OpenRouter). Kiro/OpenRouter are unpaced; agy/Kiro/OpenRouter are explicit-only "
+        "kiro (exact model, subscription credits), deepseek/minimax (pay-per-token "
+        "OpenRouter), or pi (host only, requires --only). Kiro/OpenRouter/Pi are unpaced; "
+        "agy/Kiro/OpenRouter/Pi are explicit-only "
         "(default: $TAUCETI_AGENT or auto)",
+    )
+    p.add_argument(
+        "--provider",
+        metavar="PROVIDER",
+        help="Pi inference provider (required for --agent pi, or set TAUCETI_AUTHORING_PI_PROVIDER)",
     )
     p.add_argument(
         "--account",
@@ -323,13 +335,15 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         "--author-model",
         default=None,
         metavar="MODEL",
-        help="exact authoring model for an explicit --agent; overrides the provider-specific environment default",
+        help="exact authoring model for an explicit --agent; overrides the provider-specific environment default. "
+        "Pi requires this flag or TAUCETI_AUTHORING_PI_MODEL",
     )
     p.add_argument(
         "--author-effort",
         default=None,
         metavar="EFFORT",
-        help="authoring reasoning effort for an explicit --agent; overrides the provider-specific environment default",
+        help="authoring reasoning effort for an explicit --agent; overrides the provider-specific environment default. "
+        f"For Pi: {', '.join(PI_THINKING_LEVELS)} (default: high)",
     )
     p.add_argument(
         "--resolved-author-fallback-model",
@@ -702,6 +716,28 @@ def resolve_review_throttle(cli_value: int | None, env: str, flag: str) -> int:
 
 def resolve_agent(args) -> str:
     return getattr(args, "agent", None) or os.environ.get("TAUCETI_AGENT") or "auto"
+
+
+def _pi_work_profile(args, agent: str, only: list[str]) -> AuthoringProfile | None:
+    provider = getattr(args, "provider", None)
+    if agent != "pi":
+        if provider is not None:
+            raise Die("--provider requires --agent pi")
+        return None
+    if getattr(args, "bubble", False):
+        raise Die("--agent pi requires host mode and cannot be used with --bubble")
+    if not parse_only(getattr(args, "only", [])) or not only:
+        raise Die("--agent pi requires an explicit nonempty --only task selection")
+    if unsupported := set(only) - PI_TASKS:
+        raise Die(
+            f"--agent pi does not support {', '.join(sorted(unsupported))}; choose from {', '.join(sorted(PI_TASKS))}"
+        )
+    return resolve_authoring_profile(
+        agent,
+        cli_provider=provider,
+        cli_model=getattr(args, "author_model", None),
+        cli_effort=getattr(args, "author_effort", None),
+    )
 
 
 def resolve_source(args, only: list[str]) -> str | None:
@@ -1079,6 +1115,10 @@ def main(argv: list[str] | None = None) -> int:
         # The package skipped the project bootstrap for `doctor --host` (cli_flags.py); nothing else
         # may run without it.
         raise Die("the project configuration was not loaded for this command; this is a bug in cli_flags.py")
+    if cmd in ("work", "_round"):
+        agent = resolve_agent(args)
+        only = resolve_tasks(args.only, args.skip)
+        args.pi_profile = _pi_work_profile(args, agent, only)
     if cmd == "_relink-between-rounds":
         from .background_relink import main as relink_between_rounds
 
@@ -1234,10 +1274,8 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "cost-model":
         return cmd_cost_model(args)
     if cmd in ("work", "_round"):
-        only = resolve_tasks(getattr(args, "only", []), getattr(args, "skip", []))
         prs = resolve_pr_targets(getattr(args, "pr", []))
         raise_on_untargetable_tasks(prs, only)
-        agent = resolve_agent(args)
         # --account names a CODEX account, so the round must be committed to Codex before it starts.
         # Under `auto` the pacer may legitimately land on Claude, and there is no honest answer then:
         # silently ignoring the flag would spend on an account the operator did not authorise, and
@@ -1528,6 +1566,7 @@ def apply_all_roadmaps(args) -> None:
 
 
 def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[int, ...] = ()) -> int:
+    pi_profile = getattr(args, "pi_profile", None) or _pi_work_profile(args, agent, only)
     if "security-audit" in only:
         from .security_audit import require_admin
 
@@ -1577,7 +1616,7 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
     author_model = getattr(args, "author_model", None)
     author_effort = getattr(args, "author_effort", None)
     resolved_author_fallback_model = getattr(args, "resolved_author_fallback_model", None)
-    if (author_model or author_effort) and agent == "auto":
+    if (author_model is not None or author_effort is not None) and agent == "auto":
         raise Die("--author-model/--author-effort require an explicit --agent; auto may choose another provider")
     if author_model and agent == "agy":
         # The pacer picks the agy quota group from this; loop children inherit it.
@@ -1735,6 +1774,9 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
     pin_root()
     if problem := claude_usage_configuration_problem(Config.resolve(wid), check_identity=False):
         raise Die(problem)
+    if pi_profile:
+        args.pi_profile = pi_profile
+        pin_pi_installation()
     if wid != "default" or getattr(args, "isolate_home", False):
         isolate_home(wid)
     cfg = Config.resolve(wid)
@@ -1815,8 +1857,8 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
                 fresh=not one_round,
                 **({"already_paced": True} if one_round and getattr(args, "loop_paced", False) else {}),
             )
-        authoring_profile = None
-        if work_model != "auto":
+        authoring_profile = pi_profile
+        if authoring_profile is None and work_model != "auto":
             authoring_profile = resolve_authoring_profile(
                 work_model,
                 cli_model=author_model,
@@ -2025,7 +2067,7 @@ def cmd_host_doctor(args) -> int:
             shared_note + "; required for rounds that need Mathlib (TAUCETI_SHARED_MATHLIB_BUILDS=off blocks them)",
         )
     )
-    rows.append(("pi", _have("pi"), "for --agent deepseek/minimax"))
+    rows.append(("pi", _have("pi"), "for --agent pi (host) or deepseek/minimax"))
     rows.append(("agy", _have("agy"), "for --agent agy"))
     rows.append(("kiro-cli", _have("kiro-cli"), "for --agent kiro"))
     rows.append(("tmux", _have("tmux"), "optional `tauceti workers tmux` log workspace"))
@@ -2133,6 +2175,8 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
                 raise Die(f"security-audit: missing '{t}' on PATH")
         if set(opts.only) == {"security-audit"}:
             return  # Audit-only rounds need no Lake, fork, general agent launcher, or GitHub proxy.
+    if opts.work_model == "pi" and not _have(pi_executable()):
+        raise Die("preflight: --agent pi needs the native Pi CLI on PATH (see https://pi.dev/)")
     for t in ("gh", "git", "uvx"):
         if not _have(t):
             raise Die(f"preflight: missing '{t}' on PATH")

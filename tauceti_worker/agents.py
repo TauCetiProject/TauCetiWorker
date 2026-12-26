@@ -40,6 +40,7 @@ from .constants import (
     EX_CLAIM_COLLISION,
     OPENROUTER_MODELS,
     PI_RUN,
+    PI_THINKING_LEVELS,
     REVIEW,
     REVIEW_HEAD_CHANGED_EXIT,
     ROADMAP,
@@ -81,6 +82,7 @@ class AuthoringProfile:
     model_source: str
     effort_source: str
     fallback_model: str | None = None
+    inference_provider: str | None = None
 
 
 def _validate_kiro_model_pin(model: str, source: str) -> str:
@@ -113,6 +115,7 @@ def resolve_authoring_profile(
     *,
     cli_model: str | None = None,
     cli_effort: str | None = None,
+    cli_provider: str | None = None,
     resolved_fallback_model: str | None = None,
 ) -> AuthoringProfile:
     """Resolve CLI > provider environment > committed default, without user CLI config.
@@ -120,6 +123,20 @@ def resolve_authoring_profile(
     `TAUCETI_CODEX_MODEL` remains a deprecated authoring-only fallback. Reviews
     deliberately use `TAUCETI_REVIEW_CODEX_MODEL` instead.
     """
+
+    inference_provider = None
+    if provider == "pi":
+        inference_provider = (
+            cli_provider if cli_provider is not None else os.environ.get("TAUCETI_AUTHORING_PI_PROVIDER", "")
+        ).strip()
+        if not inference_provider:
+            raise Die("Pi requires a nonempty --provider or TAUCETI_AUTHORING_PI_PROVIDER")
+        if cli_model is not None and not cli_model.strip():
+            raise Die("Pi requires a nonempty --author-model or TAUCETI_AUTHORING_PI_MODEL")
+        if cli_effort is not None and not cli_effort.strip():
+            raise Die("Pi --author-effort must not be empty")
+    elif cli_provider is not None:
+        raise Die("--provider requires --agent pi")
 
     cli_model = cli_model.strip() if cli_model else None
     cli_effort = cli_effort.strip() if cli_effort else None
@@ -157,6 +174,8 @@ def resolve_authoring_profile(
         effort, effort_source = default_effort, "repository default"
 
     if not model:
+        if provider == "pi":
+            raise Die("Pi requires a nonempty --author-model or TAUCETI_AUTHORING_PI_MODEL")
         raise Die(f"authoring model for {provider} must not be empty")
     if provider == "kiro":
         _validate_kiro_model_pin(model, model_source)
@@ -164,6 +183,8 @@ def resolve_authoring_profile(
         _validate_agy_model_pin(model, model_source)
     elif provider == "claude":
         _reject_retired_opus(model, model_source)
+    elif provider == "pi" and effort not in PI_THINKING_LEVELS:
+        raise Die(f"Pi thinking level from {effort_source} must be one of: {', '.join(PI_THINKING_LEVELS)}")
     if effort and not re.fullmatch(r"[A-Za-z0-9._-]+", effort):
         raise Die(f"authoring effort for {provider} contains unsupported characters: {effort!r}")
     fallback_model = None
@@ -175,7 +196,7 @@ def resolve_authoring_profile(
             fallback_model = resolved_fallback_model
         elif model_source == "repository default" and model == AUTHORING_DEFAULTS["codex"][0]:
             fallback_model = CODEX_AUTHORING_FALLBACK_MODEL
-    return AuthoringProfile(provider, model, effort, model_source, effort_source, fallback_model)
+    return AuthoringProfile(provider, model, effort, model_source, effort_source, fallback_model, inference_provider)
 
 
 def _authoring_profile(value: AuthoringProfile | str) -> AuthoringProfile:
@@ -1183,8 +1204,8 @@ PROMPT_ARGV_LIMIT = 64 * 1024
 
 # Providers whose CLI reads the prompt from stdin when the positional prompt is absent (`claude -p`
 # with no prompt argument), `-` (`codex exec -`), or stream-json (`agy --input-format stream-json`).
-# Kiro and the Pi runner only take argv.
-_STDIN_PROMPT_PROVIDERS = frozenset({"claude", "codex", "agy"})
+# Native Pi also accepts a prompt on stdin. Kiro and the legacy Pi wrapper only take argv.
+_STDIN_PROMPT_PROVIDERS = frozenset({"claude", "codex", "agy", "pi"})
 
 
 def prompt_on_stdin(prompt: str, profile: AuthoringProfile | str) -> bool:
@@ -1209,20 +1230,45 @@ def host_agent_launch(prompt: str, profile: AuthoringProfile | str) -> tuple[lis
     return argv, env, stdin_text
 
 
+def pin_pi_installation() -> None:
+    """Capture the operator's Pi paths before HOME or the round's working directory changes."""
+    if "TAUCETI_PI_EXECUTABLE" in os.environ:
+        return  # The round child inherits the paths, including a missing managed Node installation.
+    executable = shutil.which("pi")
+    os.environ["TAUCETI_PI_EXECUTABLE"] = str(Path(executable).absolute()) if executable else ""
+    if config := os.environ.get("PI_CODING_AGENT_DIR"):
+        os.environ["PI_CODING_AGENT_DIR"] = str(Path(config).expanduser().absolute())
+    data_home = Path.home() / ".local/share"
+    data_roots = [data_home]
+    if xdg_data_home := os.environ.get("XDG_DATA_HOME"):
+        data_roots.insert(0, Path(xdg_data_home).expanduser())
+    for root in data_roots:
+        node_bin = (root / "pi-node/current/bin").absolute()
+        node = node_bin / "node"
+        if node.is_file() and os.access(node, os.X_OK):
+            os.environ["TAUCETI_PI_NODE_BIN"] = str(node_bin)
+            break
+
+
+def pi_executable() -> str:
+    return os.environ.get("TAUCETI_PI_EXECUTABLE") or "pi"
+
+
 def host_agent_argv(
     prompt: str, profile: AuthoringProfile | str, *, prompt_on_stdin: bool = False
 ) -> tuple[list[str], dict]:
     """The exact argv + env for the host work agent. HERE is on PATH so the agent
     resolves git-safe-push / gh-safe-pr-create / claim.sh; close_fds=True replaces `9>&-`.
 
-    With ``prompt_on_stdin`` the prompt is left out of argv (Claude), replaced by ``-`` (Codex),
+    With ``prompt_on_stdin`` the prompt is left out of argv (Claude/Pi), replaced by ``-`` (Codex),
     or wrapped as a stream-json message on stdin (Antigravity); see ``host_agent_launch``."""
     from .build_resources import defaults
 
-    path = f"{HERE / 'scripts'}:{os.environ.get('PATH', '')}"
+    wrappers = [str(HERE / "scripts")]
     if tools := os.environ.get("TAUCETI_AGENT_TOOLS"):
-        path = f"{tools}:{path}"  # the queue repair agent's sandboxed toolchain shims come first
-    env = defaults({**os.environ, "PATH": path})
+        wrappers.insert(0, tools)  # the queue repair agent's sandboxed toolchain shims come first
+    original_path = os.environ.get("PATH", "")
+    env = defaults({**os.environ, "PATH": os.pathsep.join([*wrappers, original_path])})
     env = _without_usage_credentials(env)
     env["TAUCETI_VERIFY_PYTHON"] = sys.executable
     env.update(_foreground_shell_env(float(env.get("TAUCETI_ROUND_DEADLINE") or time.time() + 7200)))
@@ -1265,6 +1311,23 @@ def host_agent_argv(
         if profile.effort:
             argv += ["--effort", profile.effort]
         argv += ["--dangerously-skip-permissions"]
+    elif profile.provider == "pi":
+        # Keep the worker's tool wrappers and prefer the runtime selected by the Pi installer.
+        if (node_bin := env.get("TAUCETI_PI_NODE_BIN")) and node_bin not in env["PATH"].split(os.pathsep):
+            env["PATH"] = os.pathsep.join([*wrappers, node_bin, original_path])
+        argv = [
+            pi_executable(),
+            "--mode",
+            "json",
+            "--provider",
+            profile.inference_provider,
+            "--model",
+            profile.model,
+            "--thinking",
+            profile.effort,
+        ]
+        if not prompt_on_stdin:
+            argv += ["--", prompt]
     elif profile.provider in OPENROUTER_MODELS:
         argv = [PI_RUN, "openrouter", profile.model, "--prompt", prompt]
     else:  # claude (Opus); ANTHROPIC_API_KEY unset so it bills the Max plan
@@ -1672,6 +1735,7 @@ def run_agent_proc(
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
+                    encoding="utf-8" if provider == "pi" else None,
                     errors="replace",
                     bufsize=1,
                     pass_fds=lease_fds(env),
@@ -1753,6 +1817,25 @@ def run_agent_proc(
                     # The group is reaped. Also on an exceptional exit, so a killed round is
                     # still abandoned; past the cap this raises RoundAbandoned.
                     storage.conclude(proc.returncode)
+        if provider == "pi":
+            renderer.finish()
+            if rc == 0 and renderer.terminal_failure_final:
+                rc = 1  # Pi can exit successfully after emitting a terminal inference error.
+            if rc != 0 and (
+                not renderer.active
+                or re.search(
+                    r"\b(?:401|403|api key|credentials?|unauthori[sz]ed|(?:unknown|missing) (?:provider|model))\b",
+                    renderer.terminal_failure_text or "",
+                    re.I,
+                )
+            ):
+                write_rendered(
+                    destination,
+                    "[pi setup] Check the selected provider, model and credentials. To reuse your Pi "
+                    'configuration, set PI_CODING_AGENT_DIR="$HOME/.pi/agent" before starting the worker.\n'
+                    '[pi setup] If Node.js is missing, add "$HOME/.local/share/pi-node/current/bin" '
+                    "to PATH before starting the worker or install a working Node.js runtime.\n",
+                )
         from .overlap_support import atomic
 
         telemetry = {
@@ -1779,6 +1862,8 @@ def run_agent_proc(
         return rc
 
     def classify_rendered_failure() -> str | None:
+        if provider == "pi":
+            return None  # Arbitrary Pi providers do not have a verified attempt-refund policy.
         # A refund asserts that the agent never ran. Structured work events are stronger evidence
         # than transcript length, while a final structured provider diagnostic is stronger evidence
         # than Bubble prelude lines. A retry event alone is deliberately not terminal evidence.
@@ -1804,7 +1889,10 @@ def run_agent_proc(
             rc = run_rendered(sys.stdout)
         if rc != 0:
             _LAST_AGENT_FAILURE = classify_rendered_failure()
-            report_failure(f"{label.removeprefix('agent-')} agent exited with status {rc}", code=rc)
+            reason = f"{label.removeprefix('agent-')} agent exited with status {rc}"
+            if provider == "pi" and renderer.terminal_failure_text:
+                reason += f": {renderer.terminal_failure_text}"
+            report_failure(reason, code=rc)
         return rc
     logdir.mkdir(parents=True, exist_ok=True)
     logf = logdir / f"{label}-{time.strftime('%Y%m%d-%H%M%S')}.log"
@@ -1816,6 +1904,8 @@ def run_agent_proc(
         for line in tail:
             print("    " + line)
         summary = next((line.strip() for line in reversed(tail) if line.strip()), "")
+        if provider == "pi" and renderer.terminal_failure_text:
+            summary = renderer.terminal_failure_text
         reason = f"{label.removeprefix('agent-')} agent exited with status {rc}"
         if summary:
             reason += f": {summary}"

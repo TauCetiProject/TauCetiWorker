@@ -12,7 +12,8 @@ list is in `tauceti work -h`. For persistent workers, see
 | `--only TASKS` | Restrict the round to a comma list of `rebase,bump,progress,fix-ci,fix,review,roadmap,lint-repair` (default: the whole cascade). |
 | `--skip TASKS` | Drop a comma list of tasks from the cascade. Combines with `--only` by subtraction. |
 | `--pr N[,N...]` | Work only on these pull requests (comma list or repeated flag; a leading `#` is accepted). A filter over what the round would already have done: it can never make a PR actionable that the survey passed over, and never bypasses branch claims, attempt budgets or a peer's in-progress review. Intersects with `--only`; `progress` and `roadmap` name no existing PR, so a targeted round drops them rather than falling through to unrelated work, and it makes no GitHub writes about PRs you did not name. When none of the named PRs are actionable the round reports why for each one and exits without progress. An empty or unreadable value (`--pr ""`, `--pr ,,`) is an error rather than silently no targeting. |
-| `--agent AGENT` | `auto` (default), `codex`, `claude`, `agy`, `kiro`, `deepseek`, or `minimax`. `agy` is explicit-only and subscription-paced; Kiro and OpenRouter providers are explicit-only and unpaced. |
+| `--agent AGENT` | `auto` (default), `codex`, `claude`, `agy`, `kiro`, `deepseek`, `minimax`, or `pi`. `agy` is explicit-only and subscription-paced. Kiro, OpenRouter and Pi are explicit-only and unpaced. |
+| `--provider PROVIDER` | Pi inference provider. Applies only to `--agent pi`, which requires it via this flag or `TAUCETI_AUTHORING_PI_PROVIDER`. |
 | `--author-model MODEL` | Exact authoring model for an explicit provider (CLI > provider environment > committed default). |
 | `--author-effort EFFORT` | Authoring reasoning effort for an explicit Codex, Claude, or Kiro provider. |
 | `--account EMAIL_OR_ID` | Require the Codex credential to be this account (email, or the workspace UUID `tauceti doctor` prints) and refuse to run otherwise. Checks only; never switches. Needs an explicit `--agent codex`. |
@@ -33,7 +34,7 @@ list is in `tauceti work -h`. For persistent workers, see
 | `--ignore-claims` | Don't avoid targets others have claimed on the intentions board (claim-respect is on by default). |
 | `--no-reactions` | Keep the claim on an author contest off GitHub. A reviewer marks the contesting reply with a 👀 while it re-reviews, so that no second worker starts the same re-review, and also records the claim in a file under `TAUCETI_GITHUB_SHARED_DIR`, which every worker sharing that directory honours whatever its own setting. With this flag the file is the whole claim: workers elsewhere do not see it and may review the contest a second time. Reactions left by other workers are still read and honoured. A 👀 this worker queued for retry before the flag was set is dropped rather than sent. On a Forgejo source the flag changes nothing: no reaction is posted and no local claim is written there, because the source's Git leases keep a second worker off the same review. |
 | `--auto-refresh` | Renew this worker's Claude access token when it expires, instead of reporting Claude unavailable until a human runs `claude` again. Off by default, and only safe when nothing else uses the same credential file — the refresh token is single-use, so the rotation logs out an interactive `claude`, a second refresher, or a copy of the credential elsewhere. Codex has its own opt-in, `TAUCETI_CODEX_AUTO_REFRESH`. See [quota and pacing](quota.md). |
-| `--ignore-quota` | Ignore soft pacing for an explicit `--agent codex\|claude\|agy`; unreadable usage and provider hard limits still stop the round. Kiro and OpenRouter agents do not use the subscription pacer. |
+| `--ignore-quota` | Ignore soft pacing for an explicit `--agent codex\|claude\|agy`; unreadable usage and provider hard limits still stop the round. Kiro, OpenRouter and Pi do not use the subscription pacer. |
 | `--quota-cmd CMD` | External pacer, run as `<cmd> <agent>`: first stdout token = model to run, empty output or nonzero exit = wait. |
 | `--pace T:B[,T:B...]` | Pacing curve as `time%:budget%` points (e.g. `0:10,50:70,90:90`): usage must remain below the interpolated budget; time 0/100 default to 0/100. Default is `60:40`; `0:0,100:100` gives the plain `used% < elapsed%` rule. |
 | `--pace-claude T:B[,T:B...]`, `--pace-codex T:B[,T:B...]`, `--pace-agy T:B[,T:B...]` | Pacing curve for that provider's session and weekly windows only, in the form `--pace` takes. A provider without one follows `--pace`. A provider's own curve, from its flag or its variable, applies whatever `--pace` says; an empty value returns the provider to `--pace`. |
@@ -179,6 +180,40 @@ round instead of invoking Kiro Auto or silently downgrading.
 Reviews use the independent `TAUCETI_REVIEW_KIRO_MODEL` pin, defaulting to the
 same exact Sol ID. Use `KIRO_API_KEY` for headless authentication or
 `kiro-cli login` for a persisted browser login.
+
+## Generic Pi authoring
+
+Select Pi explicitly with `--agent pi` or `TAUCETI_AGENT=pi`. This selection is
+available in `work` and `work --loop`. Automatic selection, the TUI and managed
+worker configurations use their existing agent sets.
+
+The provider and model are required. Pi supports fuzzy model matching, so use
+the exact IDs from your Pi configuration. Each CLI option takes precedence
+over its matching environment variable. Thinking levels are `off`, `minimal`,
+`low`, `medium`, `high`, `xhigh` and `max`. The Worker defaults to `high` and
+passes the level to Pi, which applies the model's limits.
+
+Give a nonempty `--only` with at least one task left after `--skip`. Pi supports
+`roadmap`, `fix`, `fix-ci`, `rebase`, `bump` and `lint-repair`. Pi rejects
+`review`, `progress`, `overlap-scan`, `overlap-fix` and `security-audit` in the
+effective task list. Pi runs on the host with existing host permissions and
+rejects `--bubble`.
+
+Before starting the Worker, export an absolute `PI_CODING_AGENT_DIR` such as
+`"$HOME/.pi/agent"` to reuse existing Pi settings and credentials. When the
+Worker moves `HOME` and the variable is unset, Pi uses configuration in that
+isolated home. The Worker leaves Pi credential setup to the operator. For the
+shell installer, it carries the original home's managed Node.js directory
+into Pi's PATH. If your installer needs an explicit PATH entry, run
+`export PATH="$HOME/.local/share/pi-node/current/bin:$PATH"` before starting
+the Worker.
+
+Use `--stream` to follow Pi's text, tool results, and retry status live. The
+same readable transcript goes to the round log by default. Completed
+assistant messages show visible thinking in full up to 200 Unicode characters.
+Longer thinking shows the first and last 90 characters with an ellipsis.
+Reported token usage comes from completed assistant responses. Generic Pi has no subscription
+quota pacing or monetary cost accounting. GitHub pacing still applies.
 
 ## Credit usage
 
@@ -509,6 +544,8 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_KIRO_HOME` / `TAUCETI_KIRO_DATA_DIR` | per-worker when isolated | Internal redirects for Kiro settings and its platform-native browser-auth SQLite store. |
 | `TAUCETI_KIRO_BURN_RATE` / `TAUCETI_OPENROUTER_BURN_RATE` | _(unset)_ | Observability-only default burn rates for `tauceti usage`; never used by the loop pacer. |
 | `PI_RUN` | `~/.claude/skills/pi/scripts/run.sh` | The `pi` runner for OpenRouter agents on the host. |
+| `TAUCETI_AUTHORING_PI_PROVIDER` / `TAUCETI_AUTHORING_PI_MODEL` / `TAUCETI_AUTHORING_PI_EFFORT` | required / required / `high` | Profile for `work --agent pi`. CLI overrides are `--provider`, `--author-model` and `--author-effort`. |
+| `PI_CODING_AGENT_DIR` | Pi's `$HOME/.pi/agent` | Absolute Pi configuration directory to use across Worker home isolation. |
 | `TAUCETI_BUBBLE` | `bubble` (else `uvx` for dry-run probes only) | Override the Bubble executable. |
 | `TAUCETI_BUBBLE_HOME` | per-worker cache dir | Override the private bubble home. |
 | `TAUCETI_REVIEW_ENGINE_DIR` | — | Use a local `tauceti-review` checkout instead of fetching the engine. |
