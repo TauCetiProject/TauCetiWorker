@@ -1466,6 +1466,50 @@ class Storage(unittest.TestCase):
         self.assertEqual(result["inventory"]["mode"], "estimated")
         self.assertTrue(leased.exists(), "only a full inventory holds the sweep urgent for the cap")
 
+    def test_an_evicted_objects_sidecar_counts_as_freed(self):
+        from tauceti_worker import canonical_store
+
+        directory = canonical_store.store(self.pool)
+        for name in ("a" * 16 + ".olean", "b" * 16 + ".olean"):
+            self.canonical_object(name)
+            meta = canonical_store.sidecar(directory, name)
+            meta.parent.mkdir(parents=True, exist_ok=True)
+            meta.write_bytes(b"m" * 64 * 1024)
+        sizes = {
+            name: (directory / "objects" / name).stat().st_blocks * 512
+            + canonical_store.sidecar(directory, name).stat().st_blocks * 512
+            for name in ("a" * 16 + ".olean", "b" * 16 + ".olean")
+        }
+        freed = canonical_store.release(self.pool, "a" * 16 + ".olean", canonical_store.Guard(opened=()))
+        self.assertEqual(freed, sizes["a" * 16 + ".olean"])  # the bundle path's cap accounting
+        report = {}
+        freed = canonical_store.sweep(
+            self.pool, report, now=time.time(), lifetime=retention.LIFETIME, remove=retention.remove
+        )
+        self.assertEqual(freed, sizes["b" * 16 + ".olean"])  # the sweep's
+        self.assertEqual(report["evicted_objects"], 1)
+
+    def test_a_sweep_reads_the_leases_again_once_urgency_ends(self):
+        from tauceti_worker import canonical_store
+
+        directory = canonical_store.store(self.pool)
+        objects = [self.canonical_object(c * 16 + ".olean") for c in "abcd"]
+        (directory / "uses").mkdir(parents=True, exist_ok=True)
+        lease = directory / "uses" / "checkout.list"
+        lease.write_text("")
+        answers = [False, True, False]  # not urgent; under the floor after one eviction; back over it
+
+        def pressure(freed):
+            answer = answers.pop(0) if answers else False
+            if answer:
+                lease.write_text("".join(path.name + "\n" for path in objects))  # a relink meanwhile
+            return answer
+
+        canonical_store.sweep(
+            self.pool, {}, now=time.time(), lifetime=retention.LIFETIME, remove=retention.remove, pressure=pressure
+        )
+        self.assertEqual(sum(path.exists() for path in objects), 2, "the relink's lease protects the rest")
+
     def test_the_canonical_sweep_stops_evicting_leased_objects_once_back_over_the_floor(self):
         from tauceti_worker import canonical_store
 

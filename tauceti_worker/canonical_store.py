@@ -89,6 +89,17 @@ def sidecar(directory, name):
     return directory / "meta" / name[:2] / (name + ".json")
 
 
+def drop_sidecar(directory, name):
+    """Remove an evicted object's sidecar; returns the bytes that freed, for the collector's cap."""
+    path = sidecar(directory, name)
+    try:
+        info = path.lstat()
+        path.unlink()
+    except FileNotFoundError:
+        return 0
+    return info.st_blocks * 512 if info.st_nlink == 1 else 0
+
+
 @contextlib.contextmanager
 def object_lock(directory, name, *, exclusive=False, blocking=True, deadline=None):
     """The object's shard lock. With a monotonic `deadline`, poll until then, then raise TimeoutError."""
@@ -1334,7 +1345,7 @@ def release(pool, name, guard, *, dry=False):
                 for alias in aliases:
                     guard.unlink(alias, info, recent_ok=True)
                 if directory / "objects" / name in aliases:
-                    sidecar(directory, name).unlink(missing_ok=True)  # Our metadata for the evicted name.
+                    freed += drop_sidecar(directory, name)  # Our metadata for the evicted name.
             freed += info.st_blocks * 512
     return freed
 
@@ -1598,7 +1609,9 @@ def sweep(
                 continue
             if pressure is not None and (freed != judged or time.monotonic() - judged_at >= PRESSURE_CHECK_SECONDS):
                 judged, judged_at = freed, time.monotonic()
-                urgent = pressure(freed)
+                was_urgent, urgent = urgent, pressure(freed)
+                if was_urgent and not urgent:
+                    leased = None  # read the leases again: relinks may have recorded more meanwhile
             if not urgent:
                 if leased is None:
                     leased = set()
@@ -1622,7 +1635,7 @@ def sweep(
                     freed += info.st_blocks * 512
                     continue
                 unlinked = [guard.unlink(alias, info, recent_ok=True) for alias in aliases]
-                sidecar(directory, name).unlink(missing_ok=True)  # Our metadata for the evicted name.
+                freed += drop_sidecar(directory, name)  # Our metadata for the evicted name.
                 freed += info.st_blocks * 512
                 if all(unlinked):
                     report["evicted_objects"] = report.get("evicted_objects", 0) + 1
