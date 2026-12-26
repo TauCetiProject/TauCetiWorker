@@ -516,14 +516,12 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
             + ", ".join(f"{name} open-PR count unavailable" for name, n in sorted(account.items()) if n is None)
         )
     blocked = None
+    from .work_units import shared_mathlib_refusal
+
+    # Authoring needs shared Mathlib: a worker its policy refuses goes on to the fallbacks below.
+    authoring = want(opts.only, "roadmap") and not opts.prs and not shared_mathlib_refusal()
     for name, worker, result in executable:
-        if (
-            name == destination
-            and name not in execution_failed
-            and complete
-            and want(opts.only, "roadmap")
-            and not opts.prs
-        ):
+        if name == destination and name not in execution_failed and complete and authoring:
             if not counts_known or authored >= result.max_open_prs:
                 blocked = authoring_wait(authored, result.max_open_prs, complete=counts_known)
                 continue
