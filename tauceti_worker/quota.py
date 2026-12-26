@@ -30,7 +30,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import oauth as credential_refresh
-from .config import Config, log
+from .config import Config, NoProgress, log
 from .constants import AGY_CMD, ALLOWED_TASKS, AUTHORING_DEFAULTS, POLL, SANDBOX_DEFAULT
 from .github import GitHubError
 
@@ -1398,7 +1398,7 @@ def _mirror_creds_file(
     tok_key: str,
     rt_key: str,
     rt_placeholder: str | None = None,
-) -> None:
+) -> dict | None:
     """Copy src -> dst WITHOUT the operator's real refresh token, whenever src's access token differs from
     the copy we hold (or that copy still carries a real refresh token to strip). src is the operator's
     single-writer live credential file and is authoritative — including across an account switch, where the
@@ -1416,18 +1416,24 @@ def _mirror_creds_file(
     written with this constant value instead — codex-cli >=0.139 refuses to parse an auth.json that lacks
     `refresh_token`, but with a valid (frequently re-mirrored) access token it never reads or rotates it,
     so a placeholder satisfies the parser while keeping the guarantee that the worker holds no real refresh
-    token. (Verified: codex runs read-only `exec` with a bogus refresh_token and leaves it untouched.)"""
-    sd = _read_json_file(src)
+    token. (Verified: codex runs read-only `exec` with a bogus refresh_token and leaves it untouched.)
+
+    Returns the source credential this call mirrored from (whether or not it had to write), or None when
+    the source was unusable and the copy was left as it was."""
+    sd = _as_dict(_read_json_file(src))
     if not sd:
-        return  # source unreadable this cycle — keep what we have
-    sblk = sd.get(block_key) or {}
+        return None  # source unreadable this cycle — keep what we have
+    sblk = _as_dict(sd.get(block_key))
     stok = sblk.get(tok_key)
-    if not stok:
-        return  # no usable source access token — nothing to mirror
-    dd = _read_json_file(dst) or {}
-    dblk = dd.get(block_key) or {}
-    if dblk.get(tok_key) == stok and dblk.get(rt_key) == rt_placeholder:
-        return  # access token current AND refresh field already normalized
+    if not _str_or_none(stok):
+        return None  # no usable source access token — nothing to mirror
+    dd = _as_dict(_read_json_file(dst))
+    dblk = _as_dict(dd.get(block_key))
+    if rt_placeholder is not None:
+        if _codex_mirror_matches(sd, dd):
+            return sd  # same login, access token current, refresh field already normalized
+    elif dblk.get(tok_key) == stok and dblk.get(rt_key) is None:
+        return sd  # access token current AND refresh field already normalized
     # else: a changed access token (a same-account refresh OR a switch to a different account), or a real
     # refresh token still present (e.g. the once-only isolate_home seed copied the full creds) — re-write,
     # replacing the refresh token with the placeholder (or omitting). src is authoritative; we do not second-
@@ -1444,6 +1450,106 @@ def _mirror_creds_file(
         _write_json_atomic(dst, out)
     except OSError:
         pass  # best-effort; a failed mirror just keeps the prior copy
+    return sd
+
+
+_CODEX_IDENTITY_TOKENS = ("access_token", "account_id", "id_token")
+_CODEX_IDENTITY_FIELDS = ("auth_mode", "OPENAI_API_KEY")
+
+
+def _codex_mirror_matches(source: dict, mirror: dict) -> bool:
+    """Whether `mirror` is the mirrored form of `source`: the same login and access token, with the
+    refresh token replaced by the placeholder. Comparing the access token alone would treat a copy as
+    current when the source kept the token but changed the login around it."""
+    src_tokens, dst_tokens = _as_dict(source.get("tokens")), _as_dict(mirror.get("tokens"))
+    return (
+        dst_tokens.get("refresh_token") == CODEX_RT_PLACEHOLDER
+        and all(src_tokens.get(k) == dst_tokens.get(k) for k in _CODEX_IDENTITY_TOKENS)
+        and all(source.get(k) == mirror.get(k) for k in _CODEX_IDENTITY_FIELDS)
+    )
+
+
+def _mirror_codex_creds(home: Path) -> dict | None:
+    src_codex = _read_marker(codex_dir(home) / ".tauceti-creds-source")
+    if not src_codex:  # absent on homes seeded before this marker existed
+        return None
+    return _mirror_creds_file(
+        Path(src_codex) / "auth.json",
+        codex_dir(home) / "auth.json",
+        block_key="tokens",
+        tok_key="access_token",
+        rt_key="refresh_token",
+        rt_placeholder=CODEX_RT_PLACEHOLDER,
+    )
+
+
+def codex_mirror_current(home: Path, *, mirror: bool = True, attempts: int = 3) -> bool:
+    """Mirror an isolated worker's Codex copy from its source, and say whether the copy may be used.
+
+    mirror_creds() deliberately keeps the copy when the source is missing or unreadable, so a torn
+    read never blanks a good credential. Keeping the file is right; running on it is not: once the
+    operator has logged out or removed that login, the copy is a credential nobody still holds, and
+    nothing would stop the worker spending it. So agents may launch on the copy only while the source
+    holds a usable access token and the copy is the mirror of it.
+
+    The copy is compared with the source this call just mirrored from, never a second read, so a
+    rotation landing between the two cannot refuse a copy that was current a moment ago. A source
+    caught mid-write, or a mirror that could not be written, is retried briefly before refusing.
+    `mirror=False` compares without writing, for reads that must not touch credential files. An
+    API-key login is not mirrored, so its seeded copy is usable while the source holds the same key.
+
+    True for a worker that is not isolated (no marker, outside an isolated data home): it reads the
+    operator's live login directly, so there is no copy to go stale."""
+    directory = codex_dir(home)
+    marker = directory / ".tauceti-creds-source"
+    if not os.path.lexists(marker):
+        data_home = os.environ.get("TAUCETI_DATA_HOME")
+        return not data_home or directory != Path(data_home) / ".codex"
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(0.2)
+        source = _mirror_codex_creds(home) if mirror else None
+        copy = _as_dict(_read_json_file(directory / "auth.json"))
+        if source is None:
+            # Not mirrored (an API-key login, which mirroring does not follow, or a cache-only read):
+            # compare with the source as it stands.
+            recorded = _read_marker(marker)
+            source = _as_dict(_read_json_file(Path(recorded) / "auth.json")) if recorded else {}
+            if _str_or_none(source.get("OPENAI_API_KEY")) and not _as_dict(source.get("tokens")).get("access_token"):
+                if all(source.get(k) == copy.get(k) for k in _CODEX_IDENTITY_FIELDS):
+                    return True  # the seeded API key is still the source's key
+                continue
+            if mirror or not _str_or_none(_as_dict(source.get("tokens")).get("access_token")):
+                continue
+        if _codex_mirror_matches(source, copy):
+            return True
+    return False
+
+
+def require_codex_mirror(models: str | None, cfg) -> None:
+    """Refuse to launch Codex on an isolated copy whose source login is gone or has changed beyond
+    what mirroring could follow. The pacer checks this when it selects a provider; this is the same
+    check at launch, for paths that do not consult the pacer (--quota-cmd, reviews, resumed turns) and
+    for a login removed between selection and launch. `models` is a model or a comma-separated list."""
+    if "codex" not in (part.strip() for part in (models or "").split(",")):
+        return
+    home = getattr(cfg, "home", None)
+    if home is None:
+        if not os.environ.get("TAUCETI_DATA_HOME"):
+            return  # not a worker process; nothing was isolated
+        home = Path.home()
+    if not codex_mirror_current(home):
+        source = _read_marker(codex_dir(home) / ".tauceti-creds-source")
+        fix = (
+            f"sign in there again (CODEX_HOME={shlex.quote(source)} codex login), or check that the worker can "
+            f"update {codex_dir(home) / 'auth.json'}"
+            if source
+            else "start this worker with a fresh --worker-id"
+        )
+        raise NoProgress(
+            "this worker's isolated Codex login could not be confirmed against the login it was copied from "
+            f"{'(' + source + ') ' if source else ''}; {fix}"
+        )
 
 
 def mirror_creds(cfg: Config) -> None:
@@ -1474,16 +1580,7 @@ def mirror_creds(cfg: Config) -> None:
                 tok_key="accessToken",
                 rt_key="refreshToken",
             )
-    src_codex = _read_marker(codex_dir(cfg.home) / ".tauceti-creds-source")
-    if src_codex:  # absent on homes seeded before this marker existed
-        _mirror_creds_file(
-            Path(src_codex) / "auth.json",
-            codex_dir(cfg.home) / "auth.json",
-            block_key="tokens",
-            tok_key="access_token",
-            rt_key="refresh_token",
-            rt_placeholder=CODEX_RT_PLACEHOLDER,
-        )
+    _mirror_codex_creds(cfg.home)
     iso_agy = cfg.home / ".gemini" / "antigravity-cli"
     src_agy = _read_marker(iso_agy / ".tauceti-creds-source")
     if src_agy:
@@ -2449,6 +2546,14 @@ class Quota:
                 + "\n\n"
                 + switch_with("Otherwise, re-authenticate:")
             )
+        if not codex_mirror_current(self.cfg.home):
+            # The copy may still name the requested account, but its source is gone or no longer the
+            # same login, so passing here would certify a credential the operator no longer holds.
+            return switch_with(
+                f"--account {requested} cannot be confirmed: this worker's Codex login is a copy of "
+                f"{src}/auth.json, which no longer holds a usable login matching the copy. Sign in there again:",
+                logout=False,
+            )
         if acct.matches(requested):
             return None
         return (
@@ -2501,6 +2606,14 @@ class Quota:
         self._wait_identities = getattr(self, "_wait_identities", {}) | {"codex": auth}
         if not auth:
             return Provider("codex", False, None, error="no ~/.codex/auth.json")
+        # Cache-only reads must not write the copy; mirror_creds above already did when allowed.
+        if not codex_mirror_current(self.cfg.home, mirror=not getattr(self, "_cache_only", False)):
+            return Provider(
+                "codex",
+                False,
+                None,
+                error=f"isolated Codex login no longer matches a usable login at {self._codex_creds_source()}",
+            )
         # Prefer the stable account id so a same-account token refresh keeps the cache; fall back to the
         # token itself when no id is available.
         fp = self._codex_account_id(auth) or self._fingerprint((auth.get("tokens") or {}).get("access_token"))

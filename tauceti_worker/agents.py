@@ -10,6 +10,7 @@ import functools
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -56,12 +57,14 @@ from .quota import (
     _claude_keychain_creds_interactive,
     _codex_store_setting,
     _read_json_file,
+    _read_marker,
     _safe_exists,
     _write_json_atomic,
     claude_dir,
     claude_usage_credentials,
     codex_dir,
     mirror_creds,
+    require_codex_mirror,
 )
 from .review_diagnostics import failure_summary
 from .runtime_status import report_failure
@@ -1659,6 +1662,7 @@ def run_agent_proc(
         from .fleet_capacity import check_launch_admission
 
         check_launch_admission()
+        require_codex_mirror(provider, quota_cfg)
         from .shared_mathlib import lease_fds
 
         stack = contextlib.ExitStack()
@@ -3720,6 +3724,7 @@ def run_in_bubble(
     # That re-mirror is the LAST thing to touch the credential before bubble seeds the container, so it
     # can hand the container an account rotated in since the round's earlier --account checks. Re-check
     # against what bubble is about to receive; this is the final gate before the container spends.
+    require_codex_mirror(cred_model, cfg)
     account = getattr(opts, "account", None)
     if account and cred_model == "codex":
         problem = Quota(cfg).codex_account_problem(account)
@@ -4425,7 +4430,23 @@ def _discard_generated(iso_claude: Path) -> None:
         pass
 
 
-def isolate_home(wid: str) -> Path:
+def _codex_source_matches(marker: Path, requested: Path) -> bool:
+    """Whether a worker home's Codex copy was seeded from `requested`, the login this start selects.
+    True when nothing has been recorded yet (a first start, or a home from before the marker)."""
+    if not os.path.lexists(marker):
+        return True
+    recorded = _read_marker(marker)
+    if not recorded:
+        return False
+    if recorded == str(requested):
+        return True
+    try:
+        return Path(recorded).samefile(requested)
+    except OSError:
+        return False
+
+
+def isolate_home(wid: str, *, agent: str = "auto") -> Path:
     """Give this worker its OWN $HOME so its credentials can't race other workers or the operator (Codex
     review / the --isolate-home flag). Gives the config dir its own agent-facing surface rather than
     the operator's (seed_worker_claude_config) and symlinks the worker's own tooling from the real
@@ -4485,6 +4506,32 @@ def isolate_home(wid: str) -> Path:
             os.environ["TAUCETI_KIRO_XDG_DATA_HOME"] = str(iso_kiro_data.parent)
         return home
     real = Path(os.environ.get("HOME", os.path.expanduser("~")))
+    # Honour an operator-supplied $CODEX_HOME, exactly as real_claude honours $CLAUDE_CONFIG_DIR
+    # below. Reading the literal <home>/.codex would seed the isolated dir from a directory the
+    # operator may not be using, and since we then repoint $CODEX_HOME at our own copy, the worker
+    # would end up authenticated nowhere. Must be captured BEFORE the repoint below.
+    real_codex = codex_dir(real)
+    # A reused worker id keeps the Codex copy it was first seeded from, and mirror_creds() follows
+    # only that source. Started now from a different Codex login (another $CODEX_HOME under the same
+    # OS account), the worker would spend the earlier login, which may belong to someone else and may
+    # even have been removed from its source. Refuse before changing anything, for every agent that
+    # can choose Codex; other agents never read this copy, so they only skip re-seeding it.
+    codex_marker = iso_codex / ".tauceti-creds-source"
+    codex_source_ok = _codex_source_matches(codex_marker, real_codex)
+    if not codex_source_ok:
+        recorded = _read_marker(codex_marker)
+        from_where = f"from {recorded}" if recorded else "from a source its marker no longer names"
+        if agent in ("auto", "codex"):
+            keep = f"Start it with CODEX_HOME={shlex.quote(recorded)} to keep that login, or use" if recorded else "Use"
+            raise Die(
+                f"worker '{wid}' holds a Codex login copied {from_where}, not from {real_codex}, the login "
+                f"this start selects. {keep} a fresh --worker-id for this one. To move this worker to the "
+                f"new login, delete auth.json and .tauceti-creds-source in {iso_codex}; its other data is kept."
+            )
+        log(
+            f"WARNING: worker '{wid}' keeps Codex creds first copied {from_where} (not {real_codex}); "
+            "use a fresh --worker-id to switch accounts."
+        )
     configured_agy = (os.environ.get("TAUCETI_AGY_HOME") or "").strip()
     real_agy = _agy_auth_dir(Path(configured_agy) if configured_agy else real)
     real_claude = claude_dir(real)  # honors the operator's $CLAUDE_CONFIG_DIR before we repoint it
@@ -4542,23 +4589,18 @@ def isolate_home(wid: str) -> Path:
             )
     else:
         marker.write_text(str(real_claude))
-    # Honour an operator-supplied $CODEX_HOME, exactly as real_claude honours $CLAUDE_CONFIG_DIR
-    # above. Reading the literal <home>/.codex would seed the isolated dir from a directory the
-    # operator may not be using, and since we then repoint $CODEX_HOME at our own copy, the worker
-    # would end up authenticated nowhere. Must be captured BEFORE the repoint below.
-    real_codex = codex_dir(real)
-    src, dst = real_codex / "auth.json", iso_codex / "auth.json"
-    if _safe_exists(src) and not dst.exists():
-        shutil.copy2(src, dst)
-    # Record the real ~/.codex so mirror_creds() can re-mirror the codex token too (the Claude marker only
-    # names the Claude source). Written unconditionally so homes seeded before this marker existed get it
-    # backfilled on their next isolate_home() run.
-    codex_marker = iso_codex / ".tauceti-creds-source"
-    if not codex_marker.exists():
-        try:
-            codex_marker.write_text(str(real_codex))
-        except OSError:
-            pass
+    if codex_source_ok:
+        src, dst = real_codex / "auth.json", iso_codex / "auth.json"
+        if _safe_exists(src) and not dst.exists():
+            shutil.copy2(src, dst)
+        # Record the real ~/.codex so mirror_creds() can re-mirror the codex token too (the Claude marker
+        # only names the Claude source). Written unconditionally so homes seeded before this marker existed
+        # get it backfilled on their next isolate_home() run.
+        if not codex_marker.exists():
+            try:
+                codex_marker.write_text(str(real_codex))
+            except OSError:
+                pass
     # Kiro's browser login is a SQLite database outside KIRO_HOME. Give each
     # worker a consistent snapshot, but do not let an absent or malformed Kiro
     # login break a worker that may only use Codex or Claude.
