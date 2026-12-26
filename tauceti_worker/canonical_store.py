@@ -1529,11 +1529,13 @@ def sweep(
     deadline=None,
     stop=None,
     housekeeping=True,
+    pressure=None,
 ):
     """Evict canonical objects only their own pool names link to, under the exclusive object lock.
 
     Link counts are evidence, not a refcount: a checkout or private store that links an object
-    keeps it alive. Names a checkout recorded at a recent relink are kept unless under pressure.
+    keeps it alive. Names a checkout recorded at a recent relink are kept unless under pressure:
+    ``urgent`` at the start, then ``pressure(freed)`` (bytes freed so far) after each eviction.
     ``stop()`` turning true ends the sweep like its deadline; ``report["evicted_objects"]`` counts
     the objects it evicted. ``housekeeping=False`` leaves expired leases and orphaned sidecars to
     the collector: their unlocked deletion can race a relink renewing them.
@@ -1550,7 +1552,7 @@ def sweep(
     if not objects.is_dir():
         return 0
     leased = None
-    freed = 0
+    freed = judged = 0
     # Open descriptors add no link: protect every inode the collector saw open.
     guard = Guard(opened=opened)
     refused = rejected(pool)
@@ -1587,6 +1589,9 @@ def sweep(
                     aliases.append(old)
             if info.st_nlink > len(aliases):
                 continue
+            if pressure is not None and freed != judged:
+                judged = freed
+                urgent = pressure(freed)
             if not urgent:
                 if leased is None:
                     leased = set()

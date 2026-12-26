@@ -797,15 +797,20 @@ for a host, `0` turns it off; the default never exceeds 15% of a small disk). Be
 collection is urgent, a running collection turns urgent as soon as free space falls below it, and
 urgent collection stops once free space is back above the floor (or above the fixed 60 GiB stop
 reserve or the start reserve, where either is higher); with the floor turned off it stops at the
-stop reserve as before. Urgent collection keeps the pool's working set: the entries reused within 6
-hours (`WORKING_SET`) of its most recent reuse, or, while that reuse is under an hour old (a
-hydration may be under way), of the reuse before it. Deleting that set frees space only until the
-next round downloads it again (chungus2, ref 571: about 58 GiB). It goes, oldest first, only for
-the size cap, for entries past the 72-hour expiry, or when free space is critically short: below 20
-GiB, or while admission's critical latch is set, until free space is back over the 40 GiB
-low-water mark at which the latch releases. The cleanup report counts the entries kept for it
-(`working_set_kept`) and the young entries skipped because a link outside the pool holds all of
-their data, so deleting them would free nothing (`linked_outside_pool`). The
+stop reserve as before. Urgent collection keeps the pool's working set: the entries reused since 6
+hours (`WORKING_SET`) before the last hydration that completed began, or before a hydration still
+under way began, if earlier. Each hydration records itself under the pool's `hydrations/` while it
+runs and in `hydrated.json` once complete; without that record (an older runtime) the window counts
+from the most recent reuse, or from the one before it while that is under an hour old. Deleting the
+working set frees space only until the next round downloads it again (chungus2, ref 571: about 58
+GiB). It goes, oldest first, only for the size cap as a full inventory in the same run measured it,
+for entries past the 72-hour expiry, or when free space is critically short: below 20 GiB, or while
+admission's critical latch is set, until free space is back over the 40 GiB low-water mark at which
+the latch releases. The canonical sweep that follows rechecks free space and the cap after each
+eviction, and stops evicting objects a checkout recently recorded once urgent collection would
+stop. The cleanup report counts the entries kept for the working set (`working_set_kept`) and the
+young entries skipped because other names link all of their data, so deleting them alone would
+free nothing (`no_reclaimable_payload`). The
 collector runs hourly, while rounds keep storing builds in between (on a shared 3.5 TiB host the
 pool grew by 20 to 30 GiB per hour), so the places where builds enter the pool check the floor too:
 preparation that expanded CI archives and a round-end relink that published objects only ask the
