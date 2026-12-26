@@ -811,7 +811,11 @@ working set frees space only until the next round downloads it again (chungus2, 
 GiB). It goes, oldest first, only for the size cap as a full inventory in the same run measured it,
 for entries past the 72-hour expiry, or when free space is critically short: below 20 GiB, or while
 admission's critical latch is set, until free space is back over the 40 GiB low-water mark at which
-the latch releases. The canonical sweep that follows rechecks free space and the cap after each
+the latch releases. If space turns critically short after the working set was skipped, the same
+run goes back over the entries it kept, oldest first, until free space is back over 40 GiB
+(`working_set_second_pass`). Where keeping the working set is all that holds ordinary pressure
+(`pressure_held_by_working_set`), the canonical sweep keeps leases and no worker is asked for its
+private cache. The canonical sweep that follows rechecks free space and the cap after each
 eviction and every 5 s, counting expired leases and helper files removed (the cap only as a full
 inventory in the same run measured it), and stops evicting objects a checkout recently recorded once urgent collection would
 stop; a sweep that began without urgency never turns urgent. The cleanup report counts the entries kept for the working set (`working_set_kept`) and the

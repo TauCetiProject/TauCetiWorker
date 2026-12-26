@@ -1537,6 +1537,63 @@ class Storage(unittest.TestCase):
             storage.collect([], opened=set())
         self.assertTrue(status.exists())
 
+    def test_space_turning_critical_after_the_working_set_was_skipped_reclaims_it_in_the_same_run(self):
+        # Codex's scenario: 20.5 GiB free, a reclaimable 25 GiB bundle in the working set, and a
+        # concurrent 1 GiB write once it has been skipped. Main ends at 44.5 GiB; a single pass that
+        # kept the bundle would end at 19.5 GiB, under admission's threshold.
+        bundle = self.entry("a" * 16, age=7200)
+        later = self.entry("b" * 16, age=3600)
+        state = dict(free=20.5, looks=0)
+        real_remove, real_past = retention.remove, retention.past
+
+        def past(deadline):
+            state["looks"] += 1
+            if state["looks"] == 2:
+                state["free"] -= 1  # a round wrote 1 GiB after the bundle was skipped
+            return real_past(deadline)
+
+        def remove(path, *args, **kwargs):
+            if path == bundle:
+                state["free"] += 25
+            return real_remove(path, *args, **kwargs)
+
+        with (
+            patch.object(storage.shutil, "disk_usage", side_effect=lambda path: self.disk(state["free"])),
+            patch.object(retention, "remove", side_effect=remove),
+            patch.object(retention, "past", side_effect=past),
+        ):
+            result = storage.collect([], opened=set())
+        self.assertFalse(bundle.exists())
+        self.assertFalse(later.exists())
+        self.assertEqual(state["free"], 44.5)
+        self.assertEqual(result["working_set_second_pass"], 1)
+
+    def test_pressure_only_the_working_set_holds_keeps_leases_and_asks_no_worker(self):
+        from tauceti_worker import canonical_store
+
+        directory = canonical_store.store(self.pool)
+        leased = self.canonical_object("b" * 16 + ".olean")
+        (directory / "uses").mkdir(parents=True, exist_ok=True)
+        (directory / "uses" / "checkout.list").write_text(leased.name + "\n")
+        self.entry("a" * 16, age=7200)  # the working set
+        state = self.root / "1"
+        (state / "home/.cache/lake").mkdir(parents=True)
+        (state / "home/.cache/lake/unused").write_bytes(b"x" * 8192)
+        atomic_json(state / "cache-generation.json", dict(started_at=1))
+        cfg = SimpleNamespace(wid="1", state=state, checkout=state / "checkout")
+        for spared, held in ((30 * 1024**3, True), (0, False)):
+            with (
+                self.subTest(held=held),
+                patch.object(storage, "MIN_PRIVATE_RECLAIM", 4096),
+                patch.object(storage, "_kept_bytes", return_value=spared),
+                patch.object(storage.shutil, "disk_usage", return_value=self.disk(80)),  # under 87.5 GiB
+            ):
+                self.inventory_record.unlink(missing_ok=True)  # a full inventory each time
+                result = storage.collect([cfg], opened=set())
+                self.assertEqual(result.get("pressure_held_by_working_set", False), held)
+                self.assertEqual(result["private_reclamation_worker"], None if held else "1")
+                self.assertEqual(leased.exists(), held, "the sweep keeps leases only if the working set holds it")
+
     def test_the_canonical_sweep_stops_evicting_leased_objects_once_back_over_the_floor(self):
         from tauceti_worker import canonical_store
 

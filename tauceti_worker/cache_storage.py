@@ -567,6 +567,24 @@ def _plan(record, pool, observed, now):
     return "estimated", estimate
 
 
+def _kept_bytes(pool, entry):
+    """What deleting a kept pool candidate would free: its files only pool names link."""
+    from .canonical_store import pool_aliases
+
+    total = 0
+    for path in entry.iterdir() if entry.is_dir() else [entry]:
+        try:
+            if not path.is_file() or path.is_symlink():
+                continue
+            info = path.stat()
+            count = len(pool_aliases(pool, path.name, info))
+            if info.st_nlink <= (1 if entry.is_dir() else 0) + max(1, count):
+                total += info.st_blocks * 512
+        except OSError:
+            continue
+    return total
+
+
 def identifying(entry, payload):
     """The payload files whose links show that a build tree uses this pool entry: its module
     outputs (``o`` in ``entry.json``, the .olean files) and its own archive (``l``), or all of it
@@ -866,7 +884,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     # releases, so a latched host recovers without an operator.
     critical_marker = activity_root() / f"critical-{pool.stat().st_dev}.json" if owned else None
     critical = bool(critical_marker and read_json(critical_marker).get("active", False))
-    kept_working_set = 0
+    kept = {}  # the working set kept this run: entry path -> candidate
 
     def working(candidate, usage, cap):
         """Kept as the working set: any pool candidate reused since ``working_since`` (an entry, a
@@ -886,7 +904,22 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
             and (remaining <= cap or mode != "full")
         )
 
-    for clock, entry, key in sorted(candidates, key=stamp):
+    def passes():
+        """Oldest first, then once more over the working set kept so far if space has turned
+        critically short since: one pass alone could end below admission's threshold with the
+        working set it skipped still there (main would have deleted it). The second pass stops, as
+        the first does, once free space is back over the low-water mark."""
+        yield from sorted(candidates, key=stamp)
+        if not kept or dry or not owned:
+            return
+        usage = shutil.disk_usage(pool)
+        if critical or usage.free < headroom(usage.total, CRITICAL):
+            again = sorted(kept.values(), key=stamp)
+            kept.clear()
+            report["working_set_second_pass"] = len(again)
+            yield from again
+
+    for clock, entry, key in passes():
         if out_of_time():
             break
         usage, cap = limits(pool)
@@ -904,7 +937,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         if entry.parent.name in ("downloads", "staging", "helpers") and now - stamp((clock, entry, key)) < 4 * 3600:
             continue
         if working((clock, entry, key), usage, cap):
-            kept_working_set += 1
+            kept[entry] = (clock, entry, key)
             continue
         try:
             with expanded_cache.locked(pool, key, readonly=dry):
@@ -914,7 +947,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                 if not urgent and now - stamp((clock, entry, key)) < LIFETIME:
                     continue
                 if working((clock, entry, key), usage, cap):
-                    kept_working_set += 1
+                    kept[entry] = (clock, entry, key)
                     continue
                 if disposable_stage and now - stamp((clock, entry, key)) < 4 * 3600:
                     continue
@@ -980,8 +1013,20 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
             continue
         except OSError as error:
             note(report, "errors", str(error))
-    if kept_working_set:
-        report["working_set_kept"] = kept_working_set
+    kept = {entry: candidate for entry, candidate in kept.items() if entry.exists()}
+    if kept:
+        report["working_set_kept"] = len(kept)
+    # Keeping the working set may be all that holds ordinary pressure (not critical shortage): then
+    # the canonical sweep keeps leases and no worker is asked for its private cache, as main would
+    # not have needed either once it had deleted these entries.
+    held_by_working_set = False
+    if kept and owned and not dry and urgent:
+        usage, cap = limits(pool)
+        if usage.free >= headroom(usage.total, CRITICAL) and not critical:
+            spared = sum(_kept_bytes(pool, entry) for entry in kept)
+            held_by_working_set = usage.free + spared >= restored(usage, pool_floor) and remaining - spared <= cap
+    if held_by_working_set:
+        report["pressure_held_by_working_set"] = True
     for parent in (pool / "status", pool / "helpers"):
         for path in parent.glob("*") if owned else ():
             try:
@@ -1033,6 +1078,8 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         # cap: an estimate can count data deleted since, and leased objects would go for it.
         if urgent and usage.free >= restored(usage, pool_floor) and (remaining <= cap or mode != "full"):
             urgent = False
+        elif held_by_working_set:
+            urgent = False  # the sweep keeps leases: only the working set holds the pressure
         elif usage.free < pool_floor:
             urgent = True
     if owned:
@@ -1108,6 +1155,9 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         if row["managed_bytes"] > row["limit_bytes"] or row["free_bytes"] < headroom(row["total"], LOW)
     ]
     report["pressure"] = bool(pressured)
+    if held_by_working_set:
+        # No private reclamation for pressure that only the kept working set holds.
+        pressured = [device for device in pressured if device != str(pool_device)]
     # Only a full inventory knows each worker's private bytes. Under pressure, a collection without one
     # keeps the last full one's request open, as its selected worker may be in a long
     # round, rather than cancel it or let it lapse before the next full inventory.
