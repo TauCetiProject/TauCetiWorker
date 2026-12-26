@@ -334,6 +334,22 @@ def scoped_publications(checkout: Path, scope: str) -> dict[str, str]:
     return out
 
 
+def scoped_push_attempted(checkout: Path, scope: str) -> bool | None:
+    """Whether git-safe-push began a push under `scope` in `checkout`; None when that cannot be read.
+
+    The wrapper records an attempt under the scope before it contacts the destination, and its
+    result afterwards, so a scope with none of these refs sent nothing through the wrapper."""
+    prefixes = [
+        f"refs/tauceti/{kind}/{scope}/"
+        for kind in ("push-attempt-scope", "pending-push", "push-rejected-scope", "published/scope")
+    ]
+    try:
+        raw = git(checkout, "for-each-ref", "--count=1", "--format=%(refname)", *prefixes).decode()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return bool(raw.strip())
+
+
 def forgejo(source) -> bool:
     """Whether `source` is a Forgejo source."""
     forge = getattr(getattr(source, "repository", None), "forge", None)

@@ -81,6 +81,17 @@ class Namespace(unittest.TestCase):
         self.assertNotIn("TAUCETI_PUSH_SCOPE", os.environ)
         self.assertEqual(self.candidate.progress["published_branches"], self.publications.return_value)
         self.assertEqual(self.candidate.progress["published_owner"], "alice")
+        self.assertIs(self.candidate.progress["push_attempted"], True)
+
+    def test_a_round_that_pushed_nothing_records_whether_a_push_was_attempted(self):
+        self.publications.return_value = {}
+        for attempted in (False, True, None):
+            self.candidate.progress = None
+            with patch("tauceti_worker.self_tested_label.scoped_push_attempted", return_value=attempted) as scoped:
+                self.assertEqual(self.author(), 0)
+            scoped.assert_called_once_with(self.cfg.checkout, "test-publication-scope")
+            # An unreadable record leaves the question open, so no answer is stored.
+            self.assertEqual(self.candidate.progress, {} if attempted is None else {"push_attempted": attempted})
 
     def test_explicit_namespace_is_preserved_without_lookup(self):
         os.environ["CLAIM_REPO"] = "operator/private-claims"
