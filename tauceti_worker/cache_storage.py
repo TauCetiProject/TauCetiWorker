@@ -1049,14 +1049,13 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         sweeping = dict(urgent=urgent)
 
         def pressure(freed):
-            # Urgency during the sweep, as in the bundle loop: it ends once free space is back over
-            # where urgent collection stops and the pool is under its cap, and returns under the floor.
+            # Urgency during the sweep only ends, as in the bundle loop, once free space is back over
+            # where urgent collection stops and the pool is under its cap. It never starts mid-sweep:
+            # a sweep that began without urgency keeps every lease, as before this check existed.
             usage, cap = limits(pool)
             over = mode == "full" and remaining - freed > cap
             if sweeping["urgent"] and usage.free >= restored(usage, pool_floor) and not over:
                 sweeping["urgent"] = False
-            elif not sweeping["urgent"] and usage.free < pool_floor:
-                sweeping["urgent"] = True
             return sweeping["urgent"]
 
         # Canonical objects (and their adopted pool alias) go once no checkout or store links them.

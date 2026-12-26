@@ -1377,7 +1377,9 @@ class Storage(unittest.TestCase):
         self.assertFalse(orphan.exists())
         self.assertTrue(leased.exists(), "the pool was back under its cap once the orphan went")
 
-    def test_the_canonical_sweep_sees_free_space_fall_while_it_skips_leased_objects(self):
+    def test_a_sweep_that_began_without_urgency_never_turns_urgent(self):
+        # As on main: a sweep that starts keeping leases keeps them, even if free space falls under
+        # the floor meanwhile; the next run is urgent from its start.
         from tauceti_worker import canonical_store
 
         directory = canonical_store.store(self.pool)
@@ -1406,7 +1408,7 @@ class Storage(unittest.TestCase):
         ):
             storage.collect([], opened=set())
         self.assertGreater(state["judged"], 1)
-        self.assertFalse(all(path.exists() for path in objects), "95 GiB is under the floor again")
+        self.assertTrue(all(path.exists() for path in objects), "the leases still protect them")
 
     def test_expired_leases_the_sweep_removes_count_against_the_cap(self):
         from tauceti_worker import canonical_store

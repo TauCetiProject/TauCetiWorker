@@ -813,7 +813,7 @@ admission's critical latch is set, until free space is back over the 40 GiB low-
 the latch releases. The canonical sweep that follows rechecks free space and the cap after each
 eviction and every 5 s, counting expired leases and helper files removed (the cap only as a full
 inventory in the same run measured it), and stops evicting objects a checkout recently recorded once urgent collection would
-stop. The cleanup report counts the entries kept for the working set (`working_set_kept`) and the
+stop; a sweep that began without urgency never turns urgent. The cleanup report counts the entries kept for the working set (`working_set_kept`) and the
 young entries skipped because other names link all of their data, so deleting them alone would
 free nothing (`no_reclaimable_payload`). The
 collector runs hourly, while rounds keep storing builds in between (on a shared 3.5 TiB host the
