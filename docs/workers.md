@@ -158,7 +158,9 @@ fleet maintains it: the account's own PRs and adopted Forgejo authors' PRs. The 
 comment says the branch is kept and that the `keep` label keeps the PR open. Any other
 PR the fleet fixes, such as a contributor's, stays open, and the host stops offering it
 fix rounds. The count is per host, so a PR fixed on several hosts can take more rounds
-before it closes.
+before it closes. An approval resets it: the first time a worker on the host sees review
+pass a PR's current head with every rubric green, the host forgets the heads sent back
+before it.
 
 A review that errors without completing a review (the engine cannot produce one) is
 retried with a back-off: an hour after the first error, doubling after each further one.
@@ -565,6 +567,11 @@ A partially blocked recycling attempt starts the next generation for other cache
 interrupted deletions retry without removing a younger replacement. Closed logs
 and inactive verification attempts are collected even while the worker's round lock
 is held, using their own open-file checks, leases and pending references.
+Cleanup also removes this user's `local-checks-`, `local-dot-notation-`, `local-guard-index-`,
+`local-shims-` and `tauceti-scripts-` directories in the temporary directory that carry no owner in
+their name, once untouched for three days and unused by any process, oldest first. TauCetiTools before
+22 Dec 2026 left these behind whenever a check was terminated; its current sweep removes only the
+owner-named directories it now makes.
 
 On Linux, `tauceti cleanup --install-timer` installs a persistent hourly systemd
 user timer at low CPU/I/O priority, including a catch-up run after downtime. It is
@@ -576,6 +583,11 @@ without restarting workers. Cleanup uses one collector lock and resumes interrup
 directory deletions. Directed pressure requests prefer private
 artifact archives and prefer workers without active rounds.
 If every worker is busy, one is still selected for reclamation at its next safe boundary.
+A loop's round keeps its worker's default Lake store under such a request, and a store's bytes
+select only a worker seen with no loop running: a loop's next round would fetch the whole store
+again. The store's
+own cap, critical headroom and an expired generation still clear it, and so does pressure on
+a worker with no loop running.
 Ordinary pressure preserves young build trees; below the low-water mark the collector deletes idle
 workers' build trees itself (see below). At critical headroom, workers retain their
 independent emergency reclamation at safe round boundaries, including throughout the existing
@@ -612,6 +624,14 @@ still selects the revision; an archive the hints miss is a download, never a wro
 Seeding skips duplicates, and an archive removed concurrently by pool collection
 is an individual cache miss for Lake to fetch. Native fetch arguments and Mathlib snapshot
 keys/inventory checks are unchanged.
+
+Rounds on one host take turns to seed and fetch (a flock on the pool's
+`locks/fetch-*.lock`), from seeding until the round has published its revision maps; expansion
+is not part of the turn. A round that waits then seeds from the archives other rounds' download
+directories list in their `shared-archives.json` (Lake's verified downloads and pool seeds, never
+a private archive), so two rounds released together, as by the end of a shared Mathlib build, do
+not each download the same archives. A turn still held after 30 minutes is passed by, and the
+waiter fetches beside it as before.
 
 A worker's build tree outlives its rounds, so it can hold modules an earlier round compiled
 locally. When CI has published outputs for the same input hash and they differ from the
@@ -772,6 +792,21 @@ disks these reserves are capped at 40 and 60 GiB free, but never below 2.5% and 
 a 3.5 TiB host collection starts below about 89 GiB free and stops at about 107 GiB, above a 60 GiB
 host disk alarm (decision 411). The start reserve grows only on disks over 1600 GiB, the stop
 reserve over 2000 GiB.
+The pool also keeps a free-space floor, 100 GiB by default (`TAUCETI_CACHE_FREE_FLOOR_GIB` sets it
+for a host, `0` turns it off; the default never exceeds 15% of a small disk). Below it, pool
+collection is urgent, a running collection turns urgent as soon as free space falls below it, and
+urgent collection stops only once free space is back above both the floor and the stop reserve. The
+collector runs hourly, while rounds keep storing builds in between (on a shared 3.5 TiB host the
+pool grew by 20 to 30 GiB per hour), so the places where builds enter the pool check the floor too:
+preparation that expanded CI archives and a round-end relink that published objects only ask the
+collector to run (one statvfs above the floor), and the between-rounds child, which nobody waits
+for, once it has let the build-tree lock go also evicts the canonical objects no checkout, private
+store or open file uses, keeping names a checkout recorded at its last relink. It stops once free
+space is back above the floor or after 60 s, runs at most once per 2 minutes per host, and leaves
+lease and sidecar housekeeping to the collector.
+Each such prune logs `build cache floor: pruned N unused objects, X GiB ...; free A -> B` and
+records its numbers in `canonical-v1/floor-prune.json`; each cleanup report's filesystems show
+their `floor_bytes`.
 The full measurement walks every name in the shared pool and in every worker's build trees, which
 keeps their filesystem metadata cached, so collections in between reuse the last one, grown by the
 device's growth since. A full measurement runs every 12 hours (`TAUCETI_CACHE_INVENTORY_HOURS`),

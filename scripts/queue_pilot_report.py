@@ -32,6 +32,7 @@ COLUMNS = {
 JOURNAL_KINDS = {
     "landed",
     "probe-missing-source",
+    "probe-missing-source-inherited",
     "probe-import-scan-unavailable",
     "sealed",
     "claimed",

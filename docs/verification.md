@@ -14,7 +14,10 @@ points keep working.
 
 The worker pins `TAUCETI_VERIFY_BASE` from the existing canonical-main checkout preparation,
 `TAUCETI_VERIFY_POLICY` from surveyed labels/branch and `TAUCETI_VERIFY_STATE` to worker state. Standalone invocations resolve canonical main
-from local Git refs only. No scope or verification step requests GitHub data or fetches refs.
+from local Git refs only. Without `--base`, a checkout rebased (or merged) past the pin, so that HEAD's
+merge base with the live `origin/<TAUCETI_BASE_BRANCH>` descends from it, is scoped against that merge
+base by both `tauceti-verify` and `tauceti-local-checks`: against the pin, the diff would hold everything
+main landed since the round started and fail the PR size guard. No scope or verification step requests GitHub data or fetches refs.
 The shared offline Python scope calculation is re-exported by `verification_scope.py`: merge-base
 diff, both rename ends, staged/dirty/deleted/untracked sources, ignored sources under TauCeti,
 full CI requirements for broad policy/pins/deletions/unrepresentable modules, and unknown scope on missing
@@ -33,6 +36,24 @@ with `local-checks: exit 124 (incomplete; rerun to continue)`. A rerun continues
 All stages run the whole-library `lake build --iofail` (or the lazy build below), fast changed-file axiom diagnostics,
 module-system, source style lint, changed-module environment/documentation lint, and the shim ratchet.
 A stage-only call runs that stage; it does not assert that prerequisites or other stages passed.
+
+A worker round installs TauCeti's published outputs for its HEAD and for main as they were when it
+started, and records both commits in `TAUCETI_PR_CACHE_PREPARED`. An agent that rebases onto a newer
+main would otherwise build against the old base's outputs and recompile every module main changed
+in between, often past the deadline below. So before the build, when `TAUCETI_PR_CACHE_INSTALLED=1`
+and the checkout's merge base, with the verify base or with the base branch's live ref (the worker
+pins `TAUCETI_VERIFY_BASE` to main as the round started), is neither recorded commit nor an
+ancestor of one, verify runs the
+worker's own cache preparation again for the checkout as it now stands (the host's shared maps and
+archives, and Lake's fetch only for what the host lacks). It records the outcome as the build
+phase's `cache_refresh`, and the newer base in `round-cache-refresh.json` under the verification
+state, so later verifies of the same round skip it. With less than 15 minutes left before the
+deadline, or if the preparation fails or installs nothing, the build runs without it.
+`tauceti-local-checks verify`, which agents run when the verify helper is off, does the same before
+its checks start (merge bases with `--base`, else `TAUCETI_VERIFY_BASE`, and with the live ref),
+prints the outcome in its summary, and shares the marker, so a round prepares a newer base once
+whichever command it runs. It skips the step where `TAUCETI_VERIFY_STATE` is unset or the worker's
+package is not importable (a Bubble round without the helper).
 
 ## Lazy build
 

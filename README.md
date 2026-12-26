@@ -601,7 +601,8 @@ rather than wandering onto other work.
 
 Claude authoring and reviews both default to exact `claude-opus-5-6`, on the host and in Bubble.
 That model needs Claude Code 2.1.354 or later; older clients report it as `unrecognized_model`.
-On the host, workers use the first `claude` on their `PATH`, so check its `claude --version`.
+On the host, workers use the first `claude` on their `PATH`, so check its `claude --version`;
+the production hosts' install and update path is in `docs/production-config.md` (H27).
 Only authoring falls back to another model; set `TAUCETI_CLAUDE_MODEL` to override reviews
 independently of the authoring profile, for example on an account without that model.
 

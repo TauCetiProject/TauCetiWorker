@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -3320,6 +3321,40 @@ class Preparation(ControllerCase):
         self.assertEqual(len(self.prepare_tasks()), 1)
         self.assertEqual(self.controller.claim_task("worker-1", "admin-worker").task_id, task.task_id)
 
+    def test_an_own_base_preparation_checkpoint_fails_it_and_a_rebased_head_does_not_take_it(self):
+        batch = self.open_batch()
+        self.quiet()
+        agent = ScriptedAgent(
+            "preparer",
+            "admin-worker",
+            self.repo,
+            self.root / "preparer",
+            lambda _: {f"{PROJECT}#202": Resolution({"P202.lean": "fixed\n"}, explanation="Fixed P202.")},
+        )
+        task = agent.claim(self.controller)
+        self.assertEqual((task.kind, task.extra.get("can_checkpoint_repair")), ("prepare", True))
+        tip = agent.produce(task)
+        notes = json.dumps({"repair_checkpoint": [{"kind": "lint", "module": "TauCeti.P202", "message": "unused"}]})
+        result = self.controller.submit_task(task.task_id, task.claim_token, tip, notes, checkpoint=True)
+        self.assertEqual((result.accepted, result.reason), (False, "repair-checkpoint"))
+        self.assertEqual(self.prepare_tasks("superseded")[-1]["resolution"], "failed")
+        self.quiet()
+        self.assertEqual(self.prepare_tasks(), [], "not retried at the same version")
+        # The head lands, so the batch is rebased onto the new `main` when it seals: another chain.
+        self.land_head()
+        head = self.controller._head()
+        self.assertEqual(head["id"], batch["id"])
+        self.assertNotEqual(head["base"], task.onto)
+        run = self.github.runs[-1]
+        run.verdict, run.diagnostics = "fail", [{"kind": "compiler", "module": "P202.lean", "message": "boom"}]
+        self.github.complete_runs()
+        for context in VERDICT_CONTEXTS:
+            self.controller.handle_event("status", {"sha": run.head_sha, "context": context})
+        self.controller.tick()
+        repair = self.controller.claim_task("repairer", "admin-worker")
+        self.assertEqual((repair.kind, repair.batch_id), ("repair", batch["id"]))
+        self.assertNotIn("repair_checkpoint", repair.extra, "the chain was built on another base")
+
 
 class PreRebasedCase(ControllerCase):
     """A head waiting on CI and an open batch pre-rebased onto its tip, with the helpers the preparation
@@ -3931,6 +3966,182 @@ class PreRebasedPreparation(PreRebasedCase):
         self.assertEqual(self.repo.file_at(tip, "P202.lean"), "fixed on the head\n")
         self.assertEqual(self.controller.store.row("tasks", {"id": task.task_id})["resolution"], "adopted")
         self.assertEqual(self.github.runs[-1].head_sha, tip)
+
+
+class PreparationHandoff(PreRebasedCase):
+    """A preparation whose last round built the chain and left only audit or lint findings retains that
+    chain as a checkpoint and fails; the head's repair task starts from it with those findings when it
+    starts from the very chain the preparation started from (batch 1858: repair 2860 redid prepare
+    2858's fixes for about 3 h 50 min)."""
+
+    def setUp(self):
+        super().setUp()
+        real = self.controller._head_tip_verified
+
+        def verified(head):
+            return real(dict(head, verified_tip=head["tip"]) if head is not None else None)
+
+        patcher = mock.patch.object(self.controller, "_head_tip_verified", side_effect=verified)
+        self.verified, self.real_verified = patcher.start(), real
+        self.addCleanup(patcher.stop)
+
+    FINDINGS = [{"kind": "lint", "module": "TauCeti.P202", "message": f"simpNF: lemma_{i}"} for i in range(20)]
+
+    def failed_preparation(self):
+        """The pre-rebased chain's preparation fixes P202 and checkpoints on lint findings it never saw."""
+        batch = self.open_batch()
+        agent = ScriptedAgent(
+            "preparer",
+            "admin-worker",
+            self.repo,
+            self.root / "preparer",
+            lambda _: {f"{PROJECT}#202": Resolution({"P202.lean": "fixed on the head\n"}, explanation="Fixed P202.")},
+        )
+        task = agent.claim(self.controller)
+        self.assertEqual((task.kind, task.extra.get("can_checkpoint_repair")), ("prepare", True))
+        self.assertIn("pre_rebased", task.extra)
+        tip = agent.produce(task)
+        notes = {
+            "repair_checkpoint": self.FINDINGS,
+            "repair_checkpoint_omitted": {"count": 1, "logs": ["lint-env.log"]},
+        }
+        result = self.controller.submit_task(task.task_id, task.claim_token, tip, json.dumps(notes), checkpoint=True)
+        self.assertEqual((result.accepted, result.reason), (False, "repair-checkpoint"))
+        return batch, task, tip
+
+    def fail_head_ci(self):
+        run = self.github.runs[-1]
+        run.verdict = "fail"
+        run.diagnostics = [{"kind": "compiler", "module": "P202.lean", "message": "P202.lean:1:0: error: boom"}]
+        self.github.complete_runs()
+        for context in VERDICT_CONTEXTS:
+            self.controller.handle_event("status", {"sha": run.head_sha, "context": context})
+        self.controller.tick()
+
+    def repair_claim(self):
+        task = self.controller.claim_task("repairer", "admin-worker")
+        self.assertIsNotNone(task)
+        self.assertEqual((task.kind, task.batch_id), ("repair", self.head()["id"]))
+        return task
+
+    def test_a_failed_preparation_hands_its_chain_and_findings_to_the_heads_repair(self):
+        batch, prepare, tip = self.failed_preparation()
+        row = self.controller.store.row("tasks", {"id": prepare.task_id})
+        self.assertEqual((row["state"], row["resolution"]), ("superseded", "failed"))
+        claim = self.controller.store.row("claims", {"task_id": prepare.task_id})
+        self.assertEqual(claim["release_reason"], "repair-checkpoint")
+        [failed] = self.controller.store.journal_entries("prepare-failed", batch["id"])
+        self.assertEqual(failed["detail"]["reason"], "agent_failed")
+        self.assertEqual(self.controller.status()["counters"]["prepare_handoffs_retained"], 1)
+        self.assertEqual(self.controller._repair_stalls(), {}, "a preparation's checkpoint is no stall evidence")
+        self.controller.tick()
+        self.assertEqual(self.pre_rebased_tasks(), [], "not retried for the same chain")
+        self.land_head()
+        head = self.head()
+        self.assertEqual(
+            (head["id"], head["tip"]), (batch["id"], batch["pre_rebase_tip"]), "CI runs the unrepaired tip"
+        )
+        self.fail_head_ci()
+        task = self.repair_claim()
+        self.assertEqual(
+            task.extra["repair_checkpoint"],
+            {
+                "tip": tip,
+                "diagnostics": self.FINDINGS,
+                "task_id": prepare.task_id,
+                "omitted": 1,
+                "logs": ["lint-env.log"],
+            },
+        )
+        self.assertIn(f"refs/tauceti-queue/batches/{batch['id']}/submissions/{tip}", task.retained_refs)
+        self.assertEqual(task.warm_revs[0], tip)
+        # The retained chain is a valid result of the repair task as it stands.
+        result = self.controller.submit_task(task.task_id, task.claim_token, tip)
+        self.assertTrue(result.accepted, result)
+        self.assertEqual(self.head()["tip"], tip)
+
+    def test_the_heads_parallel_check_starts_from_the_handed_on_chain(self):
+        """Production runs `parallel_check_enabled`: the check created when the unrepaired tip is
+        dispatched (batch 1858's task 2860) is the head's repair task, and gets the handoff."""
+        self.controller.set_setting("parallel_check_enabled", True, "t")
+        batch, prepare, tip = self.failed_preparation()
+        self.land_head()
+        self.verified.side_effect = self.real_verified  # the sealed head's tip was never verified
+        self.controller.tick()
+        task = self.repair_claim()
+        self.assertTrue(next(d for d in task.diagnostics if d["kind"] == "parallel_check")["proactive"])
+        self.assertEqual(
+            (task.extra["repair_checkpoint"]["tip"], task.extra["repair_checkpoint"]["task_id"]), (tip, prepare.task_id)
+        )
+        result = self.controller.submit_task(task.task_id, task.claim_token, tip)
+        self.assertTrue(result.accepted, result)
+        self.assertEqual(self.head()["tip"], tip)
+
+    def test_a_scope_source_candidate_ci_would_refuse_is_not_handed_on(self):
+        batch, _, tip = self.failed_preparation()
+        self.land_head()
+        self.fail_head_ci()
+        head = self.head()
+        row = self.controller.store.row("tasks", {"batch_id": head["id"], "kind": "repair", "state": "open"})
+        self.assertEqual(self.controller._prepare_handoff(row, head)["tip"], tip)
+        with (
+            mock.patch.object(self.controller, "mixed", types.SimpleNamespace(mode="admit")),
+            mock.patch.object(self.controller, "_candidate_coordinator", return_value=object()),
+            mock.patch.object(self.controller, "_batch_grants", return_value={}),
+            mock.patch.object(self.controller, "_scope_supported", return_value=False) as scope,
+        ):
+            self.assertIsNone(self.controller._prepare_handoff(row, head))
+        scope.assert_called_once_with(row["onto"], tip, {})
+
+    def test_the_repairs_own_checkpoint_replaces_the_handed_on_one(self):
+        _, prepare, tip = self.failed_preparation()
+        self.land_head()
+        self.fail_head_ci()
+        task = self.repair_claim()
+        own = [{"kind": "audit", "module": "TauCeti.P202", "message": "duplicate declaration"}]
+        result = self.controller.submit_task(
+            task.task_id, task.claim_token, tip, json.dumps({"repair_checkpoint": own}), checkpoint=True
+        )
+        self.assertEqual(result.reason, "repair-checkpoint")
+        again = self.repair_claim()
+        self.assertEqual(again.extra["repair_checkpoint"], {"tip": tip, "diagnostics": own, "task_id": task.task_id})
+
+    def test_a_member_leaving_since_the_preparation_drops_the_handoff(self):
+        batch, _, tip = self.failed_preparation()
+        self.land_head()
+        self.fail_head_ci()
+        self.assertTrue(self.controller.eject_from_head(PROJECT, 201, "kim")["ejected"])
+        for _ in range(3):
+            self.controller.tick()
+        head = self.head()
+        self.assertEqual([m["number"] for m in self.controller.members(head["id"])], [202])
+        self.fail_head_ci()
+        task = self.repair_claim()
+        self.assertNotIn("repair_checkpoint", task.extra, "the repair starts from another chain")
+        self.assertTrue(task.extra["can_checkpoint_repair"])
+        self.assertNotIn(f"refs/tauceti-queue/batches/{batch['id']}/submissions/{tip}", task.retained_refs)
+
+    def test_main_moving_under_the_head_drops_the_handoff(self):
+        batch, _, _ = self.failed_preparation()
+        self.repo.advance_main({"Z.lean": "z\n"})
+        self.controller.tick()
+        self.land_head()
+        head = self.head()
+        self.assertEqual(head["id"], batch["id"])
+        self.fail_head_ci()
+        task = self.repair_claim()
+        self.assertNotIn("repair_checkpoint", task.extra, "the chain was built on another base")
+
+    def test_a_chain_the_repair_task_could_not_submit_is_not_handed_on(self):
+        batch, _, _ = self.failed_preparation()
+        self.land_head()
+        self.fail_head_ci()
+        # P202 opts out of repair after the preparation edited it: the retained chain edits it, so the
+        # repair task could not checkpoint or submit it.
+        member = self.controller.store.row("members", {"batch_id": batch["id"], "number": 202})
+        self.controller.store.update("members", {"id": member["id"]}, no_repair=1)
+        task = self.repair_claim()
+        self.assertNotIn("repair_checkpoint", task.extra)
 
 
 class KnownGoodHeadTip(PreRebasedCase):
@@ -5755,8 +5966,56 @@ class NextHeadPreparationPriority(ControllerCase):
         self.assertEqual(
             (first.kind, first.batch_id, "pre_rebased" in first.extra), ("prepare", self.successor["id"], True)
         )
+        self.assertIsNone(
+            self.controller.claim_task("w2", "admin-worker"), "no own-base preparation beside it (ref-563)"
+        )
+        self.controller.release_task(first.task_id, first.claim_token, "agent_failed", "failed")
         second = self.controller.claim_task("w2", "admin-worker")
         self.assertEqual((second.batch_id, "pre_rebased" in second.extra), (self.later["id"], False))
+
+    def test_nothing_waits_in_its_place_while_its_ref_is_published(self):
+        self.own_base(self.later)
+        batch = self.controller.store.row("batches", {"id": self.successor["id"]})
+        tip = batch["pre_rebase_tip"]
+        self.controller._retain(self.controller.pre_rebased_ref(batch["id"], tip), tip)  # not pushed yet
+        self.controller._create_task(
+            batch, "prepare", batch["pre_rebase_onto"], [], self.clock(), pre_rebased=(tip, batch["tip"])
+        )
+        self.assertIsNone(self.controller.claim_task("w1", "admin-worker"), "no own-base preparation in its place")
+        self.controller._drain_outbox(self.clock())
+        first = self.controller.claim_task("w1", "admin-worker")
+        self.assertEqual((first.batch_id, "pre_rebased" in first.extra), (self.successor["id"], True))
+
+    def test_no_open_batchs_rebase_onto_main_is_offered_beside_it(self):
+        rebase = self.controller._create_task(self.later, "rebase_conflict", self.later["base"], [], self.clock())
+        self.next_heads()
+        first = self.controller.claim_task("w1", "admin-worker")
+        self.assertIn("pre_rebased", first.extra)
+        self.assertIsNone(self.controller.claim_task("w2", "admin-worker"))
+        self.controller.release_task(first.task_id, first.claim_token, "agent_failed", "failed")
+        second = self.controller.claim_task("w2", "admin-worker")
+        self.assertEqual((second.task_id, second.kind), (rebase, "rebase_conflict"))
+
+    def own_base_tasks(self):
+        return [
+            t
+            for t in self.controller.store.rows("tasks", {"state": "open", "kind": "prepare"})
+            if not t["pre_rebase_source"]
+        ]
+
+    def test_no_own_base_preparation_is_created_while_the_next_heads_is_claimed(self):
+        for name, value in (("prepare_open_batches", True), ("prepare_min_members", 1), ("prepare_quiet_seconds", 0)):
+            self.controller.set_setting(name, value, "kim")
+        self.next_heads()
+        critical = self.controller.claim_task("w1", "admin-worker")
+        self.assertIn("pre_rebased", critical.extra)
+        reasons = self.controller.tick()
+        self.assertEqual(self.own_base_tasks(), [])
+        self.assertTrue(any(f"(task {critical.task_id}) is open" in reason for reason in reasons), reasons)
+        self.controller.renew_task(critical.task_id, critical.claim_token)
+        self.controller.release_task(critical.task_id, critical.claim_token, "agent_failed", "failed")
+        self.controller.tick()
+        self.assertTrue(self.own_base_tasks(), "created again once the claim ends")
 
     def test_it_takes_the_newest_later_preparations_slot(self):
         self.own_base(self.later)

@@ -67,7 +67,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from tauceti_queue import chain as chain_tool
@@ -87,6 +87,7 @@ from tauceti_queue import (
     repair_publish,
     repair_sandbox,
     repair_stream,
+    repair_tools,
     runtime,
     task_transport,
 )
@@ -1924,6 +1925,58 @@ def last_agent_conclusion(agent_records: list[dict], limit: int = 2000) -> str |
     return None
 
 
+# The most findings a repair checkpoint carries (`controller.CHECKPOINT_FINDINGS`): the controller refuses a
+# longer list.
+CHECKPOINT_FINDINGS = 20
+
+
+def checkpoint_omitted(found: list[dict], checks: dict) -> dict | None:
+    """What a checkpoint's list of ``CHECKPOINT_FINDINGS`` findings leaves out: how many, and the names of
+    the logs of the checks that reported findings, which hold the whole list; None when nothing is left
+    out."""
+    count = len(found) - CHECKPOINT_FINDINGS
+    if count <= 0:
+        return None
+    logs = sorted(
+        {
+            Path(str(record["log"])).name
+            for record in (checks or {}).values()
+            if isinstance(record, dict) and record.get("findings") and record.get("log")
+        }
+    )
+    return {"count": count, "logs": logs}
+
+
+def checkpoint_feedback(task: Task, checkpoint: dict) -> str:
+    """The first prompt's note on a retained checkpoint the task starts from: its own, or the chain a failed
+    preparation of the batch handed on; and, when the list of findings was cut, how many more there are
+    and where."""
+    tip = str(checkpoint["tip"])[:12]
+    source = checkpoint.get("task_id")
+    if source is not None and str(source) != str(task.task_id):
+        text = (
+            f"The checkout starts at `{tip}`, the chain the batch's preparation (task {source}) retained on the "
+            "required base after its last round. That chain compiled. The preparation never saw the findings "
+            "listed here: they arrived after its last round. Keep its repairs and fix these audit or lint findings."
+        )
+    else:
+        text = (
+            f"The checkout starts at retained repair `{tip}` on the required base. "
+            "That chain compiled. Keep its repairs and fix the audit or lint findings listed here."
+        )
+    omitted = checkpoint.get("omitted")
+    if type(omitted) is int and omitted > 0:
+        logs = [str(log) for log in checkpoint.get("logs") or [] if log]
+        where = ", ".join(f"`{log}`" for log in logs) if logs else "the verification logs"
+        shown = len(checkpoint.get("diagnostics") or [])
+        owner = source if source is not None else task.task_id
+        text += (
+            f"\n\nThe list holds the first {shown} findings, and {omitted} more; see {where} of task {owner}'s "
+            f"verification of `{tip}`. The next verification lists them all."
+        )
+    return text
+
+
 def read_telemetry(logdir: Path, provider: str) -> dict:
     from tauceti_worker.runtime_status import read_json
 
@@ -2128,6 +2181,10 @@ def run_repair_agent(
     stopped and a fresh one is started with the same provider, in the same worktree, under the same claim
     (the caller's lease keeps renewing it), from ``continuation_prompt``. Its attempt record says
     ``continued``. A continuation is not a failure, restarts the inference retries, and has no limit.
+    While the worker's own build (the stream build) holds the worktree's build lock the agent's scoped
+    builds wait for it, so that wait does not end the session: it runs until the lock's release plus
+    ``LOCK_RELEASE_GRACE_SECONDS`` if that is later, and at most one more ``agent_session_seconds``
+    (``_SessionCancel``; the record's ``worker_lock_extension`` says by how much).
 
     Returns ``{"status": "ok"}`` on a clean exit, ``"cancelled"`` when the claim was lost, ``"failed"``
     for the agent's own failure, ``"inference_unavailable"`` after the bounded retries,
@@ -2193,7 +2250,12 @@ def run_repair_agent(
             profile = provider_profile(cfg, provider)
             telemetry_provider = getattr(profile, "provider", "claude")
             changes = repair.isolation_env(cfg.root, env_lake, provider, api_key=cfg.api_key)
-            changes["TAUCETI_ROUND_DEADLINE"] = str(time.time() + cfg.agent_session_seconds)
+            # The worker's own build lock, while its stream build runs: waiting on it is not the agent's time.
+            worker_lock = worktree / repair_tools.TOOLS_DIR / repair_tools.LOCK_DIR
+            # A session can outlast its clock by one session at most, and only while the worker's build holds
+            # the lock at launch, so the shell and capacity limits derived from the deadline allow that.
+            session_ceiling = cfg.agent_session_seconds * (2 if _held_by_worker(worker_lock) else 1)
+            changes["TAUCETI_ROUND_DEADLINE"] = str(time.time() + session_ceiling)
             changes["TAUCETI_SHELL_LIMIT_SECONDS"] = str(int(cfg.shell_limit))
             changes[repair_agent_tools.LEAN_LIMIT_VARIABLE] = (
                 f"{lean_limit:g}" if lean_limit and lean_limit > 0 else None
@@ -2212,7 +2274,7 @@ def run_repair_agent(
                 resume=session_resume,
             )
             # Only the agent session is timed; when it ends, a fresh session continues on this claim and tree.
-            session_cancel = _SessionCancel(cancel, cfg.agent_session_seconds)
+            session_cancel = _SessionCancel(cancel, cfg.agent_session_seconds, worker_lock=worker_lock)
             run = None
             prework = None
             try:
@@ -2293,10 +2355,11 @@ def run_repair_agent(
                 # Not a failure: the work stays in the tree and a fresh session takes it up from the handoff note.
                 record["continued"] = True
                 continuations += 1
-                log(
-                    f"agent session {continuations} reached {cfg.agent_session_seconds:.0f}s; continuing in a fresh one"
-                )
-                prompt = continuation_prompt(worktree, task_prompt, cfg.agent_session_seconds)
+                length = session_cancel.length()
+                if length > cfg.agent_session_seconds:
+                    record["worker_lock_extension"] = round(length - cfg.agent_session_seconds, 1)
+                log(f"agent session {continuations} reached {length:.0f}s; continuing in a fresh one")
+                prompt = continuation_prompt(worktree, task_prompt, length)
                 prompt_path = (
                     logdir / f"prompt-{label}-continuation-{continuations}-{time.strftime('%Y%m%d-%H%M%S')}.md"
                 )
@@ -2328,15 +2391,45 @@ def run_repair_agent(
     return result("inference_unavailable", reason=reason)
 
 
+# How long a session keeps running after the worker's build releases the lock it waited on: time for
+# the scoped builds it queued behind that build, beyond the session clock when that has already passed.
+LOCK_RELEASE_GRACE_SECONDS = 15 * 60
+
+
+def _held_by_worker(lock: Path) -> bool:
+    """Whether the worktree's build lock (``repair_tools``) is held by this worker process, as during
+    its stream build: the lock directory's ``pid`` is ours. The agent's own builds hold it with theirs."""
+    try:
+        return int((lock / "pid").read_text()) == os.getpid()
+    except (OSError, ValueError):
+        return False
+
+
 class _SessionCancel:
     """The agent's ``cancel_event``: set once the claim is lost (``cancel``) or the session has run for
     ``seconds`` (then ``expired``). The clock starts at the first poll, which ``run_agent_proc`` makes just
-    before it launches the agent, so the worker's preparation in ``run_agent_host`` is not timed."""
+    before it launches the agent, so the worker's preparation in ``run_agent_host`` is not timed.
 
-    def __init__(self, cancel: threading.Event, seconds: float):
+    While the worker's own build holds ``worker_lock`` (``_held_by_worker``), the agent can only read and
+    edit: its scoped builds wait for that lock. The session then does not expire before the lock's
+    release plus ``grace``, so it is not replaced by a continuation that re-reads the whole prompt only
+    because it waited. That extension is at most ``seconds`` beyond the clock (one more session); a lock
+    held by anything else, the agent's own builds included, extends nothing."""
+
+    def __init__(
+        self,
+        cancel: threading.Event,
+        seconds: float,
+        *,
+        worker_lock: Path | None = None,
+        grace: float = LOCK_RELEASE_GRACE_SECONDS,
+    ):
         self.cancel = cancel
         self.seconds = seconds
+        self.worker_lock = worker_lock
+        self.grace = grace
         self.started: float | None = None
+        self.extended_to: float | None = None  # the monotonic time the worker's lock moved the deadline to
         self.expired = False
 
     def is_set(self) -> bool:
@@ -2345,9 +2438,27 @@ class _SessionCancel:
         now = time.monotonic()
         if self.started is None:
             self.started = now
-        elif now - self.started >= self.seconds:
+            self._extend(now)
+            return False
+        self._extend(now)
+        deadline = self.started + self.seconds
+        if self.extended_to is not None:
+            deadline = max(deadline, self.extended_to)
+        if now >= deadline:
             self.expired = True
         return self.expired
+
+    def length(self) -> float:
+        """The session's length by its clock: ``seconds``, or more when the worker's lock extended it."""
+        if self.started is None or self.extended_to is None:
+            return self.seconds
+        return max(self.seconds, self.extended_to - self.started)
+
+    def _extend(self, now: float) -> None:
+        if self.worker_lock is None or not _held_by_worker(self.worker_lock):
+            return
+        assert self.started is not None
+        self.extended_to = min(now + self.grace, self.started + 2 * self.seconds)
 
 
 def continuation_prompt(worktree: Path, prompt: str, seconds: float) -> str:
@@ -2805,30 +2916,22 @@ def resolve_conflicts(
                 )
             accept = accepter(source_pr, prefix, commit)
             paths = list(conflict.conflict_paths)
-            reuse = None
             stored = stored_resolution(cfg.clone, task.batch_id, commit, prefix)
-            if stored is not None:
-                # An earlier run of a task of this batch (on any worker sharing the clone) accepted a
-                # resolution of this commit on this prefix; it goes through the same checks as a fresh one.
-                reuse = ("reused", stored, None)
-            elif commit in reusable and (earlier := applicable_resolution(cfg.clone, task.batch_id, commit, prefix)):
-                # The pre-rebase's resolution of the same conflict: no need to wait for a helper.
-                reuse = ("reused", earlier, git(cfg.clone, "rev-parse", f"{earlier}^").strip())
-            else:
-                if lookahead is not None:
-                    lookahead.wait(commit)
-                ahead = stored_resolution(cfg.clone, task.batch_id, commit, task.onto)
-                if ahead is not None:
-                    # Resolved on `onto` alone by the lookahead: its change merged onto this prefix.
-                    reuse = ("lookahead", ahead, task.onto)
-                else:
-                    # Resolved by an earlier task of the batch on another prefix with the same inputs,
-                    # such as a pre-rebase onto an earlier tip of the head.
-                    earlier = applicable_resolution(cfg.clone, task.batch_id, commit, prefix)
-                    if earlier is not None:
-                        reuse = ("reused", earlier, git(cfg.clone, "rev-parse", f"{earlier}^").strip())
-            if reuse is not None:
-                how, sha, made_on = reuse
+
+            def reuse_resolution(
+                how: str,
+                sha: str,
+                made_on: str | None,
+                *,
+                prefix: str = prefix,
+                commit: str = commit,
+                source_pr: str = source_pr,
+                paths: list[str] = paths,
+                accept=accept,
+            ) -> chain_tool.ChainResult | None:
+                """The rest of the chain after the earlier resolution ``sha`` (made on ``made_on``, or on
+                this prefix's tree when None), committed again on this conflict's prefix and accepted as a
+                fresh one would be; None, with the entry dealt with, when it is not."""
                 recommitted = repair.recommit_resolution(
                     cfg.clone, sha, prefix, commit, paths, task.large_refactor_heads, made_on=made_on
                 )
@@ -2837,23 +2940,72 @@ def resolve_conflicts(
                     rest = accept(tip, report)
                     state.write("conflict_validated", conflict=source_pr, attempt=0, tip=tip, report=report)
                     if rest is not None:
-                        log(
-                            f"task {task.task_id}: {'reusing the stored' if how == 'reused' else 'using the lookahead'} resolution of {source_pr}'s commit {commit[:12]}"
-                        )
+                        described = {
+                            "reused": "reusing the stored",
+                            "transferred": "carrying over the stored",
+                            "lookahead": "using the lookahead",
+                        }[how]
+                        log(f"task {task.task_id}: {described} resolution of {source_pr}'s commit {commit[:12]}")
                         if made_on is not None and not cancel.is_set():
                             store_resolution(cfg.clone, task.batch_id, commit, prefix, tip)
                         done = {"source_pr": source_pr, "commit": commit, "resolved": tip, how: True}
                         if repair_additive.marked(chain_tool.read_commit(cfg.clone, tip).message):
                             done["additive"] = {"paths": sorted(paths)}  # by the pre-pass, earlier or ahead
                         resolved.append(done)
-                        result = rest
-                        continue
+                        return rest
                 if how == "reused":
                     forget_resolutions(cfg.clone, task.batch_id, sha)
+                elif how == "transferred":
+                    # Still a resolution of its own prefix: kept, and the conflict is resolved as before.
+                    log(f"task {task.task_id}: the stored resolution of {source_pr} does not carry over; resolving it")
                 else:
                     log(
                         f"task {task.task_id}: the lookahead resolution of {source_pr} does not compose; resolving it here"
                     )
+                return None
+
+            rest = None
+            if stored is not None:
+                # An earlier run of a task of this batch (on any worker sharing the clone) accepted a
+                # resolution of this commit on this prefix; it goes through the same checks as a fresh one.
+                rest = reuse_resolution("reused", stored, None)
+            elif commit in reusable and (earlier := applicable_resolution(cfg.clone, task.batch_id, commit, prefix)):
+                # The pre-rebase's resolution of the same conflict: no need to wait for a helper.
+                rest = reuse_resolution("reused", earlier, git(cfg.clone, "rev-parse", f"{earlier}^").strip())
+            else:
+                # An earlier task's resolution of the same conflict carried over from a prefix that has
+                # changed since (the head's repair, ref-563), before waiting for a helper; never the
+                # lookahead's own (made on `onto`), which it reports below. One with the same inputs
+                # (`applicable_resolution`) first, as such.
+                onto_tree = chain_tool.tree_of(cfg.clone, task.onto)
+                earlier = applicable_resolution(cfg.clone, task.batch_id, commit, prefix, exclude_tree=onto_tree)
+                if earlier is not None:
+                    rest = reuse_resolution("reused", earlier, git(cfg.clone, "rev-parse", f"{earlier}^").strip())
+                for carried in (
+                    ()
+                    if rest is not None
+                    else transferable_resolutions(cfg.clone, task.batch_id, commit, prefix, exclude_tree=onto_tree)
+                ):
+                    if (rest := reuse_resolution("transferred", *carried)) is not None:
+                        break
+                if rest is None:
+                    if lookahead is not None:
+                        lookahead.wait(commit)
+                    ahead = stored_resolution(cfg.clone, task.batch_id, commit, task.onto)
+                    if ahead is not None:
+                        # Resolved on `onto` alone by the lookahead: its change merged onto this prefix.
+                        rest = reuse_resolution("lookahead", ahead, task.onto)
+                    else:
+                        # Resolved by an earlier task of the batch on another prefix with the same inputs,
+                        # such as a pre-rebase onto an earlier tip of the head.
+                        earlier = applicable_resolution(cfg.clone, task.batch_id, commit, prefix)
+                        if earlier is not None:
+                            rest = reuse_resolution(
+                                "reused", earlier, git(cfg.clone, "rev-parse", f"{earlier}^").strip()
+                            )
+            if rest is not None:
+                result = rest
+                continue
             entry = {
                 "kind": "conflict",
                 "source_pr": source_pr,
@@ -3207,16 +3359,24 @@ def changed_paths(clone: Path, old: str, new: str) -> dict[str, str]:
     return dict(zip(listing[1::2], listing[0::2], strict=False))
 
 
-def applicable_resolution(clone: Path, batch_id: str, commit: str, prefix: str) -> str | None:
+def applicable_resolution(
+    clone: Path, batch_id: str, commit: str, prefix: str, *, exclude_tree: str | None = None
+) -> str | None:
     """A stored resolution of ``commit`` by any task of batch ``batch_id``, on any prefix, of the conflict
     ``commit`` has on ``prefix``, or None. The key's commit fixes the conflicting change and its parent.
     The prefix it was made on is the same as ``prefix`` in the conflicting paths and in every path the
     resolution changes, and cherry-picking ``commit`` onto either conflicts in the same paths and
     otherwise differs only as the two prefixes do (no change of ``commit`` lands elsewhere, as after a
-    directory rename), so the conflict it resolved is this one."""
-    stored = git(
-        clone, "for-each-ref", "--format=%(objectname)", f"{RESOLUTION_PREFIX}/{batch_id}/{commit}-*", check=False
-    ).split()
+    directory rename), so the conflict it resolved is this one. None made on a prefix with
+    ``exclude_tree`` is considered."""
+    listing = git(
+        clone,
+        "for-each-ref",
+        "--format=%(objectname) %(refname)",
+        f"{RESOLUTION_PREFIX}/{batch_id}/{commit}-*",
+        check=False,
+    ).splitlines()
+    stored = [line.split(" ", 1)[0] for line in listing if not (exclude_tree and line.endswith(f"-{exclude_tree}"))]
     if not stored:
         return None
     here = chain_tool.merge_trees(clone, prefix, commit, merge_base=f"{commit}^")
@@ -3235,6 +3395,72 @@ def applicable_resolution(clone: Path, batch_id: str, commit: str, prefix: str) 
         ):
             return sha
     return None
+
+
+def transferable_resolutions(
+    clone: Path, batch_id: str, commit: str, prefix: str, *, exclude_tree: str | None = None
+) -> Iterator[tuple[str, str]]:
+    """The stored resolutions of ``commit`` by any task of batch ``batch_id`` that carry over to the
+    clean ``prefix`` although it differs from the prefix each was made on where `applicable_resolution`
+    looks, as ``(resolution, made_on)``; none made on a prefix with ``exclude_tree`` (the lookahead's
+    own, on ``onto``). For each:
+
+    - cherry-picking ``commit`` onto either prefix conflicts in the same paths, each present on both
+      prefixes or on neither (so not a modify/delete conflict on one side only);
+    - the prefix's changes since ``made_on`` merge cleanly with that cherry-pick onto ``made_on``,
+      conflict markers included: they touch no hunk ``commit`` changes, resolved or not, so a
+      resolution that kept ``made_on``'s side somewhere still sees the same side there;
+    - the resolution's change (from ``made_on``) merges onto ``prefix`` without a conflict;
+    - outside the conflicting paths the merged tree differs from the cherry-pick onto ``prefix`` only
+      where the resolution changed its own cherry-pick (no change of ``commit`` lands elsewhere, as
+      after a directory rename).
+
+    The caller commits it again and checks it as a fresh resolution (``repair.recommit_resolution``
+    with ``made_on``). Any git error passes the entry over."""
+    listing = git(
+        clone,
+        "for-each-ref",
+        "--format=%(objectname) %(refname)",
+        f"{RESOLUTION_PREFIX}/{batch_id}/{commit}-*",
+        check=False,
+    ).splitlines()
+    stored = [line.split(" ", 1)[0] for line in listing if not (exclude_tree and line.endswith(f"-{exclude_tree}"))]
+    if not stored:
+        return
+    try:
+        here = chain_tool.merge_trees(clone, prefix, commit, merge_base=f"{commit}^")
+    except chain_tool.ChainError:
+        return
+    conflicting = set(here.conflict_paths)
+    if not conflicting:
+        return
+
+    def present(rev: str) -> set[str]:
+        return set(git(clone, "ls-tree", "-z", "--name-only", rev, "--", *sorted(conflicting)).split("\0")) - {""}
+
+    def changed(old: str, new: str) -> set[str]:
+        return set(git(clone, "diff", "--name-only", "--no-renames", "-z", old, new).split("\0")) - {""}
+
+    for sha in stored:
+        try:
+            made_on = git(clone, "rev-parse", "--verify", "--quiet", f"{sha}^").strip()
+            there = chain_tool.merge_trees(clone, made_on, commit, merge_base=f"{commit}^")
+            if set(there.conflict_paths) != conflicting or present(made_on) != present(prefix):
+                continue
+            picked = chain_tool.commit_tree(
+                clone, there.tree, made_on, "the cherry-pick, with its conflicts", ("tauceti-queue", "queue@invalid")
+            )
+            if not chain_tool.merge_trees(clone, prefix, picked, merge_base=made_on).clean:
+                continue
+            carried = chain_tool.merge_trees(clone, prefix, sha, merge_base=made_on)
+            if not carried.clean:
+                continue
+            own = changed(there.tree, sha) - conflicting
+            if changed(here.tree, carried.tree) - conflicting - own:
+                continue
+        except Exception:  # noqa: BLE001 - an entry that cannot be judged is not carried over
+            continue
+        yield sha, made_on
 
 
 def store_resolution(clone: Path, batch_id: str, commit: str, prefix: str, resolved: str) -> None:
@@ -3744,6 +3970,7 @@ def _run_task(
                 policy_commit=task.extra.get("policy_commit"),
                 priority=heavy_check_priority(task),
                 full=whole_library_checks(task),
+                critical=pre_rebased(task) is not None,
             )
         # Decision 395 B: green whole-library builds feed the module-time history, and a prepare judges its
         # members' new and changed modules after a green build, measuring the suspects alone. Only where the
@@ -3802,6 +4029,7 @@ def _run_task(
                     timeout=cfg.build_timeout,
                     priority=heavy_check_priority(task),
                     full=whole_library_checks(task),
+                    critical=pre_rebased(task) is not None,
                 )
                 if cfg.worker_audits
                 else None,
@@ -3922,12 +4150,7 @@ def _run_task(
         findings = (
             repair.findings_from_diagnostics(continuation["diagnostics"]) if continuation else task_findings(task)
         )
-        feedback: str | None = (
-            f"The checkout starts at retained repair `{start_tip[:12]}` on the required base. "
-            "That chain compiled. Keep its repairs and fix the audit or lint findings listed here."
-            if continuation
-            else None
-        )
+        feedback: str | None = checkpoint_feedback(task, continuation) if continuation else None
         # The next agent turn fixes lint or audit findings of a chain that builds: a retained checkpoint's,
         # or a verification's that built the chain and failed only on them.
         built_fix = bool(continuation) and bool(cfg.fix_lean_limit)
@@ -3958,8 +4181,12 @@ def _run_task(
                     lease,
                 )
         # A parallel check with no streamed build goes straight to verification too; a failed
-        # verification then runs the agent on its findings like any repair round.
-        skip_agent = bool(pending_delivery) or clean_check or (parallel_check_task(task) and stream is None)
+        # verification then runs the agent on its findings like any repair round. One that starts from a
+        # retained checkpoint (its own, or a failed preparation's) already has that chain's findings: the
+        # agent fixes them first, as for any repair continued from a checkpoint.
+        skip_agent = (
+            bool(pending_delivery) or clean_check or (parallel_check_task(task) and stream is None and not continuation)
+        )
         # Numeric projections are rewritten mechanically before an agent sees them: the first findings
         # (the stream's too) and those of each failed verification (`rewrite_projections`).
         projections_due = (
@@ -4305,6 +4532,7 @@ def _run_task(
                     cancel=cancel,
                     priority=heavy_check_priority(task),
                     full=whole_library_checks(task),
+                    critical=pre_rebased(task) is not None,
                 )
                 if cancel.is_set():
                     # Stopped or the claim lost, perhaps while waiting for the host's heavy-check lock.
@@ -4444,8 +4672,9 @@ def _run_task(
                             "tip": tip,
                             "diagnostics": [
                                 {**finding, "message": finding["message"][:2000]}
-                                for finding in verification["diagnostics"][:20]
+                                for finding in verification["diagnostics"][:CHECKPOINT_FINDINGS]
                             ],
+                            "omitted": checkpoint_omitted(verification["diagnostics"], checks),
                             "tools": checks.get("tools_commit") or checks.get("tools"),
                             # The code that produced it, kept if a later process delivers it.
                             "worker_revision": STARTUP_REVISION,
@@ -4523,6 +4752,8 @@ def _run_task(
             submit_options = {"checkpoint": True} if saving_checkpoint else {}
             if saving_checkpoint:
                 notes["repair_checkpoint"] = checkpoint["diagnostics"]
+                if checkpoint.get("omitted"):
+                    notes["repair_checkpoint_omitted"] = checkpoint["omitted"]
                 # What the queue's stall detection reads (docs/queue/escalation.md, "Stalled repair"): the
                 # code that produced the checkpoint and the agent's own conclusion about it.
                 notes["worker_revision"] = checkpoint.get("worker_revision") or STARTUP_REVISION
@@ -4612,6 +4843,14 @@ def _run_task(
                 )
                 log(f"chain not adopted ({reason}); retrying with the validation report")
                 continue
+            if saving_checkpoint:
+                # The service kept neither the claim's result nor its checkpoint (a controller without
+                # checkpoints for this task kind, an unreadable scope, a missing tip): give the claim back
+                # now, so a `prepare` settles as failed instead of waiting out the claim and running again.
+                publish_after(tip)
+                return release_task(
+                    cfg, client, task, state, "agent_failed", f"checkpoint not saved: {reason}", outcome, lease
+                )
             outcome.update(status="not_adopted", tip=tip, pushed_ref=push["ref"], reason=reason)
             state.write("not_adopted", outcome=outcome)
             publish_after(tip)

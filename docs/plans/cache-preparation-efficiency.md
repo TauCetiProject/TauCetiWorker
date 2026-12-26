@@ -28,6 +28,8 @@ Across 126 observed preparations, cache-warming start to agent launch had a 51-s
 
 5. **Preserve correctness and automatic recovery.** Only fresh trusted CI mappings may publish shared entries; mutable private mappings and locally compiled outputs remain private. Keep read-only shared payloads, atomic completed-entry publication, existing leases, nonblocking contention, and private copy-up. Retain current refetch/private-restoration behavior for missing or corrupt artifacts and interrupted preparation. Preserve useful completed downloads and populated pools. Add no global lock, wait condition, admission refusal, retry ceiling, hard-failure timeout, persistent stop condition, or manual repair requirement for the optimization. Existing integrity checks remain unchanged.
 
+   Superseded in part (December 2026): rounds on one host take a bounded turn to seed and fetch, so two rounds released together do not download the same archives twice (docs/workers.md).
+
 ## Validation and rollout
 
 Extend existing small fixtures only where behavior changes. Verify selective seeding leaves an unrelated pool archive out of the download/private directories, and that stale hints or concurrent archive removal still allow the normal fetch. Retain existing corrupt-archive refetch, private-write isolation, trusted-publication, and native source-rebuild tests. Keep hydration coverage for deleted/altered private state. If combining toolchain queries, add a focused check that the specification and key are unchanged.

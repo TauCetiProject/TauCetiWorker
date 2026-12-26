@@ -140,6 +140,137 @@ for error in (
 assert not tr.content_throttle(
     json.dumps({"errors": [{"resource": "PullRequestReviewComment", "code": "invalid", "field": "line"}]})
 )
+
+
+REPLY = 'query=mutation{addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:"t",body:"hi"}){comment{id}}}'
+# Anything that may write is held during a write hold, whatever form its arguments take.
+for args in (
+    ["api", "graphql", "-f", REPLY],
+    ["api", "graphql", "--raw-field=" + REPLY],
+    ["api", "graphql", "-F", "query=@reply.graphql"],
+    ["api", "graphql", "--input", "reply.json"],
+    ["api", "graphql", "-f", 'query=mutation{addDiscussionComment(input:{discussionId:"d",body:"hi"}){comment{id}}}'],
+    ["api", "repos/org/repo/issues/7/comments", "--raw-field=body=hi"],
+    ["api", "repos/org/repo/issues/7/comments", "-fbody=hi"],
+    ["api", "-XPOST", "repos/org/repo/issues/7/comments"],
+    ["api", "repos/org/repo/issues/comments/7/reactions", "-f", "content=eyes"],
+    ["api", "-X", "PUT", "repos/org/repo/pulls/7/merge"],
+    ["api", "repos/org/repo/pulls", "--input", "pr.json"],
+    ["pr", "merge", "7"],
+    ["api", "-X=POST", "repos/org/repo/issues/7/comments"],
+    ["api", "-iXPOST", "repos/org/repo/issues/7/comments"],
+    ["api", "-X", "GET", "-X", "POST", "repos/org/repo/issues/7/comments"],
+    ["api", "repos/org/repo/issues/7/comments", "-ifbody=hi"],
+    ["api", "repos/org/repo/issues/7/comments", "-iF", "body=hi"],
+    ["api", "graphql", "--template", "query={viewer{login}}", "--input=-"],
+    ["api", "graphql", "-f", "query={viewer{login}}", "-f", "query=mutation{x}"],
+):
+    assert tr.holds_for_writes(args), args
+for args in (
+    ["api", "repos/org/repo"],
+    ["api", "-X", "GET", "repos/org/repo/issues", "-f", "state=open"],
+    ["api", "-XGET", "repos/org/repo/issues"],
+    ["api", "graphql", "-f", "query={viewer{login}}"],
+    ["pr", "view", "7"],
+    ["pr", "checkout", "7"],
+    ["api", "-X", "POST", "-X", "GET", "repos/org/repo/issues"],
+    ["api", "-X=GET", "repos/org/repo/issues"],
+):
+    assert not tr.holds_for_writes(args), args
+
+# A held write rereads the hold after sleeping: a peer may have extended it meanwhile.
+with (
+    tempfile.TemporaryDirectory() as tmp,
+    patch.dict(os.environ, {"GH_TOKEN": "test", "TAUCETI_GITHUB_SHARED_DIR": tmp}),
+    patch.object(tr, "write_hold", side_effect=[5.0, 5.0, 0.0]) as hold,
+    patch.object(tr.time, "sleep") as slept,
+    patch.object(tr.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "{}", "")) as sent,
+):
+    assert tr.execute(["gh", "pr", "edit", "7", "--add-label", "x"], wait=True).returncode == 0
+    assert hold.call_count == 3 and slept.call_count == 2 and sent.call_count == 1
+
+
+def secondary_403(endpoint, message):
+    body = json.dumps({"message": message, "documentation_url": "https://docs.github.com"})
+    trace = (
+        f"* Request at now\n* Request to https://api.github.com/{endpoint}\n> POST /{endpoint} HTTP/1.1\n"
+        f"< HTTP/2.0 403 Forbidden\n* Request took 1ms\ngh: {message} (HTTP 403)\n"
+    )
+    return subprocess.CompletedProcess([], 1, body, trace)
+
+
+# GitHub's content-creation limit (403) holds only writes: a following read is sent at once,
+# a following comment waits. Any other secondary limit still holds every request.
+for message, content in (
+    (
+        "You have exceeded a secondary rate limit and have been temporarily blocked from content creation. "
+        "Please retry your request again later.",
+        True,
+    ),
+    ("You have exceeded a secondary rate limit. Please wait a few minutes before you try again.", False),
+):
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        patch.dict(os.environ, {"GH_TOKEN": "test", "TAUCETI_GITHUB_SHARED_DIR": tmp}),
+    ):
+        endpoint = "repos/org/repo/issues/7/comments"
+        with patch.object(tr.subprocess, "run", return_value=secondary_403(endpoint, message)):
+            result = tr.execute(["gh", "api", endpoint, "-f", "body=hello"])
+        assert result.returncode and result.github_retry_safe and result.github_content_throttle
+        state = json.loads(next(Path(tmp).rglob("secondary.json")).read_text())
+        assert (state.get("mutation_until", 0) > time.time()) == content
+        assert (state.get("until", 0) > time.time()) != content
+        assert tr.mutation_slot(os.environ) > 0  # either way, the next write waits
+        with patch.object(tr.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "{}", "")) as sent:
+            read = tr.execute(["gh", "api", "repos/org/repo"])
+            assert (read.returncode == 0) == content
+            assert sent.call_count == (1 if content else 0)
+            with patch.dict(os.environ, {"TAUCETI_GH_PROXY_WAIT": "0"}):
+                write = tr.execute(["gh", "api", endpoint, "-f", "body=again"])
+            assert write.returncode and sent.call_count == (1 if content else 0)
+            # Writes the pacer does not recognise as publications wait out the hold too.
+            for unpaced in (
+                ["api", "graphql", "-f", REPLY],
+                ["api", "graphql", "--input", "reply.json"],
+                ["api", "-X", "POST", "repos/org/repo/issues/comments/7/reactions", "-f", "content=eyes"],
+                ["pr", "edit", "7", "--add-label", "x"],
+            ):
+                assert not tr.content_write(unpaced)
+                blocked = tr.execute(["gh", *unpaced])
+                assert blocked.returncode and blocked.github_before_request
+            assert sent.call_count == (1 if content else 0)
+            if content:
+                assert tr.execute(["gh", "pr", "checkout", "7"]).returncode == 0
+                assert tr.execute(["gh", "api", "graphql", "-f", "query={viewer{login}}"]).returncode == 0
+                assert sent.call_count == 3
+
+# A read that meets the content wording still holds every request, as before.
+with (
+    tempfile.TemporaryDirectory() as tmp,
+    patch.dict(os.environ, {"GH_TOKEN": "test", "TAUCETI_GITHUB_SHARED_DIR": tmp}),
+):
+    message = "You have exceeded a secondary rate limit and have been temporarily blocked from content creation."
+    rejected = secondary_403("repos/org/repo", message)
+    rejected.stderr = rejected.stderr.replace("> POST", "> GET")
+    with patch.object(tr.subprocess, "run", return_value=rejected):
+        assert tr.execute(["gh", "api", "repos/org/repo"]).returncode
+    assert tr.cooldown() > 0
+
+# So does a write command whose own GraphQL lookup meets it (gh pr comment reads the PR first),
+# while a rejected GraphQL mutation holds only writes.
+for document, content in (
+    ('query{repository(owner:"org",name:"repo"){id}}', False),
+    ('mutation{addComment(input:{subjectId:"id",body:"hi"}){clientMutationId}}', True),
+):
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        patch.dict(os.environ, {"GH_TOKEN": "test", "TAUCETI_GITHUB_SHARED_DIR": tmp, "TAUCETI_GH_PROXY_WAIT": "0"}),
+    ):
+        rejected = secondary_403("graphql", message)
+        rejected.stderr = rejected.stderr.replace("< HTTP", json.dumps({"query": document}) + "\n< HTTP")
+        with patch.object(tr.subprocess, "run", return_value=rejected):
+            assert tr.execute(["gh", "pr", "comment", "7", "--body", "hello"]).returncode
+        assert (tr.cooldown() == 0) == content
 with patch.dict(os.environ, {"XDG_STATE_HOME": "/tmp/user-state"}):
     os.environ.pop("TAUCETI_GITHUB_SHARED_DIR", None)
     assert tr.root() == Path("/tmp/user-state/tauceti/github-shared")
