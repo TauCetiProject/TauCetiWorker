@@ -778,7 +778,7 @@ class ActivityTests(unittest.TestCase):
         branches = {5: "roadmap/a-fleet-11e2756f-3", 6: "roadmap/b-fleet-11e2756f-4", 7: "roadmap/c-fleet-1752e85b-1"}
         requests = []
 
-        def get(repo, path):
+        def get(repo, path, timeout=10):
             requests.append(path)
             if path.startswith("/issues"):
                 return issues if "page=1" in path else []
@@ -825,7 +825,7 @@ class ActivityTests(unittest.TestCase):
         }
         requests, failing = [], {3}
 
-        def get(repo, path):
+        def get(repo, path, timeout=10):
             requests.append(path)
             if path.startswith("/issues"):
                 page = int(path.rsplit("page=", 1)[1].split("&")[0])
@@ -864,6 +864,330 @@ class ActivityTests(unittest.TestCase):
             # The backfill completed; incremental passes start from when it began.
             since = datetime.fromtimestamp(self.now + 1 - activity_forgejo.SLACK, UTC).isoformat()
             self.assertIn(urllib.parse.urlencode({"since": since}), listed[0])
+
+    @contextlib.contextmanager
+    def forgejo(self, pages, pulls=None):
+        """A fake Forgejo for activity_forgejo.refresh: `pages` lists PR numbers, `pulls` overrides PRs."""
+        from tauceti_worker import activity_forgejo
+
+        pulls = {} if pulls is None else pulls
+        fake = SimpleNamespace(requests=[], errors=[], clock=0.0, cost=0.0, key="forgejo:x", module=activity_forgejo)
+
+        def get(repo, path, timeout=10):
+            fake.requests.append(path)
+            if fake.cost > timeout:
+                fake.clock += timeout
+                raise TimeoutError
+            fake.clock += fake.cost
+            if path.startswith("/issues?"):
+                page = int(urllib.parse.parse_qs(path.split("?")[1])["page"][0])
+                rows = pages[page - 1] if page <= len(pages) else []
+                if isinstance(rows, Exception):
+                    raise rows
+                return [
+                    n
+                    if isinstance(n, dict)
+                    else dict(number=n, state="open", title="t", closed_at=None, pull_request=dict(merged=False))
+                    for n in rows
+                ]
+            number = int(path.rsplit("/", 1)[1])
+            pull = pulls.get(number, {})
+            if isinstance(pull, Exception):
+                raise pull
+            head = dict(label=f"roadmap/x-fleet-11e2756f-{number}", ref="r", sha="s")
+            return dict(
+                dict(
+                    number=number, state="open", title="t", merged=False, created_at="2026-12-01T00:00:00Z", head=head
+                ),
+                **pull,
+            )
+
+        def refresh(at):
+            fake.requests.clear()
+            fake.errors.clear()
+            activity_forgejo.refresh(fake.db, "11e2756f00000000", self.now + at, fake.errors, {})
+            return [p for p in fake.requests if p.startswith("/issues")]
+
+        def rows(sql):
+            return [tuple(row) for row in fake.db.execute(sql)]
+
+        fake.refresh, fake.rows = refresh, rows
+        fake.state = lambda: json.loads(rows(f"SELECT value FROM meta WHERE key='forgejo_prs:{fake.key}'")[0][0])
+        with (
+            contextlib.closing(a._connect()) as fake.db,
+            patch.object(
+                activity_forgejo, "repository", side_effect=lambda env: SimpleNamespace(key=fake.key, name="x/x")
+            ),
+            patch.object(activity_forgejo, "_get", side_effect=get),
+            patch.object(activity_forgejo.time, "monotonic", side_effect=lambda: fake.clock),
+        ):
+            yield fake
+
+    def test_an_incremental_forgejo_pass_out_of_time_resumes_in_the_same_window(self):
+        pages = [[1]]
+        with self.forgejo(pages) as fake:
+            fake.refresh(0)
+            pages[:] = [[n] for n in range(10, 20)]
+            fake.cost = 4  # DEADLINE cuts the pass, listing reads included
+            at = 1 + fake.module.INTERVAL
+            first = fake.refresh(at)
+            self.assertLess(len(first), 10)
+            self.assertLessEqual(fake.clock, fake.module.DEADLINE)
+            reached = fake.state()["pass"]["page"]
+            self.assertGreater(reached, 1)
+            passes = 1
+            while "pass" in fake.state():  # continues at once, not after INTERVAL
+                listed = fake.refresh(at + passes)
+                if passes == 1:
+                    self.assertIn(f"page={reached - 1}", listed[0])
+                self.assertEqual(listed[0].split("since=")[1].split("&")[0], first[0].split("since=")[1].split("&")[0])
+                passes += 1
+                self.assertLess(passes, 10)
+            self.assertEqual(fake.rows("SELECT COUNT(*) FROM prs"), [(11,)])
+            self.assertEqual(fake.state()["through"], self.now + at)
+
+    def test_an_unreadable_forgejo_pr_is_retried_without_blocking_the_pass(self):
+        pulls = {2: OSError("500"), 3: dict(created_at="garbage")}
+        with self.forgejo([[1, 2, 3], [4]], pulls) as fake:
+            interval = fake.module.INTERVAL
+            fake.refresh(0)
+            self.assertEqual(fake.state()["through"], self.now)  # the pass completed
+            self.assertEqual(fake.rows("SELECT number FROM prs ORDER BY number"), [(1,), (4,)])
+            # Neither half of the malformed PR's record was written.
+            self.assertEqual(fake.rows("SELECT number FROM forgejo_prs ORDER BY number"), [(1,), (4,)])
+            fake.refresh(1)
+            self.assertEqual(fake.requests, [])  # not due yet
+            fake.refresh(interval)
+            self.assertEqual(
+                fake.rows("SELECT number,attempts,due FROM forgejo_retries ORDER BY number"),
+                [(n, 2, self.now + 3 * interval) for n in (2, 3)],
+            )
+            # The retry reads the PR's current state, which its listing row no longer supplies.
+            pulls[2] = dict(state="closed", merged=True, merged_at="2026-12-02T00:00:00Z")
+            del pulls[3]
+            fake.refresh(3 * interval)
+            landed = datetime(2026, 12, 2, tzinfo=UTC).timestamp()
+            self.assertEqual(
+                fake.rows("SELECT number,state,landed FROM prs WHERE number IN (2,3) ORDER BY number"),
+                [(2, "MERGED", landed), (3, "OPEN", None)],
+            )
+            self.assertEqual(fake.rows("SELECT * FROM forgejo_retries"), [])
+
+    def test_a_forgejo_outage_does_not_queue_every_pr(self):
+        numbers = list(range(1, 21))
+        pulls = {n: OSError("down") for n in numbers}
+        with self.forgejo([numbers], pulls) as fake:
+            fake.refresh(0)
+            self.assertEqual(len(fake.errors), 1)
+            self.assertEqual(fake.rows("SELECT COUNT(*) FROM forgejo_retries"), [(fake.module.OUTAGE,)])
+            pulls.clear()
+            fake.refresh(1)
+            fake.refresh(1 + 2 * fake.module.INTERVAL)
+            self.assertEqual(fake.rows("SELECT COUNT(*) FROM prs"), [(20,)])
+
+    def test_forgejo_progress_survives_a_crash_and_an_ownership_row_without_its_pr_is_repaired(self):
+        pages = [[1], [2], RuntimeError("bug")]
+        with self.forgejo(pages) as fake:
+            with self.assertRaises(RuntimeError):
+                fake.refresh(0)
+            fake.db.rollback()
+            self.assertEqual(fake.rows("SELECT number FROM prs ORDER BY number"), [(1,), (2,)])
+            self.assertEqual(fake.state()["pass"]["page"], 2)
+            pages[2] = []
+            fake.refresh(1)
+            fake.db.execute("DELETE FROM prs WHERE number=1")  # what an earlier version could leave
+            fake.refresh(2)
+            self.assertEqual(fake.rows("SELECT number,state FROM prs WHERE number=1"), [(1, "OPEN")])
+
+    def test_forgejo_checkpoints_are_kept_per_repository(self):
+        def legacy(fake, value, *repos):
+            fake.db.execute("DELETE FROM meta WHERE key LIKE 'forgejo_prs%'")
+            fake.db.execute("DELETE FROM forgejo_prs")
+            fake.db.executemany("INSERT INTO forgejo_prs VALUES (?,1,NULL)", [(repo,) for repo in repos])
+            fake.db.execute("INSERT INTO meta VALUES ('forgejo_prs',?)", (json.dumps(value),))
+
+        at = 2 * 86400
+        with self.forgejo([[1]]) as fake:
+            fake.refresh(0)
+            # Named, or unnamed with one recorded repository: the watermark is kept.
+            for value in (dict(repo="forgejo:x", through=self.now), dict(through=self.now)):
+                legacy(fake, value, "forgejo:x")
+                self.assertIn("since=", fake.refresh(at)[0])
+            # Another repository's, or of unknown origin: this repository starts with a full pass.
+            legacy(fake, dict(through=self.now), "forgejo:y")
+            self.assertNotIn("since=", fake.refresh(at)[0])
+            self.assertEqual(fake.rows("SELECT COUNT(*) FROM meta WHERE key='forgejo_prs:forgejo:y'"), [(1,)])
+            legacy(fake, dict(through=self.now), "forgejo:x", "forgejo:y")
+            self.assertNotIn("since=", fake.refresh(at)[0])
+            # Switching repositories and back resumes each one's own checkpoint.
+            fake.key = "forgejo:z"
+            self.assertNotIn("since=", fake.refresh(at)[0])
+            fake.key = "forgejo:x"
+            self.assertIn("since=", fake.refresh(2 * at)[0])
+
+    def test_an_endless_forgejo_listing_stops_at_the_page_cap(self):
+        with self.forgejo([[1]] * 20) as fake, patch.object(fake.module, "MAX_PAGES", 5):
+            self.assertEqual(len(fake.refresh(0)), 5)
+            self.assertEqual(len(fake.errors), 1)
+            self.assertNotIn("through", fake.state())  # the cap is not the end of the listing
+
+    def test_a_forgejo_listing_whose_last_page_is_just_below_the_cap_completes(self):
+        with self.forgejo([[1], [2], [3], [4]]) as fake, patch.object(fake.module, "MAX_PAGES", 5):
+            fake.refresh(0)
+            self.assertEqual(fake.errors, [])
+            self.assertEqual(fake.state()["through"], self.now)
+
+    def test_forgejo_retry_delays_double_up_to_a_day(self):
+        with self.forgejo([[1]], {1: OSError("500")}) as fake:
+            at, delays = 0, []
+            for _ in range(11):
+                fake.refresh(at)
+                due = fake.rows("SELECT due FROM forgejo_retries")[0][0] - self.now
+                delays.append(round(due - at))
+                at = due
+            interval = fake.module.INTERVAL
+            self.assertEqual(delays[:4], [interval, 2 * interval, 4 * interval, 8 * interval])
+            self.assertEqual(delays[-1], fake.module.RETRY_MAX)
+
+    def test_scattered_forgejo_failures_are_not_an_outage(self):
+        pulls = {n: OSError("500") for n in (1, 2, 4, 5)}
+        with self.forgejo([[1, 2, 3, 4, 5, 6]], pulls) as fake:
+            fake.refresh(0)
+            self.assertEqual(fake.errors, [])
+            self.assertEqual(fake.rows("SELECT number FROM prs ORDER BY number"), [(3,), (6,)])
+            self.assertEqual(fake.rows("SELECT COUNT(*) FROM forgejo_retries"), [(4,)])
+
+    def test_forgejo_retries_stop_at_an_outage(self):
+        pulls = {n: OSError("500") for n in (1, 2, 4, 5)}
+        with self.forgejo([[1, 2, 3, 4, 5, 6]], pulls) as fake:
+            fake.refresh(0)
+            fake.refresh(fake.module.INTERVAL)
+            self.assertEqual(sum(p.startswith("/pulls/") for p in fake.requests), fake.module.OUTAGE)
+            # The one not reached stays due.
+            self.assertEqual(fake.rows("SELECT number FROM forgejo_retries WHERE attempts=1"), [(5,)])
+
+    def test_a_forgejo_pr_too_slow_for_the_retry_budget_backs_off(self):
+        with self.forgejo([[1, 2]], {1: OSError("500"), 2: OSError("500")}) as fake:
+            fake.refresh(0)
+            # Leave no listing work, so only the retries spend the clock.
+            state = dict(fake.state(), attempted=self.now + fake.module.INTERVAL)
+            fake.module._save(fake.db, fake.key, state)
+            fake.cost = 60
+            fake.refresh(fake.module.INTERVAL)
+            self.assertEqual(fake.rows("SELECT number,attempts FROM forgejo_retries ORDER BY number"), [(1, 2), (2, 1)])
+
+    def test_a_failed_incremental_forgejo_pass_waits_and_a_failed_backfill_does_not(self):
+        pages = [OSError("down")]
+        with self.forgejo(pages) as fake:
+            self.assertEqual(len(fake.refresh(0)), 1)
+            self.assertEqual(len(fake.refresh(1)), 1)
+            pages[0] = [1]
+            fake.refresh(2)
+            pages[0] = OSError("down")
+            at = 2 + fake.module.INTERVAL
+            self.assertEqual(len(fake.refresh(at)), 1)
+            self.assertEqual(fake.refresh(at + 1), [])
+            pages[0] = [1]
+            self.assertEqual(len(fake.refresh(at + fake.module.INTERVAL)), 2)
+            self.assertEqual(fake.state()["through"], self.now + at)  # still the window that failed
+
+    def test_a_failed_overlap_page_keeps_an_incremental_forgejo_checkpoint(self):
+        pages = [[1]]
+        with self.forgejo(pages) as fake:
+            fake.refresh(0)
+            interval = fake.module.INTERVAL
+            pages[:] = [[1], [2], OSError("slow page")]
+            fake.refresh(interval)
+            self.assertEqual(fake.state()["pass"]["page"], 3)
+            pages[1] = OSError("slow page")
+            fake.refresh(2 * interval)
+            self.assertEqual(fake.state()["pass"]["page"], 3)
+            pages[1:] = [[2], [3]]
+            self.assertIn("page=2", fake.refresh(3 * interval)[0])
+            self.assertEqual(fake.rows("SELECT COUNT(*) FROM prs"), [(3,)])
+
+    def test_another_hosts_forgejo_pr_is_read_once_and_not_counted(self):
+        other = dict(head=dict(label="roadmap/x-fleet-1752e85b-1", ref="r", sha="s"))
+        with self.forgejo([[1, 2]], {2: other}) as fake:
+            fake.refresh(0)
+            self.assertEqual(fake.rows("SELECT number FROM prs"), [(1,)])
+            self.assertEqual(fake.rows("SELECT worker FROM forgejo_prs WHERE number=2"), [(None,)])
+            fake.refresh(fake.module.INTERVAL)
+            self.assertFalse([p for p in fake.requests if p.startswith("/pulls/")])
+            self.assertEqual(fake.rows("SELECT * FROM forgejo_retries"), [])  # not mistaken for a lost row
+
+    def test_a_queued_forgejo_pr_listed_again_waits_for_its_retry(self):
+        with self.forgejo([[1]], {1: OSError("500")}) as fake:
+            interval = fake.module.INTERVAL
+            fake.refresh(0)
+            fake.refresh(interval)  # the second failure: due after two more intervals
+            self.assertEqual(len(fake.refresh(2 * interval)), 2)
+            self.assertFalse([p for p in fake.requests if p.startswith("/pulls/")])
+
+    def test_forgejo_landings_are_recognised_from_listings_and_retries_alike(self):
+        from tauceti_worker.activity_forgejo import BORS_MERGED_PREFIX, _observation
+
+        at = "2026-12-02T00:00:00Z"
+        epoch = datetime(2026, 12, 2, tzinfo=UTC).timestamp()
+        for title, state, merged, expected in (
+            ("feat: a", "open", False, ("OPEN", None)),
+            ("feat: a", "closed", False, ("CLOSED", None)),
+            ("feat: a", "closed", True, ("MERGED", epoch)),
+            (BORS_MERGED_PREFIX + "feat: a", "closed", False, ("CLOSED", epoch)),
+        ):
+            merge = dict(merged=merged, merged_at=at if merged else None)
+            item = dict(title=title, state=state, closed_at=at if state == "closed" else None)
+            with self.subTest(expected):
+                self.assertEqual(_observation(dict(item, pull_request=merge)), expected)
+                self.assertEqual(_observation(dict(item, **merge)), expected)
+
+    def test_a_complete_forgejo_pass_refreshes_unlisted_open_prs_only(self):
+        closed = dict(number=2, state="closed", title="t", closed_at="2026-12-02T00:00:00Z", pull_request={})
+        pages = [[1, closed, 3]]
+        with self.forgejo(pages) as fake:
+            fake.refresh(0)
+            fake.db.execute("UPDATE prs SET observed=? WHERE number=3", (self.now + 10**6,))
+            pages[:] = []
+            fake.refresh(fake.module.INTERVAL)
+            self.assertEqual(
+                fake.rows("SELECT number,observed FROM prs ORDER BY number"),
+                [(1, self.now + fake.module.INTERVAL), (2, self.now), (3, self.now + 10**6)],
+            )
+
+    def test_an_unfinished_forgejo_backfill_of_an_earlier_version_resumes(self):
+        with self.forgejo([[1], [2], [3], [4]]) as fake:
+            fake.refresh(0)
+            fake.db.execute("DELETE FROM meta WHERE key LIKE 'forgejo_prs%'")
+            old = dict(repo=fake.key, attempted=self.now, backfill=dict(started=self.now - 50, page=3))
+            fake.db.execute("INSERT INTO meta VALUES ('forgejo_prs',?)", (json.dumps(old),))
+            listed = fake.refresh(1)
+            self.assertIn("page=2", listed[0])
+            self.assertNotIn("since=", listed[0])
+            self.assertEqual(fake.state()["through"], self.now - 50)
+
+    def test_a_malformed_forgejo_listing_keeps_known_data_and_the_checkpoint(self):
+        pages = [[1]]
+        with self.forgejo(pages) as fake:
+            fake.refresh(0)
+            for broken in (ValueError("not JSON"), [dict(title="no number")]):
+                pages[0] = broken
+                fake.refresh(fake.module.INTERVAL)
+                self.assertEqual(len(fake.errors), 1)
+                self.assertEqual(fake.rows("SELECT number,state FROM prs"), [(1, "OPEN")])
+                self.assertEqual(fake.state()["through"], self.now)
+                fake.module._save(fake.db, fake.key, dict(through=self.now))  # due again
+
+    def test_a_truncated_forgejo_response_is_a_read_failure(self):
+        import http.client
+
+        from tauceti_worker import activity_forgejo
+
+        class Response(io.BytesIO):
+            def read(self, *args):
+                raise http.client.IncompleteRead(b"[")
+
+        with patch("urllib.request.urlopen", return_value=Response()), self.assertRaises(OSError):
+            activity_forgejo._get(activity_forgejo.repository({}), "/issues")
 
     def test_landed_forgejo_prs_record_lean_loc_and_review_passes_once(self):
         from tauceti_worker import activity_forgejo
