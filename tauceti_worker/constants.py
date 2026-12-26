@@ -62,7 +62,7 @@ REVIEW_PROVIDER_DOWN_EXIT = 3
 # not recognise and every report wedges. Bump this together with the two pins in
 # TauCetiRoadmap/.github/workflows/progress-*.yml.
 PROGRESS = os.environ.get("TAUCETI_PROGRESS_REPO", "TauCetiProject/TauCetiProgress")
-PROGRESS_REF = os.environ.get("TAUCETI_PROGRESS_REF", "ca96df8f0651b9bfe96f88ce845e517cf16646e0")
+PROGRESS_REF = os.environ.get("TAUCETI_PROGRESS_REF", "532f71be4a972ed166406960ed98e722ac93331b")
 # A repaired tool gets a fresh error budget. Failures of an older pinned release must not
 # permanently suppress progress after an upgrade; the attempt gap still limits retries.
 # Keep the usual immutable SHA readable, and hash other refs so a branch name containing
@@ -74,6 +74,9 @@ PROGRESS_ERROR_KEY = f"progress-err-{_PROGRESS_ERROR_REF}"
 PROGRESS_TTL = int(os.environ.get("TAUCETI_PROGRESS_TTL", "600"))  # seconds a `due` verdict stays fresh
 MAX_PROGRESS_ERRORS = 3  # consecutive failed progress rounds before backing off
 PROGRESS_ATTEMPT_GAP = int(os.environ.get("TAUCETI_PROGRESS_GAP", "28800"))  # min seconds between attempts
+# Audit rounds (docs/audit-queue.md#audit-rounds): the attempt time and the run of failed rounds.
+AUDIT_ATTEMPT_KEY = "audit-attempt-ts"
+AUDIT_ERROR_KEY = "audit-err"
 # Lines of a failing `tauceti-progress` subcommand echoed into the main log. The whole output is
 # saved to a file regardless; this is only how much of it a reader sees without opening that file.
 # Matches the 20 lines `agents.run_to_logfile` tails for the review engine.
@@ -364,14 +367,28 @@ ALLOWED_TASKS = [
 ]
 
 EXPLICIT_TASKS = ("security-audit",)
-WORK_TASKS = [*ALLOWED_TASKS, *EXPLICIT_TASKS]
+# Kinds a worker runs only when its configuration turns them on (`audit`: config.audits_enabled).
+# They have no dashboard key; `--only` names them like any other kind.
+CONFIGURED_TASKS = ("audit",)
+WORK_TASKS = [*ALLOWED_TASKS, *CONFIGURED_TASKS, *EXPLICIT_TASKS]
 
 # Priority for an unrestricted round. Resolve conflicts and adapt a broken Mathlib bump first, then
 # honor the project's globally paced progress reporting. The worker's fix/CI maintenance remains
 # ahead of fleet-wide reviews so author-action work cannot be starved by unrelated reviews. Roadmap
 # is the final fallback and is handled separately after these stages. The durable attempt breaker
 # keeps a stuck or rejected progress report from burning every round.
-AUTO_STAGES = ("rebase", "bump", "lint-repair", "progress", "fix-ci", "fix", "review", "overlap-fix", "overlap-scan")
+AUTO_STAGES = (
+    "rebase",
+    "bump",
+    "lint-repair",
+    "progress",
+    "audit",
+    "fix-ci",
+    "fix",
+    "review",
+    "overlap-fix",
+    "overlap-scan",
+)
 
 # The work units that act on an EXISTING pull request, and so are the ones `--pr` can target. The
 # others write reports, investigate Mathlib commits or open new PRs. They carry a
@@ -393,6 +410,7 @@ SANDBOX_DEFAULT = {t: True for t in WORK_TASKS}
 # than a working tree to roam. Its remaining exposure — merged PR descriptions reaching the model — is
 # bounded by the merge gate, which only ever admits two markdown files in one directory.
 SANDBOX_DEFAULT["progress"] = False
+SANDBOX_DEFAULT["audit"] = False  # like progress: bounded text in, one answer file out
 SANDBOX_DEFAULT["overlap-scan"] = False  # host investigation; publication stays outside the model
 
 

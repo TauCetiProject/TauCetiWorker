@@ -88,6 +88,8 @@ from .config import (
 )
 from .constants import (
     AGENT_NAMES,
+    AUDIT_ATTEMPT_KEY,
+    AUDIT_ERROR_KEY,
     AUTO_STAGES,
     CLAIM_TTL_S,
     CONTEST_CLAIM_TTL,
@@ -201,6 +203,11 @@ def want(only: list[str], task: str, source=None) -> bool:
             return False
     if task == "security-audit":
         return task in only
+    if task == "audit":
+        from .config import audits_enabled
+
+        # Named explicitly, the survey says why it is off rather than finding nothing to do.
+        return task in only if only else audits_enabled()
     if task == "review" and ((not only) or task in only):
         from .github import signs_scoreboards
 
@@ -1236,10 +1243,11 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
     # A focused progress worker otherwise throws away the survey's useful suppression reason here
     # and the manager can only display the generic fallback below. Keep unrestricted auto mode quiet:
     # progress is commonly not due there and roadmap/review contention can legitimately fall through.
-    if opts.only and "progress" in opts.only and sv.progress.suppressed:
-        reason = sv.progress.suppressed[0].reason
-        if reason:
-            raise NoProgress(f"progress: {reason}")
+    for stage in ("progress", "audit"):
+        if opts.only and stage in opts.only and sv.kind(stage).suppressed:
+            reason = sv.kind(stage).suppressed[0].reason
+            if reason:
+                raise NoProgress(f"{stage}: {reason}")
     for stage in ("overlap-fix", "overlap-scan"):
         if stage in opts.only and sv.kind(stage).suppressed:
             raise NoProgress(f"{stage}: {sv.kind(stage).suppressed[0].reason}")
@@ -1572,7 +1580,7 @@ def _selected_pr_matches(stage: str, c: Candidate, live, *, explicit=False) -> b
 def _still_actionable(stage: str, w: Worker, sv: Survey, c: Candidate, *, explicit=False) -> bool | None:
     from tauceti_tools.forge import GITHUB, RepositoryRef
 
-    if not c.pr and stage in ("roadmap",):
+    if not c.pr and stage in ("roadmap", "audit"):
         return True  # no pull request to re-read or to authorize on any source
     source_repository = getattr(c, "source_repository", None)
     if source_repository is not None:
@@ -1822,9 +1830,11 @@ def _run_github_stage(stage, fn, w, sv, c, opts, bubble):
         "bump": (f"bump-{pr}-{head}", f"bump-pr-{pr}"),
         "lint-repair": (f"lint-repair-{pr}-{head}", f"lint-repair-pr-{pr}"),
         "progress": (PROGRESS_ERROR_KEY,),
+        "audit": (AUDIT_ERROR_KEY,),
     }.get(stage, ())
     before = {key: w.counters.read(key) for key in keys}
-    admission_keys = (*keys, "progress-attempt-ts") if stage == "progress" else keys
+    attempt = {"progress": "progress-attempt-ts", "audit": AUDIT_ATTEMPT_KEY}.get(stage)
+    admission_keys = (*keys, attempt) if attempt else keys
     admission_before = {key: w.counters.read(key) for key in admission_keys}
     foreign_receipt = (
         w.cfg.state / f"rebase-foreign-launch-{pr}.json"
@@ -2114,6 +2124,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         "bump": do_bump,
         "lint-repair": do_lint_repair,
         "progress": do_progress,
+        "audit": do_audit,
         "roadmap": do_roadmap,
         "overlap-scan": do_overlap_scan,
         "overlap-fix": do_overlap_fix,
@@ -2127,6 +2138,8 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         what = roadmap_round_target(sv, c)
     elif stage == "progress":
         what = c.reason or "roadmap progress report"
+    elif stage == "audit":
+        what = c.reason or "section audit"
     else:
         what = c.reason or (c.head[:12] if c.head else "")
     if stage == "review":
@@ -2266,6 +2279,12 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
 
 
 # --- the work units (each runs on the host by default, or in bubble with --bubble) ---
+
+
+def do_audit(w, sv, c, opts, bubble):
+    from .audit_round import do_audit as run
+
+    return run(w, sv, c, opts, bubble)
 
 
 def do_overlap_scan(w, sv, c, opts, bubble):
@@ -4402,6 +4421,18 @@ class _SharedGitHubReads:
 
         with shared_github_environment():
             return self.gh.target_queue_landed(number, branch)
+
+    def target_queue_landing(self, number, branch):
+        from .worker_sources import shared_github_environment
+
+        with shared_github_environment():
+            return self.gh.target_queue_landing(number, branch)
+
+    def pr_view(self, number, fields):
+        from .worker_sources import shared_github_environment
+
+        with shared_github_environment():
+            return self.gh.pr_view(number, fields)
 
 
 def _target_reads(source):

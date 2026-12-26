@@ -6,6 +6,7 @@ inventory remains read-only; worker_survey adds native review and repair selecti
 
 from __future__ import annotations
 
+import os
 import random
 from dataclasses import asdict, dataclass
 
@@ -486,6 +487,14 @@ def worker_survey(
                 pending=pending,
             )
         result.omit_stale_totals()  # classification recounts the totals from every listed row
+    # An audit belongs to no source, so one source offers it: GitHub's survey where the worker has one.
+    if deep and "audit" in stages and os.environ.get("TAUCETI_WORKER_FORGES") == "forgejo":
+        from .audit_round import audit_due
+        from .survey import Candidate
+
+        due, reason = audit_due(cfg, counters)
+        kind = result.kind("audit")
+        (kind.actionable if due else kind.suppressed).append(Candidate(0, "", reason))
     for stage in ("rebase", "review", "fix", "fix-ci", "bump", "lint-repair"):
         kind = result.kind(stage)
         for candidate in kind.actionable + kind.suppressed:

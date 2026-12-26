@@ -27,3 +27,10 @@ source = "https://github.com/FormalFrontier/Etingof-RepresentationTheory-draft1"
 # claude_billing = "api"
 # budget = true
 # anthropic_api_key_file = "/absolute/path/to/anthropic.key"
+
+# Audit rounds beside the cascade, at most 10 assessments a day:
+# [[workers]]
+# id = "auditor"
+# audits = true
+# audits_per_day = 10
+# env = { TAUCETI_AUDIT_GOALS = "PadicSimpson" }
