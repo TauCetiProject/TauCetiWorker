@@ -40,6 +40,7 @@ class RoundContext:
         self.deadline = float(os.environ.get("TAUCETI_ROUND_DEADLINE") or (time.time() + ROUND_TIMEOUT))
         os.environ["TAUCETI_ROUND_DEADLINE"] = str(self.deadline)
         self._fd: int | None = None
+        self._lease = None
         self._cleanups: list = []
         self._done = False
         self.interrupted = False
@@ -62,6 +63,7 @@ class RoundContext:
                 raise ClaimCollision(f"{message} (still held after {wait:.0f}s)")
             raise Die(message)
         self._fd = fd
+        self._lease = self._pool_lease(wait)
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
         signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
         atexit.register(self._cleanup)
@@ -121,6 +123,39 @@ class RoundContext:
             log(f"resources: could not start sampling ({type(error).__name__}: {error})")
         return self
 
+    def _pool_lease(self, wait: float):
+        """The build pool's admission lease, shared, for the life of the round, so
+        `tauceti cleanup --release-pool` never deletes under it; called holding round.lock.
+
+        While a release holds it, a loop's round waits as for round.lock and then yields to the
+        next selection; a one-off round refuses. A lease file the path forbids never fails a round:
+        the release then cannot make it either, and refuses."""
+        from . import expanded_cache
+
+        pool = expanded_cache.root()
+        try:
+            fd = expanded_cache.lease(pool, wait=wait)
+        except BlockingIOError:
+            os.close(self._fd)
+            self._fd = None
+            message = f"the build pool {pool} is being released; worker '{self.cfg.wid}' starts no round meanwhile"
+            if wait:
+                raise ClaimCollision(f"{message} (still held after {wait:.0f}s)") from None
+            raise Die(message) from None
+        except OSError as error:
+            if not expanded_cache.lease_unavailable(error):
+                os.close(self._fd)
+                self._fd = None
+                raise Die(f"build pool lease not taken: {error}") from None
+            log(f"build pool lease not taken: {error}")
+            return None
+        if pool.is_dir():
+            try:
+                expanded_cache.record_user(self.cfg.state, pool)
+            except OSError as error:
+                log(f"build pool use not recorded: {error}")
+        return fd
+
     def add_cleanup(self, fn) -> None:
         self._cleanups.append(fn)
 
@@ -151,6 +186,9 @@ class RoundContext:
             except OSError:
                 pass
             self._fd = None
+        if self._lease is not None:
+            self._lease.close()
+            self._lease = None
 
     def __exit__(self, *exc) -> bool:
         self.interrupted = exc[0] in (SystemExit, KeyboardInterrupt)

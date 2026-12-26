@@ -181,6 +181,14 @@ def _keep_floor(pool, *, prune, stop, seconds):
         return None
     with contextlib.ExitStack() as held:
         try:
+            held.callback(expanded_cache.lease(pool).close)
+        except BlockingIOError:
+            return None  # the pool is being released (`retention.release_pool`)
+        except OSError as error:
+            if not expanded_cache.lease_unavailable(error):
+                return None
+            # Otherwise a release cannot take it either.
+        try:
             held.enter_context(locked(directory / "floor-prune.lock"))
         except BlockingIOError:
             return None  # another prune on this host is running
@@ -269,6 +277,35 @@ def initialize(pool):
         atomic_json(marker, dict(version=1, uid=os.getuid()))
     if pool.is_symlink() or pool.stat().st_uid != os.getuid():
         raise ValueError(f"build cache must be an owned directory, not a symlink: {pool}")
+
+
+def ownership_problem(pool):
+    """Why ``pool`` is not a build pool this user owns, or None; changes nothing, unlike
+    `initialize`, which adopts an empty directory. `retention.release_pool` asks before anything."""
+    pool = Path(os.path.abspath(pool))
+    if os.path.realpath(pool) != str(pool):
+        return f"the build pool {pool} is reached through a symlink"
+    try:
+        info = pool.lstat()
+    except FileNotFoundError:
+        return f"no build pool at {pool}"
+    except OSError as error:
+        return f"the build pool {pool}: {error}"
+    if not stat.S_ISDIR(info.st_mode):
+        return f"the build pool {pool} is not a directory"
+    if info.st_uid != os.getuid():
+        return f"the build pool {pool} is not owned by this user"
+    marker = pool / "owner.json"
+    if marker.is_symlink() or not marker.is_file():
+        return f"the build pool {pool} has no ownership record"
+    if read_json(marker) != dict(version=1, uid=os.getuid()):
+        return f"the build pool {pool} has an unrecognized ownership record"
+    from .canonical_store import NAMESPACE
+
+    for name in ("entries", "artifacts", "archives", "locks", NAMESPACE, f"{NAMESPACE}/objects", f"{NAMESPACE}/meta"):
+        if (pool / name).is_symlink():
+            return f"the build pool's {name} is a symlink"
+    return None
 
 
 def legacy_lock(pool, name, *, dry=False):
@@ -593,31 +630,81 @@ def identifying(entry, payload):
     return found
 
 
-def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_deadline=None):
+def collect(configs, *, releasing=False, **options):
     """``deadline`` bounds this collection; ``run_deadline`` (both time.monotonic()), the whole
-    collector run, which a full inventory may use up once a shorter one has missed its deadline."""
+    collector run, which a full inventory may use up once a shorter one has missed its deadline.
+
+    ``releasing`` (`retention.release_pool`) frees the pool on purpose, whatever the free space:
+    idle workers' build trees go, then every entry deleting which frees its data, working set
+    included, with its canonical object, except ``keep``. Nothing else in the pool is touched:
+    no staging, Mathlib archives, status files, or canonical sweep. ``locks_held``: the caller
+    holds the pool's lease and every worker's `round.lock` and build-tree lock.
+
+    Otherwise the collector holds the pool's admission lease shared, and leaves the pool alone
+    while a release holds it."""
+    pool = expanded_cache.root()
+    with contextlib.ExitStack() as held:
+        busy = False
+        if not releasing and not options.get("dry"):
+            # Whether or not the pool is owned yet: a round may make it meanwhile.
+            try:
+                held.callback(expanded_cache.lease(pool).close)
+            except BlockingIOError:
+                busy = True
+            except OSError as error:
+                busy = not expanded_cache.lease_unavailable(error)  # else a release cannot take it either
+        return _collect(configs, releasing=releasing, pool_released=busy, **options)
+
+
+def _collect(
+    configs,
+    *,
+    dry=False,
+    now=None,
+    opened=...,
+    deadline=None,
+    run_deadline=None,
+    releasing=False,
+    keep=(),
+    locks_held=False,
+    claimants=None,
+    identity=None,
+    pool_released=False,
+):
     from .retention import (
         LIFETIME,
         fresh_report,
+        mount_points,
         note,
         open_files,
         past,
         pressure_roots,
         reclaim_idle_build_trees,
+        release_kind,
         remove,
         workspace_idle,
     )
+    from .retention import kept as kept_path
 
     now = time.time() if now is None else now
     pool = expanded_cache.root()
     report = fresh_report(now)
     owned = False
-    if (pool / "owner.json").is_file():
+    if pool_released:
+        note(report, "protected", f"{pool}: being released")
+    elif (pool / "owner.json").is_file():
         try:
             initialize(pool)
             owned = True
         except (OSError, ValueError) as error:
             note(report, "errors", str(error))
+    if releasing and (
+        not owned or (identity is not None and (pool.stat().st_dev, pool.stat().st_ino) != tuple(identity))
+    ):
+        # The pool the release validated, or nothing at all: not even the private trees.
+        note(report, "errors", f"{pool}: not the build pool being released")
+        return report
+    mounts = mount_points() if releasing else []
     # Private cache reclamation must still work if sharing is disabled/unavailable.
     paths = list(dict.fromkeys(list(roots(configs, pool))[0 if owned else 1 :]))
     from .activity import root as activity_root
@@ -636,6 +723,10 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         opened=opened,
         dry=dry,
         deadline=None if deadline is None else time.monotonic() + max(0.0, deadline - time.monotonic()) / 2,
+        force=releasing,
+        keep=keep,
+        locks_held=locks_held,
+        claimants=claimants,
     )
     reclaimed_trees = bool(report.get("idle_build_trees", {}).get("workers"))
     protected = {
@@ -672,6 +763,9 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         # run on a large host, and what deletion needs here (each candidate's own links, free
         # space) it does not provide.
         mode, plan, reason = "skipped", None, "low free space"
+    elif releasing:
+        # No walk: deletion judges each candidate by its own links, and every worker is idle.
+        mode, plan, reason = "skipped", None, "release"
     elif mode == "estimated" and reclaimed_trees:
         # The last inventory counted the trees just deleted, and an estimate only ever grows it.
         mode, plan, reason = "skipped", None, "build trees reclaimed"
@@ -790,7 +884,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         if row["managed_bytes"] > row["limit_bytes"] or row["free_before"] < headroom(row["total"], LOW)
     ]
     pool_device = pool.stat().st_dev if owned else None
-    urgent = str(pool_device) in pressured
+    urgent = str(pool_device) in pressured or (owned and releasing)
     if owned:
         # Under the floor, pool collection is urgent whatever the inventory says.
         usage = shutil.disk_usage(pool)
@@ -854,7 +948,9 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     # or last hydrated if they have stopped since. A hydration under way extends it back to when it
     # began: the build before it may be the one it is reusing. A future time (a clock stepped back)
     # counts as now, and a deletion left half done is no reuse.
-    last, active, unpinned = expanded_cache.hydrations(pool, prune=not dry) if owned else (None, [], False)
+    last, active, unpinned = (
+        expanded_cache.hydrations(pool, prune=not dry and not releasing) if owned else (None, [], False)
+    )
     active = [min(value, now) for value in active]
     anchors = [] if last is None else [last]
     if last is None or unpinned:
@@ -878,6 +974,13 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     critical_marker = activity_root() / f"critical-{pool.stat().st_dev}.json" if owned else None
     critical = bool(critical_marker and read_json(critical_marker).get("active", False))
     kept_working_set = 0
+    if releasing:
+        # The release allowlist (`retention.release_kind`): pool entries only, less those kept.
+        candidates = [
+            candidate
+            for candidate in candidates
+            if release_kind(candidate[1], (), pool) == "pool entry" and not kept_path(candidate[1], keep)
+        ]
 
     def working(candidate, usage, cap):
         """Kept as the working set. Deleting it frees space only until the next round downloads it
@@ -907,13 +1010,13 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
             urgent = True  # free space fell below the floor during this run (rounds keep storing)
         if not urgent and now - stamp((clock, entry, key)) < LIFETIME:
             continue
-        if urgent and not dry and usage.free >= restored(usage, pool_floor) and remaining <= cap:
+        if not releasing and urgent and not dry and usage.free >= restored(usage, pool_floor) and remaining <= cap:
             urgent = False
             if now - stamp((clock, entry, key)) < LIFETIME:
                 continue
         if entry.parent.name in ("downloads", "staging", "helpers") and now - stamp((clock, entry, key)) < 4 * 3600:
             continue
-        if working((clock, entry, key), usage, cap):
+        if not releasing and working((clock, entry, key), usage, cap):
             kept_working_set += 1
             continue
         try:
@@ -923,7 +1026,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                 # between the look above and this lock: decide expiry again on the stamp now held.
                 if not urgent and now - stamp((clock, entry, key)) < LIFETIME:
                     continue
-                if working((clock, entry, key), usage, cap):
+                if not releasing and working((clock, entry, key), usage, cap):
                     kept_working_set += 1
                     continue
                 if disposable_stage and now - stamp((clock, entry, key)) < 4 * 3600:
@@ -963,25 +1066,49 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                 reclaimable = sum(
                     i.st_blocks * 512
                     for i, count in zip(infos, aliases, strict=True)
-                    if i.st_nlink <= (1 if entry.is_dir() else 0) + max(1, count)
+                    # A release counts the pool's own names exactly: a kept store's one link holds.
+                    if i.st_nlink <= (1 if entry.is_dir() else 0) + (count if releasing else max(1, count))
                 )
+                if releasing and (
+                    not reclaimable
+                    # A release keeps an entry any path outside the pool still links (a kept or
+                    # busy build tree, judged by the entry's own outputs), even if another of its
+                    # files is pool-only: the next hydration of that tree would miss it.
+                    or any(
+                        i.st_nlink > (1 if entry.is_dir() else 0) + count
+                        for p, i, count in zip(payload, infos, aliases, strict=True)
+                        if p.name in output_names
+                    )
+                ):
+                    report["linked_outside_pool"] = report.get("linked_outside_pool", 0) + 1
+                    continue
                 if not disposable_stage and urgent and now - stamp((clock, entry, key)) < LIFETIME and not reclaimable:
                     # Deleting it alone would free nothing: other names link all of its payload (a
                     # build tree outside the pool, or another entry with the same outputs).
                     report["no_reclaimable_payload"] = report.get("no_reclaimable_payload", 0) + 1
                     continue
+                if releasing and not guard.idle(*zip(payload, infos, strict=True), recent_ok=True):
+                    note(report, "protected", f"{entry}: open")
+                    continue
+                if releasing and (entry.with_name(entry.name + ".retention-deleting").exists() or mounts is None):
+                    # An earlier deletion staged beside it is the automatic collector's to finish,
+                    # and without the mount table a mount inside the entry cannot be ruled out.
+                    note(report, "protected", f"{entry}: left to the automatic collector")
+                    continue
                 unique = sum(p.stat().st_blocks * 512 for p in names if p.is_file() and p.stat().st_nlink == 1)
-                remove(entry, pool, report, dry=dry, check_users=False, mounts=[])
+                remove(entry, pool, report, dry=dry, check_users=False, mounts=mounts if releasing else [])
                 if not dry and not entry.exists():
                     remaining -= unique
                     removed_bytes[pool_device] = removed_bytes.get(pool_device, 0) + unique
+                    identities = {p.name: (i.st_dev, i.st_ino) for p, i in zip(payload, infos, strict=True)}
                     for old in names:
-                        if old.name == "entry.json" or not expanded_cache.ARTIFACT.fullmatch(old.name):
+                        if old.name not in identities or not expanded_cache.ARTIFACT.fullmatch(old.name):
                             continue
                         # The legacy copy and canonical object go together once only they link it;
-                        # a relink holding the object lock while it adopts the copy wins.
+                        # a relink holding the object lock while it adopts the copy wins. Only the
+                        # inode the entry held: a same-named object on another inode is the sweep's.
                         with contextlib.suppress(BlockingIOError):
-                            size = release(pool, old.name, guard)
+                            size = release(pool, old.name, guard, identity=identities.get(old.name))
                             remaining -= size
                             removed_bytes[pool_device] = removed_bytes.get(pool_device, 0) + size
         except BlockingIOError:
@@ -993,7 +1120,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     if kept_working_set:
         report["working_set_kept"] = kept_working_set
     for parent in (pool / "status", pool / "helpers"):
-        for path in parent.glob("*") if owned else ():
+        for path in parent.glob("*") if owned and not releasing else ():
             try:
                 if path.is_file() and not path.is_symlink() and now - path.stat().st_mtime > LIFETIME:
                     remove(path, pool, report, dry=dry, check_users=False, mounts=[])
@@ -1002,7 +1129,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     # Publication links its private staging file before making a canonical name,
     # so a canonical file with one remaining link is safely unreferenced.
     for directory in ("artifacts", "archives"):
-        for path in (pool / directory).glob("*") if owned else ():
+        for path in (pool / directory).glob("*") if owned and not releasing else ():
             if out_of_time():
                 break
             try:
@@ -1030,11 +1157,11 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         # the canonical sweep then evicts only what has expired. Free space may also have fallen
         # below the floor since this run began.
         usage, cap = limits(pool)
-        if urgent and usage.free >= restored(usage, pool_floor) and remaining <= cap:
+        if not releasing and urgent and usage.free >= restored(usage, pool_floor) and remaining <= cap:
             urgent = False
         elif usage.free < pool_floor:
             urgent = True
-    if owned:
+    if owned and not releasing:
         from .canonical_store import sweep
 
         sweeping = dict(urgent=urgent)
@@ -1110,7 +1237,14 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     # Only a full inventory knows each worker's private bytes. Under pressure, a collection without one
     # keeps the last full one's request open, as its selected worker may be in a long
     # round, rather than cancel it or let it lapse before the next full inventory.
-    if not dry and mode in ("estimated", "skipped", "unknown") and pressured:
+    if releasing:
+        if not dry:
+            # The last inventory counted what this release deleted: the next collection walks.
+            stored = read_json(record_path)
+            if isinstance(stored, dict) and stored.get("at"):
+                with contextlib.suppress(OSError):
+                    atomic_json(record_path, dict(stored, at=0))
+    elif not dry and mode in ("estimated", "skipped", "unknown") and pressured:
         asked = read_json(request)
         until = asked.get("until") if isinstance(asked, dict) else None
         if asked.get("workers") and isinstance(until, (int, float)) and not isinstance(until, bool) and until > now:

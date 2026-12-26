@@ -871,7 +871,9 @@ def below_low_water(path):
     return usage.free < headroom(usage.total, LOW, scaled=False)
 
 
-def reclaim_idle_build_trees(configs, report, *, opened, dry=False, deadline=None):
+def reclaim_idle_build_trees(
+    configs, report, *, opened, dry=False, deadline=None, force=False, keep=(), locks_held=False, claimants=None
+):
     """Below the low-water mark, delete the build trees and Lake stores of every worker with no
     round running (`worker_build_trees`); returns the bytes freed. The pool's names alone free
     nothing while an idle checkout links the same files (chungus2, 22 December 2026: 135 GiB of a
@@ -884,9 +886,13 @@ def reclaim_idle_build_trees(configs, report, *, opened, dry=False, deadline=Non
     and then the worker's Lake store too. Both locks are held only to rename each tree aside: a
     loop's next round waits for `round.lock` (`ROUND_LOCK_WAIT`) and then prepares a cold tree,
     while the staged trees are deleted after the locks are released, within ``deadline``; a later
-    run finishes what is left. Only the free space of a tree's own filesystem decides. The cost is
-    a rehydrated or rebuilt tree at each such worker's next round. Linux only: the build-tree lock
-    and the worker's home layout are only certain there."""
+    run finishes what is left. Only the free space of a tree's own filesystem decides, unless
+    ``force`` (`release_pool`, which also passes the paths to ``keep`` and allows only the
+    `release_kind` paths, and leaves the deletions earlier runs staged to the automatic
+    collector). With ``locks_held`` the caller holds every worker's `round.lock` and build-tree
+    lock already. ``claimants`` (default ``configs``) are every configuration whose claim on a
+    tree counts, deleted or not. The cost is a rehydrated or rebuilt tree at each such worker's next round.
+    Linux only: the build-tree lock and the worker's home layout are only certain there."""
     if opened is None or sys.platform != "linux":
         return 0  # without open-file observations, no tree can be judged unused
     from .background_relink import paused
@@ -897,7 +903,7 @@ def reclaim_idle_build_trees(configs, report, *, opened, dry=False, deadline=Non
     # A path two configurations claim (roots sharing a data directory) has no single owner whose
     # locks would make it safe: leave it.
     claims = {}
-    for cfg in configs:
+    for cfg in configs if claimants is None else claimants:
         for _, trees in worker_build_trees(cfg):
             for tree, _ in trees:
                 key = os.path.realpath(tree)
@@ -922,8 +928,9 @@ def reclaim_idle_build_trees(configs, report, *, opened, dry=False, deadline=Non
             if not cfg.state.is_dir() or cfg.state.is_symlink():
                 continue
             groups = worker_build_trees(cfg)
-            # A deletion an earlier run left behind is disposable and used by nothing.
-            for _, trees in groups:
+            # A deletion an earlier run left behind is disposable and used by nothing. A release
+            # leaves it to the automatic collector: it deletes only what it selected and kept not.
+            for _, trees in groups if not force else ():
                 for _, trash in trees:
                     if trash.is_dir() and not trash.is_symlink() and not past(deadline):
                         drain(trash)
@@ -939,7 +946,8 @@ def reclaim_idle_build_trees(configs, report, *, opened, dry=False, deadline=Non
                         for tree, trash in trees
                         if not (trash.exists() or trash.is_symlink())
                         and claims.get(os.path.realpath(tree), 0) == 1
-                        and below_low_water(tree)
+                        and (force or below_low_water(tree))
+                        and not (force and (kept(tree, keep) or release_kind(tree, [cfg]) is None))
                     ],
                 )
                 for checkouts, trees in groups
@@ -952,11 +960,14 @@ def reclaim_idle_build_trees(configs, report, *, opened, dry=False, deadline=Non
             round_lock = cfg.state / "round.lock"
             with contextlib.suppress(FileNotFoundError):
                 info = round_lock.stat()
-                if (info.st_dev, info.st_ino) in opened:
+                if (info.st_dev, info.st_ino) in opened and not locks_held:
                     note(report, "protected", f"{cfg.state}: a round is running")
                     continue
             renamed = []
-            with locked(round_lock, dry=dry), contextlib.nullcontext(True) if dry else paused(cfg.state) as idle:
+            with (
+                contextlib.nullcontext() if locks_held else locked(round_lock, dry=dry),
+                contextlib.nullcontext(True) if dry or locks_held else paused(cfg.state) as idle,
+            ):
                 if not idle:
                     note(report, "protected", f"{cfg.state}: a between-rounds relink holds the build tree")
                     continue
@@ -1612,6 +1623,281 @@ def run(*, dry=False, diagnostics_only=False, deadline=None):
         if not dry and not diagnostics_only:
             report["free_bytes"] = free_bytes(worker_state_root())
             atomic_json(root() / "cleanup.json", report)
+        return report
+
+
+RELEASE_KINDS = ("build tree", "Lake store", "pool entry")
+
+
+def release_kind(path, configs, pool=None):
+    """The kind of a path `release_pool` may delete (`RELEASE_KINDS`), or None. Only a checkout's
+    `.lake/build` (in place or parked between rounds), a worker's default Lake store and a pool
+    entry qualify: never a checkout, its sources or packages, nor a review clone."""
+    path = Path(os.path.abspath(path))
+    if os.path.realpath(path) != str(path):
+        return None  # a symlink on the way could lead anywhere
+    for cfg in configs:
+        for checkouts, trees in worker_build_trees(cfg):
+            for tree, _ in trees:
+                if Path(os.path.abspath(tree)) == path:
+                    return "build tree" if checkouts is not None else "Lake store"
+    if pool is not None:
+        entries = Path(os.path.abspath(pool)) / "entries"
+        from . import expanded_cache
+
+        if path.parent == entries and expanded_cache.HASH.fullmatch(path.name):
+            return "pool entry"
+    return None
+
+
+def kept(path, keep):
+    """Whether ``path`` is one of the ``keep`` paths, inside one, or holds one."""
+    path = Path(os.path.realpath(path))
+    for other in keep:
+        other = Path(os.path.realpath(other))
+        # A checkout's parked `.lake` sits beside it (`round_worktrees._park`).
+        for name in (other, *([other.with_name(other.name + ".lake-between-rounds")] if other.name else [])):
+            if path == name or path.is_relative_to(name) or name.is_relative_to(path):
+                return True
+    return False
+
+
+def _allocated(path):
+    """Allocated bytes under ``path``, each inode once, never following symlinks."""
+    seen, total = set(), 0
+    for root, dirs, files in os.walk(path, onerror=lambda error: None):
+        for name in files + dirs:
+            with contextlib.suppress(OSError):
+                info = os.lstat(os.path.join(root, name))
+                if (info.st_dev, info.st_ino) not in seen:
+                    seen.add((info.st_dev, info.st_ino))
+                    total += info.st_blocks * 512
+    return total
+
+
+def release_candidates(configs, pool):
+    """The paths `release_pool` may delete: each listed only if `release_kind` allows it."""
+    found = []
+    for cfg in configs:
+        if not cfg.state.is_dir() or cfg.state.is_symlink():
+            continue
+        for _, trees in worker_build_trees(cfg):
+            for tree, _ in trees:
+                if tree.is_dir() and not tree.is_symlink() and release_kind(tree, [cfg]):
+                    found.append(tree)
+    with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+        if not pool.is_symlink():
+            for entry in sorted((pool / "entries").iterdir()):
+                if entry.is_dir() and not entry.is_symlink() and release_kind(entry, (), pool):
+                    found.append(entry)
+    return found
+
+
+def release_plan(configs, pool, keep=()):
+    """Every path `release_pool` would consider, with its kind, allocated bytes and whether it is
+    kept. Bytes count hard links within the path once; links shared with other listed paths make
+    the total an upper bound on what is freed, and an entry a kept path links stays."""
+    return [
+        dict(
+            path=str(path),
+            kind=release_kind(path, configs, pool),
+            bytes=_allocated(path),
+            kept=kept(path, keep),
+        )
+        for path in release_candidates(configs, pool)
+    ]
+
+
+def release_blockers(configs, opened):
+    """Why the pool cannot be released now: workers whose `round.lock` or build-tree lock some
+    process has open (a round running, or a between-rounds relink). Observed only: no lock is
+    taken, no file made, no process signalled."""
+    from .background_relink import LOCK, worker_state
+
+    blockers = []
+    for cfg in configs:
+        if not cfg.state.is_dir() or cfg.state.is_symlink():
+            continue
+        for name, why in (("round.lock", "a round is running"), (LOCK, "the build-tree lock is held")):
+            with contextlib.suppress(FileNotFoundError):
+                info = (worker_state(cfg.state) / name).stat()
+                if (info.st_dev, info.st_ino) in opened:
+                    blockers.append(f"{cfg.wid}: {why}")
+                    break
+    return blockers
+
+
+def _release_roots():
+    """Every data root sharing this host's build pool, with its worker configurations."""
+    if not legacy_project():
+        return [(None, list(worker_configs()))]
+    previous = os.environ.get("TAUCETI_LEGACY_DATA_ROOT")
+    try:
+        roots = []
+        for path in sorted(data_roots()):
+            os.environ["TAUCETI_LEGACY_DATA_ROOT"] = str(path)
+            roots.append((path, list(worker_configs())))
+        return roots
+    finally:
+        if previous is None:
+            os.environ.pop("TAUCETI_LEGACY_DATA_ROOT", None)
+        else:
+            os.environ["TAUCETI_LEGACY_DATA_ROOT"] = previous
+
+
+def release_members(configs, pool):
+    """The workers whose rounds use ``pool`` (`expanded_cache.uses`, the record each round
+    writes), and why each other worker is left alone. A worker with no record, or whose rounds
+    use another pool (a different `TAUCETI_BUILD_CACHE_ROOT`), keeps all of its data."""
+    from . import expanded_cache
+
+    members, skipped = [], []
+    for cfg in configs:
+        if not cfg.state.is_dir() or cfg.state.is_symlink():
+            continue
+        if expanded_cache.uses(cfg.state, pool):
+            members.append(cfg)
+        else:
+            recorded = read_json(cfg.state / expanded_cache.USER_RECORD).get("pool")
+            skipped.append(
+                dict(
+                    worker=cfg.wid,
+                    reason=f"its rounds use {recorded}" if recorded else "no round has recorded its build pool",
+                )
+            )
+    return members, skipped
+
+
+def _hold_worker(held, cfg):
+    """Take a member's `round.lock` and build-tree lock for the whole release, or say why not.
+    Rounds wait for `round.lock` (`ROUND_LOCK_WAIT`) and then yield; a between-rounds relink
+    starts only with the build-tree lock. No process is signalled."""
+    from .background_relink import LOCK
+
+    for name, why in (("round.lock", "a round is running"), (LOCK, "the build-tree lock is held")):
+        fd = os.open(cfg.state / name, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600 if name == LOCK else 0o644)
+        held.callback(os.close, fd)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return f"{cfg.wid}: {why}"
+    return None
+
+
+def release_pool(*, dry=False, keep=()):
+    """`tauceti cleanup --release-pool`: free the shared build pool on purpose.
+
+    The pool must be one this user owns (`cache_storage.ownership_problem`), dry run included.
+    A real run holds, from before its checks until its last deletion, the collector's locks of
+    every data root, the pool's admission lease exclusively (`expanded_cache.lease`, which
+    rounds, between-rounds relinks and collectors of every installation hold shared), and the
+    `round.lock` and build-tree lock of each worker of this pool (`release_members`). It refuses,
+    deleting nothing, if any of them is held, or any discovered worker's lock is open. Then the
+    members' idle checkout build trees and Lake stores go (`reclaim_idle_build_trees`), then
+    every pool entry whose data no remaining tree links, with its own canonical object
+    (`cache_storage.collect` with ``releasing``: its locks, `held` and `canonical_store.Guard`).
+    Only `release_kind` paths are deleted, and none of the ``keep`` paths. A dry run takes no
+    lock and lists every path it would consider with its size, and the kept ones. The next round
+    on this host downloads its build again."""
+    from . import expanded_cache
+    from .activity import pin_root, root
+    from .cache_storage import collect, ownership_problem
+
+    if sys.platform != "linux":
+        raise Die("releasing the build pool requires Linux")
+    pin_root()
+    keep = [Path(os.path.abspath(path)) for path in keep]
+    missing = [str(path) for path in keep if not path.exists()]
+    if missing:
+        raise Die("--keep: no such path: " + ", ".join(missing))
+    pool = expanded_cache.root()
+    if str(pool) != os.path.realpath(pool):
+        # Every later step names the pool by this one string: no `..` or link to resolve.
+        raise Die(f"not releasing the build pool: {pool} is not its own canonical path")
+    problem = ownership_problem(pool)
+    if problem:
+        raise Die(f"not releasing the build pool: {problem}")
+    identity = (pool.stat().st_dev, pool.stat().st_ino)
+    with locked(root() / "cleanup.lock", dry=dry), contextlib.ExitStack() as held:
+        roots = _release_roots()
+        for path, _ in roots:
+            try:
+                held.enter_context(root_lock(worker_state_root() if path is None else path / "state", dry=dry))
+            except BlockingIOError:
+                raise Die(
+                    f"not releasing the build pool: another collector holds {path or worker_state_root()}"
+                ) from None
+        configs = [cfg for _, group in roots for cfg in group]
+        opened = open_files()
+        if opened is None:
+            raise Die("cannot release the build pool: open files cannot be observed on this host")
+        # Before this process opens any lock: its own descriptors would count.
+        blockers = release_blockers(configs, opened)
+        if blockers and not dry:
+            raise Die("not releasing the build pool: " + "; ".join(blockers))
+        members, skipped = release_members(configs, pool)
+        if not dry:
+            try:
+                held.callback(expanded_cache.lease(pool, exclusive=True).close)
+            except BlockingIOError:
+                raise Die(
+                    "not releasing the build pool: a round, between-rounds relink or collector is using it"
+                ) from None
+            except OSError as error:
+                raise Die(f"not releasing the build pool: its lease cannot be taken: {error}") from None
+            for cfg in members:
+                try:
+                    why = _hold_worker(held, cfg)
+                except OSError as error:
+                    why = f"{cfg.wid}: {error}"
+                if why:
+                    raise Die("not releasing the build pool: " + why)
+            # Under the lease and the workers' locks, nothing changes these any more: check again.
+            problem = ownership_problem(pool)
+            if problem or (pool.stat().st_dev, pool.stat().st_ino) != identity:
+                raise Die(f"not releasing the build pool: {problem or f'{pool} was replaced'}")
+            if [cfg.state for cfg in release_members(configs, pool)[0]] != [cfg.state for cfg in members]:
+                raise Die("not releasing the build pool: a worker's build pool changed meanwhile")
+        unmatched = [
+            str(path) for path in keep if not any(kept(row, [path]) for row in release_candidates(members, pool))
+        ]
+        if unmatched:
+            raise Die("--keep: matches no build tree, Lake store or pool entry: " + ", ".join(unmatched))
+        if dry:
+            plan = release_plan(members, pool, keep)
+            delete = [row for row in plan if not row["kept"]]
+            return dict(
+                release_pool=True,
+                dry_run=True,
+                blockers=blockers,
+                skipped_workers=skipped,
+                delete=delete,
+                keep=[row for row in plan if row["kept"]],
+                total_bytes=sum(row["bytes"] for row in delete),
+                errors=[],
+            )
+        devices = {}
+        for path in [pool, worker_state_root(), *(cfg.checkout for cfg in members)]:
+            with contextlib.suppress(OSError):
+                while not path.exists():
+                    path = path.parent
+                devices.setdefault(path.stat().st_dev, path)
+        before = {device: free_bytes(path) for device, path in devices.items()}
+        # Fresh open-file observations for deletion (the first may be minutes old on a large
+        # host). The members' locks are this process's own now; the other workers are observed.
+        member_states = {cfg.state for cfg in members}
+        opened = open_files()
+        if opened is None or release_blockers([cfg for cfg in configs if cfg.state not in member_states], opened):
+            raise Die("not releasing the build pool: a worker started a round meanwhile")
+        report = collect(
+            members, opened=opened, releasing=True, keep=keep, locks_held=True, claimants=configs, identity=identity
+        )
+        report["release_pool"] = True
+        report["skipped_workers"] = skipped
+        report["keep"] = [str(path) for path in release_candidates(members, pool) if kept(path, keep)]
+        report["free_before_bytes"] = sum(before.values())
+        report["free_bytes"] = sum(free_bytes(path) for path in devices.values())
+        report["freed_bytes"] = sum(max(0, free_bytes(path) - before[device]) for device, path in devices.items())
         return report
 
 
@@ -2322,9 +2608,22 @@ def run_all(*, dry=False, deadline=None):
 
 
 def cmd_cleanup(args):
+    if getattr(args, "release_pool", False) and (
+        args.install_timer or args.all_data_roots or args.max_seconds or args.fallback_marker
+    ):
+        raise Die("--release-pool takes only --dry-run and --keep")
+    if getattr(args, "keep", None) and not getattr(args, "release_pool", False):
+        raise Die("--keep applies only to --release-pool")
     if args.install_timer:
         install_timer()
         return 0
+    if getattr(args, "release_pool", False):
+        try:
+            report = release_pool(dry=args.dry_run, keep=getattr(args, "keep", None) or ())
+        except BlockingIOError:
+            raise Die("cleanup is already running") from None
+        print(json.dumps(report, indent=2))
+        return int(bool(report["errors"]))
     seconds = getattr(args, "max_seconds", None)
     marker = getattr(args, "fallback_marker", None)
     lease = contextlib.ExitStack()

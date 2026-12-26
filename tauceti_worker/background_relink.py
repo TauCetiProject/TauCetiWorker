@@ -404,6 +404,27 @@ def main(state_dir: str) -> int:
     path = state / REQUESTS
     rows = read_json(path)
     rows = rows if isinstance(rows, dict) else {}
+    # Each pool these passes may publish into, shared, until this pass ends: a release of one
+    # (`tauceti cleanup --release-pool`) holding it means no pass now, and the request stays.
+    leases = []
+    for pool in sorted(
+        {expanded_cache.root()}
+        | {
+            expanded_cache.root({**os.environ, **{k: str(v) for k, v in row["env"].items() if k in CARRIED}})
+            for row in rows.values()
+            if isinstance(row, dict) and isinstance(row.get("env"), dict)
+        }
+    ):
+        try:
+            leases.append(expanded_cache.lease(pool))
+        except OSError as error:
+            if isinstance(error, BlockingIOError) or not expanded_cache.lease_unavailable(error):
+                for held in leases:
+                    held.close()
+                os.ftruncate(fd, 0)
+                os.close(fd)
+                return 0
+            log(f"canonical store: build pool lease not taken: {error}")
     from .lake_prune import relink_first
 
     # The prune goes first (it shrinks what the relinks sweep), unless the next round stopped it
@@ -458,4 +479,6 @@ def main(state_dir: str) -> int:
     for pool in sorted(pools):
         if not stopping:
             keep_floor(pool, stop=lambda: bool(stopping))
+    for held in leases:
+        held.close()
     return 0

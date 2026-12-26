@@ -573,6 +573,44 @@ their name, once untouched for three days and unused by any process, oldest firs
 22 Dec 2026 left these behind whenever a check was terminated; its current sweep removes only the
 owner-named directories it now makes.
 
+`tauceti cleanup --release-pool` frees the shared build pool on purpose, for an operator who
+needs the space back now rather than when the automatic collector would let the pool's working set
+go (critically short space, or 72 hours). It runs only on Linux, on the pool the invoking
+environment selects (`TAUCETI_BUILD_CACHE_ROOT`, else the login user's), and refuses, dry run
+included, unless that path is canonical (no `..` or symlink) and names a directory this user owns
+with its ownership record, whose `entries`, `artifacts`, `archives`, `locks` and canonical store
+directories are not symlinks. Every round, between-rounds relink and automatic collector holds
+the pool's admission lease shared: `builds.release.lock` beside the pool and, once the pool is
+owned, `locks/release.lock` inside it. One that cannot make the lease for a reason of its own
+(not the path's, which stops a release too) does not use the pool. A real release takes the
+lease exclusively, with the collector locks of every data root and the `round.lock` and build-tree
+lock of each of the pool's workers, and holds them all until its last deletion. Under them it
+checks the pool's ownership, identity and membership again. Meanwhile a loop's
+round waits as for `round.lock` and then yields to its next selection, and a relink waits for
+the next pass. The release is refused, with nothing deleted, if any of those is held, or any
+discovered worker's `round.lock` or build-tree lock is open. No process is signalled. The pool's
+workers are those whose last round recorded this pool (`build-pool.json` in its state directory,
+with the pool's inode, which its recorded path must still name); a worker with no record, or whose rounds use another pool, keeps all of its data and is listed
+under `skipped_workers`. Otherwise it deletes the pool's idle workers' checkout build trees and
+Lake stores, as the collector does below the low-water mark, but not a tree another discovered
+worker also claims, nor the deletions an earlier run staged. It then deletes every pool entry whose data nothing else links, working set
+included, together with its own canonical object: only the inode the entry held, never through a
+symlinked directory. An entry with a staged deletion beside it, or with a mount inside it, stays. It uses the collector's entry locks and open-file checks. It reports
+`freed_bytes` across the filesystems involved. An entry whose outputs a remaining path still
+links stays, counted as `linked_outside_pool`. Other canonical objects, staging and Mathlib
+archives are left to the automatic collector, which also walks the pool afresh on its next run.
+The next round on the host downloads its build again.
+
+It deletes only three kinds of path (`retention.RELEASE_KINDS`): a checkout's `.lake/build` (in
+place or parked between rounds), a worker's default Lake store, and a pool entry. A path with a
+symlink anywhere on the way never qualifies. It never touches checkouts, their sources or
+`.lake/packages`, or review clones. `--keep PATH` (repeatable) keeps a tree, store or entry that is
+that path, lies inside it, or contains it; keeping a checkout also keeps its parked build tree. A
+`--keep` path that does not exist or matches nothing is refused. `--dry-run` takes no lock and
+deletes nothing. It lists every path it would consider, with its kind and allocated bytes, then a
+total, and lists the kept paths, the skipped workers and any workers that would block a real run. Files hard-linked between listed paths are
+counted in each, and an entry a kept path links will stay, so the total is an upper bound.
+
 On Linux, `tauceti cleanup --install-timer` installs a persistent hourly systemd
 user timer at low CPU/I/O priority, including a catch-up run after downtime. It is
 scoped to the selected project's storage roots; it does not discover other projects
