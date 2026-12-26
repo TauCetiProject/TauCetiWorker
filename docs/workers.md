@@ -797,7 +797,8 @@ for a host, `0` turns it off; the default never exceeds 15% of a small disk). Be
 collection is urgent, a running collection turns urgent as soon as free space falls below it, and
 urgent collection stops once free space is back above the floor (or above the fixed 60 GiB stop
 reserve or the start reserve, where either is higher); with the floor turned off it stops at the
-stop reserve as before. Urgent collection keeps the pool's working set: the entries reused since 6
+stop reserve as before. Urgent collection keeps the pool's working set: the entries (and Mathlib archives, downloads and
+stages) reused since 6
 hours (`WORKING_SET`) before the last hydration that completed began, or before a hydration still
 under way began, or before the completion that preceded it began, if earlier. Each hydration records itself under the pool's `hydrations/` while it
 runs and in `hydrated.json` once complete. The window also counts from the most recent reuse before

@@ -547,9 +547,6 @@ def _plan(record, pool, observed, now):
     at = _recorded_at(record)
     if not at or record.get("pool") != str(pool) or not isinstance(record.get("devices"), dict):
         return ("unknown", None) if waiting else ("full", "no inventory")
-    if record.get("stale"):
-        # It counted build trees deleted since (`collect`): only a walk tells what is left.
-        return ("unknown", None) if waiting else ("full", str(record["stale"]))
     estimate = {}
     for device, (_, usage, cap) in observed.items():
         row = record["devices"].get(str(device))
@@ -675,14 +672,6 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     elif mode == "estimated" and reclaimed_trees:
         # The last inventory counted the trees just deleted, and an estimate only ever grows it.
         mode, plan, reason = "skipped", None, "build trees reclaimed"
-    if reclaimed_trees and not dry and isinstance(record.get("devices"), dict):
-        # Nor may a later run's estimate count them: as an overage of the cap it would delete the
-        # working set. Only a walk that completes replaces the record; a deferred one keeps the mark.
-        record = dict(record, stale="build trees reclaimed")
-        try:
-            atomic_json(record_path, record)
-        except OSError as error:
-            note(report, "errors", f"{record_path}: {error}")
     if mode == "estimated":
         before = plan
         # Entries a checkout links are kept until a full inventory tells busy from idle checkouts,
@@ -880,15 +869,16 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     kept_working_set = 0
 
     def working(candidate, usage, cap):
-        """Kept as the working set. Deleting it frees space only until the next round downloads it
-        again (58 GiB on chungus2, ref 571): only critically short space or the size cap deletes it,
-        the cap only as this run's full inventory measured it. An estimate only ever grows, so it
-        can still count private data deleted since (a round's own cache cleanup); it may still
-        start a walk or delete colder entries."""
+        """Kept as the working set: any pool candidate reused since ``working_since`` (an entry, a
+        Mathlib archive, a download or stage), so keeping entries never moves deletion onto younger
+        files that oldest-first collection would have kept. Deleting it frees space only until the
+        next round downloads it again (58 GiB on chungus2, ref 571): only critically short space or
+        the size cap deletes it, the cap only as this run's full inventory measured it. An estimate
+        only ever grows, so it can still count private data deleted since (a round's own cache
+        cleanup); it may still start a walk or delete colder entries."""
         clock = stamp(candidate)
         return (
             urgent
-            and candidate[1].parent.name == "entries"
             and not candidate[1].name.endswith(".retention-deleting")
             and clock >= working_since
             and now - clock < LIFETIME
@@ -995,8 +985,10 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     for parent in (pool / "status", pool / "helpers"):
         for path in parent.glob("*") if owned else ():
             try:
-                info = path.lstat()
-                if path.is_file() and not path.is_symlink() and now - info.st_mtime > LIFETIME:
+                if not path.is_file() or path.is_symlink():
+                    continue
+                info = path.lstat()  # after the type checks, as close to the removal as the age check
+                if now - info.st_mtime > LIFETIME:
                     remove(path, pool, report, dry=dry, check_users=False, mounts=[])
                     if not dry and not path.exists() and info.st_nlink == 1:
                         # The cap check before and during the sweep counts it as gone.

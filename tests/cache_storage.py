@@ -1310,9 +1310,8 @@ class Storage(unittest.TestCase):
             self.assertTrue(all(entry.exists() for entry in entries))
             with patch.object(storage.shutil, "disk_usage", return_value=disk):
                 result = storage.collect([cfg], opened=set())
-        self.assertEqual(result["inventory"]["mode"], "full")
-        self.assertEqual(result["inventory"]["reason"], "build trees reclaimed")
-        self.assertTrue(all(entry.exists() for entry in entries), "under the cap once the tree went")
+        self.assertEqual(result["inventory"]["mode"], "estimated")  # as on main: no walk forced
+        self.assertTrue(all(entry.exists() for entry in entries), "an estimate never spends the working set")
 
     def test_an_estimate_over_the_cap_never_deletes_the_working_set(self):
         # A full walk found the pool over its cap; a round's own cache cleanup has since brought it
@@ -1332,31 +1331,6 @@ class Storage(unittest.TestCase):
             result = storage.collect([], opened=set())
         self.assertEqual(result["inventory"]["mode"], "estimated")
         self.assertFalse(cold.exists(), "colder entries still go for the estimated cap")
-        self.assertTrue(all(entry.exists() for entry in entries))
-
-    def test_a_deferred_walk_after_idle_trees_went_keeps_the_inventory_stale(self):
-        entries = [self.entry(f"{index:016x}", age=7200 + index) for index in range(3)]
-        cfg = self.worker("one", entries[0])
-        tree = cfg.checkout.with_name("checkout.lake-between-rounds") / "build"
-        disk = self.disk(67)
-        device = str(self.pool.stat().st_dev)
-        row = dict.fromkeys(storage._INVENTORY_KEYS, 0)
-        row.update(managed_bytes=8 * 1024**2, used_bytes=disk.total - disk.free)
-        now = time.time() - 60
-        atomic_json(self.inventory_record, dict(at=now, attempted_at=now, pool=str(self.pool), devices={device: row}))
-        with patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": str(1 / 1024)}):
-            with (
-                patch.object(
-                    storage.shutil, "disk_usage", side_effect=lambda path: self.disk(36 if tree.exists() else 45)
-                ),
-                patch.object(storage, "inventory", side_effect=storage.InventoryDeferred),
-            ):
-                result = storage.collect([cfg], opened=set())  # the trees go, then the walk misses its deadline
-            self.assertEqual(result["inventory"]["mode"], "deferred")
-            self.assertEqual(json.loads(self.inventory_record.read_text())["stale"], "build trees reclaimed")
-            with patch.object(storage.shutil, "disk_usage", return_value=disk):
-                result = storage.collect([cfg], opened=set())
-        self.assertNotEqual(result["inventory"]["mode"], "estimated")
         self.assertTrue(all(entry.exists() for entry in entries))
 
     def test_legacy_copies_deleted_for_the_cap_count_before_the_canonical_sweep(self):
@@ -1511,6 +1485,57 @@ class Storage(unittest.TestCase):
             self.pool, {}, now=time.time(), lifetime=retention.LIFETIME, remove=retention.remove, pressure=pressure
         )
         self.assertEqual(sum(path.exists() for path in objects), 2, "the relink's lease protects the rest")
+
+    def test_keeping_the_working_set_never_moves_deletion_onto_a_younger_mathlib_archive(self):
+        entries = [self.entry(f"{index:016x}", age=7200 + index) for index in range(3)]
+        archive = self.pool / "mathlib" / "Mathlib.ltar"
+        archive.parent.mkdir(parents=True)
+        archive.write_bytes(b"l" * 8192)
+        os.utime(archive, (time.time() - 3600,) * 2)
+        with patch.object(storage.shutil, "disk_usage", return_value=self.disk(95)):
+            result = storage.collect([], opened=set())
+        self.assertTrue(all(entry.exists() for entry in entries))
+        self.assertTrue(archive.exists(), "reused since the working set began: kept with it")
+        self.assertEqual(result["working_set_kept"], 4)
+
+    def test_an_expired_entry_linked_outside_the_pool_waits_for_a_walk_after_idle_trees_went(self):
+        # As on main: after idle trees went, the next run still uses its recent estimate, which keeps
+        # an entry a checkout outside the configured roots links until a full inventory decides.
+        cfg = self.worker("one", self.entry("a" * 16, age=7200))
+        disk = self.disk(105)
+        row = dict.fromkeys(storage._INVENTORY_KEYS, 0)
+        row.update(used_bytes=disk.total - disk.free)
+        now = time.time() - 60
+        record = dict(at=now, attempted_at=now, pool=str(self.pool), devices={str(self.pool.stat().st_dev): row})
+        atomic_json(self.inventory_record, record)
+        with patch.object(storage.shutil, "disk_usage", return_value=self.disk(36)):
+            result = storage.collect([cfg], opened=set())
+        self.assertEqual(result["idle_build_trees"]["workers"], [str(cfg.state)])
+        expired = self.entry("e" * 16, age=retention.LIFETIME + 3600)
+        (expired / "archive").write_bytes(b"u" * 8192)  # only the entry holds it
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        os.link(expired / "data", elsewhere / "data")
+        with patch.object(storage.shutil, "disk_usage", return_value=disk):
+            result = storage.collect([cfg], opened=set())
+        self.assertEqual(result["inventory"]["mode"], "estimated")
+        self.assertTrue(expired.exists())
+
+    def test_a_status_file_refreshed_during_its_type_checks_is_kept(self):
+        status = self.pool / "status" / "round.json"
+        status.parent.mkdir(parents=True)
+        status.write_text("{}")
+        os.utime(status, (0, 0))
+        real_is_file = Path.is_file
+
+        def is_file(path):
+            if path == status:
+                os.utime(status)  # a round replaces it meanwhile
+            return real_is_file(path)
+
+        with patch.object(Path, "is_file", is_file):
+            storage.collect([], opened=set())
+        self.assertTrue(status.exists())
 
     def test_the_canonical_sweep_stops_evicting_leased_objects_once_back_over_the_floor(self):
         from tauceti_worker import canonical_store
