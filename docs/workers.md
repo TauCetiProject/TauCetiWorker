@@ -799,7 +799,7 @@ urgent collection stops once free space is back above the floor (or above the fi
 reserve or the start reserve, where either is higher); with the floor turned off it stops at the
 stop reserve as before. Urgent collection keeps the pool's working set: the entries reused since 6
 hours (`WORKING_SET`) before the last hydration that completed began, or before a hydration still
-under way began, if earlier. Each hydration records itself under the pool's `hydrations/` while it
+under way began, or before the completion that preceded it began, if earlier. Each hydration records itself under the pool's `hydrations/` while it
 runs and in `hydrated.json` once complete; without that record (an older runtime) the window counts
 from the most recent reuse, or from the one before it while that is under an hour old. Deleting the
 working set frees space only until the next round downloads it again (chungus2, ref 571: about 58

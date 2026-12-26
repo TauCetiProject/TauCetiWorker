@@ -675,9 +675,9 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
     elif mode == "estimated" and reclaimed_trees:
         # The last inventory counted the trees just deleted, and an estimate only ever grows it.
         mode, plan, reason = "skipped", None, "build trees reclaimed"
-    if reclaimed_trees and mode != "full" and not dry and isinstance(record.get("devices"), dict):
+    if reclaimed_trees and not dry and isinstance(record.get("devices"), dict):
         # Nor may a later run's estimate count them: as an overage of the cap it would delete the
-        # working set. The next run walks (`_plan`).
+        # working set. Only a walk that completes replaces the record; a deferred one keeps the mark.
         record = dict(record, stale="build trees reclaimed")
         try:
             atomic_json(record_path, record)
@@ -895,6 +895,9 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         if out_of_time():
             break
         usage, cap = limits(pool)
+        if usage.free >= headroom(usage.total, LOW, scaled=False):
+            critical = False  # admission's latch releases here; a later fall starts afresh
+        critical = critical or usage.free < headroom(usage.total, CRITICAL)
         if not urgent and not dry and usage.free < pool_floor:
             urgent = True  # free space fell below the floor during this run (rounds keep storing)
         if not urgent and now - stamp((clock, entry, key)) < LIFETIME:
@@ -905,9 +908,6 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                 continue
         if entry.parent.name in ("downloads", "staging", "helpers") and now - stamp((clock, entry, key)) < 4 * 3600:
             continue
-        if usage.free >= headroom(usage.total, LOW, scaled=False):
-            critical = False  # admission's latch releases here; a later fall starts afresh
-        critical = critical or usage.free < headroom(usage.total, CRITICAL)
         if working((clock, entry, key), usage, cap):
             kept_working_set += 1
             continue
@@ -1014,6 +1014,8 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                     remove(path, pool, report, dry=dry, check_users=False, mounts=[])
                 if not dry and not path.exists():
                     removed_bytes[info.st_dev] = removed_bytes.get(info.st_dev, 0) + info.st_blocks * 512
+                    if info.st_dev == pool_device:
+                        remaining -= info.st_blocks * 512  # the cap check below and in the sweep
             except BlockingIOError:
                 note(report, "protected", str(path))
             except FileNotFoundError:
