@@ -35,7 +35,8 @@ from .constants import (
     AGY_CMD,
     AUTHORING_DEFAULTS,
     CLAUDE_CMD,
-    CODEX_AUTHORING_FALLBACK_MODEL,
+    CODEX_AUTHORING_FALLBACK_MODELS,
+    CODEX_DEFAULT_MODEL_MIN_CLI,
     CODEX_MODEL_ACCESS_TTL,
     EX_CLAIM_COLLISION,
     OPENROUTER_MODELS,
@@ -80,7 +81,11 @@ class AuthoringProfile:
     effort: str | None
     model_source: str
     effort_source: str
-    fallback_model: str | None = None
+    fallback_models: tuple[str, ...] = ()
+
+    @property
+    def fallback_model(self) -> str | None:
+        return self.fallback_models[0] if self.fallback_models else None
 
 
 def _validate_kiro_model_pin(model: str, source: str) -> str:
@@ -123,7 +128,11 @@ def resolve_authoring_profile(
 
     cli_model = cli_model.strip() if cli_model else None
     cli_effort = cli_effort.strip() if cli_effort else None
-    resolved_fallback_model = resolved_fallback_model.strip() if resolved_fallback_model else None
+    resolved_fallbacks = (
+        tuple(part.strip() for part in resolved_fallback_model.split(",") if part.strip())
+        if resolved_fallback_model
+        else ()
+    )
     key = provider.upper()
     model_env = f"TAUCETI_AUTHORING_{key}_MODEL"
     effort_env = f"TAUCETI_AUTHORING_{key}_EFFORT"
@@ -166,16 +175,16 @@ def resolve_authoring_profile(
         _reject_retired_opus(model, model_source)
     if effort and not re.fullmatch(r"[A-Za-z0-9._-]+", effort):
         raise Die(f"authoring effort for {provider} contains unsupported characters: {effort!r}")
-    fallback_model = None
+    fallback_models: tuple[str, ...] = ()
     if provider == "codex":
-        if resolved_fallback_model:
+        if resolved_fallbacks:
             # Internal loop-child handoff: the parent already resolved whether its model was a default
             # (eligible for fallback) or an operator pin. Without this provenance, pinning the resolved
             # Sol model into the child would accidentally turn the default into an explicit override.
-            fallback_model = resolved_fallback_model
+            fallback_models = resolved_fallbacks
         elif model_source == "repository default" and model == AUTHORING_DEFAULTS["codex"][0]:
-            fallback_model = CODEX_AUTHORING_FALLBACK_MODEL
-    return AuthoringProfile(provider, model, effort, model_source, effort_source, fallback_model)
+            fallback_models = CODEX_AUTHORING_FALLBACK_MODELS
+    return AuthoringProfile(provider, model, effort, model_source, effort_source, fallback_models)
 
 
 def _authoring_profile(value: AuthoringProfile | str) -> AuthoringProfile:
@@ -185,12 +194,21 @@ def _authoring_profile(value: AuthoringProfile | str) -> AuthoringProfile:
 _CODEX_MODEL_ERROR_STATUSES = {400, 403, 404}
 _CODEX_MODEL_ERROR_MESSAGE = re.compile(
     r"not supported when using codex"
+    r"|model requires a newer version of codex"  # reported in openai/codex#60686
     r"|does not exist or you do not have access"
     r"|(?:no|do not have) access to (?:this )?model"
     r"|model[_ ]not[_ ]found|model metadata for .*? not found"
     r"|unsupported model|invalid model|unknown model"
     r"|model .*?not entitled|not entitled to (?:this |use )?model",
     re.I,
+)
+# Since 0.165.0 Codex reports a `model_not_found` rejection as the provider's bare message, without the
+# status and code. Match those sentences whole, so other plain-text failures stay unclassified.
+_CODEX_PLAIN_MODEL_ERROR = re.compile(
+    r"The ['`][^'`]+['`] model is not supported when using Codex with a ChatGPT account\.?"
+    r"|The ['`][^'`]+['`] model requires a newer version of Codex\."
+    r" Please upgrade to the latest app or CLI and try again\.?"
+    r"|The (?:requested )?model ['`][^'`]+['`] does not exist(?: or you do not have access to it)?\.?"
 )
 _CODEX_MODEL_ACCESS_PROMPT = "Reply with exactly OK. Do not use tools."
 
@@ -227,6 +245,8 @@ def _codex_payload_details(payload) -> tuple[int | None, str | None, str | None]
     """Decode one Codex error payload into its HTTP status, message and error code."""
     if not isinstance(payload, str):
         return None
+    if _CODEX_PLAIN_MODEL_ERROR.fullmatch(payload.strip()):
+        return None, payload.strip(), "model_not_found"
     try:
         decoded = json.loads(payload)
     except (TypeError, ValueError):
@@ -248,6 +268,8 @@ def _codex_payload_details(payload) -> tuple[int | None, str | None, str | None]
 
 
 def _codex_model_rejected(status: int | None, message: str | None, code: str | None) -> bool:
+    if status is None:
+        return isinstance(message, str) and _CODEX_PLAIN_MODEL_ERROR.fullmatch(message) is not None
     return bool(
         status in _CODEX_MODEL_ERROR_STATUSES
         and (code == "model_not_found" or isinstance(message, str) and _CODEX_MODEL_ERROR_MESSAGE.search(message))
@@ -321,16 +343,40 @@ def _codex_probe_failure(model: str, result: subprocess.CompletedProcess[str]) -
     )
 
 
+def codex_model_accessible(cfg: Config, model: str) -> bool:
+    """Whether Codex serves `model` to this account and CLI; NoProgress when the probe cannot tell."""
+    # Reconfirm a rejection before reporting it. Both probes are trivial, read-only, and
+    # checkout-independent; the real authoring prompt is still executed exactly once.
+    for _ in range(2):
+        result = _codex_model_probe(cfg, model)
+        if result.returncode == 0:
+            return True
+        if not _codex_model_unavailable(result.returncode, result.stdout or ""):
+            raise _codex_probe_failure(model, result)
+    # Codex's own words can say which cause it is, such as an outdated CLI.
+    log(f"codex: {model} refused: {_codex_error_details(result.stdout or '')[1] or 'model_not_found'}")
+    return False
+
+
+def codex_default_unavailable(model: str) -> str:
+    """The two causes of a rejected default model, which Codex can report alike."""
+    return (
+        f"{model} is unavailable to this subscription or to this Codex CLI "
+        f"(it needs Codex {CODEX_DEFAULT_MODEL_MIN_CLI} or later)"
+    )
+
+
 def resolve_codex_model_access(cfg: Config, profile: AuthoringProfile) -> AuthoringProfile:
-    """Resolve a default Sol profile to Sol or Luna before the real task runs.
+    """Resolve a default Codex profile along its fallback chain before the real task runs.
 
     Explicit model pins have no fallback and bypass this probe. A confirmed result is cached per worker
     and account; failures that might be transient are never cached and never cause a downgrade.
     """
-    fallback = profile.fallback_model
-    if profile.provider != "codex" or not fallback:
+    fallbacks = profile.fallback_models
+    if profile.provider != "codex" or not fallbacks:
         return profile
 
+    chain = (profile.model, *fallbacks)
     fp = Quota(cfg).codex_account_fingerprint()
     cache_path = cfg.quota_cache / "codex-model-access.json"
     cached = _read_json_file(cache_path) or {}
@@ -340,42 +386,30 @@ def resolve_codex_model_access(cfg: Config, profile: AuthoringProfile) -> Author
         and not isinstance(fetched_at, bool)
         and time.time() - fetched_at <= CODEX_MODEL_ACCESS_TTL
     )
+    cached_selected = cached.get("selected_model")
     if (
         fp is not None
         and cached.get("fp") == fp
         and cached.get("primary_model") == profile.model
-        and cached.get("fallback_model") == fallback
+        and cached.get("fallback_models") == list(fallbacks)
         and age_ok
-        and isinstance(cached.get("available"), bool)
+        and isinstance(cached_selected, str)
+        and cached_selected in chain
     ):
-        available = cached["available"]
+        selected_model = cached_selected
     else:
-        first = _codex_model_probe(cfg, profile.model)
-        if first.returncode == 0:
-            available = True
-        elif _codex_model_unavailable(first.returncode, first.stdout or ""):
-            # Reconfirm entitlement before persisting a downgrade. Both probes are trivial, read-only,
-            # and checkout-independent; the real authoring prompt is still executed exactly once.
-            second = _codex_model_probe(cfg, profile.model)
-            if second.returncode == 0:
-                available = True
-            elif _codex_model_unavailable(second.returncode, second.stdout or ""):
-                available = False
-            else:
-                raise _codex_probe_failure(profile.model, second)
-        else:
-            raise _codex_probe_failure(profile.model, first)
+        selected_model = next((model for model in chain[:-1] if codex_model_accessible(cfg, model)), chain[-1])
 
         if fp is not None:
-            _record_codex_model_access(cfg, fp, profile, available)
+            _record_codex_model_access(cfg, fp, profile, selected_model)
 
-    if available:
-        return replace(profile, fallback_model=None)
-    log(f"codex: {profile.model} is unavailable to this subscription; using {fallback}")
-    return replace(profile, model=fallback, model_source="subscription fallback", fallback_model=None)
+    if selected_model == profile.model:
+        return replace(profile, fallback_models=())
+    log(f"codex: {codex_default_unavailable(profile.model)}; using {selected_model}")
+    return replace(profile, model=selected_model, model_source="subscription fallback", fallback_models=())
 
 
-def _record_codex_model_access(cfg: Config, fp: str, profile: AuthoringProfile, available: bool) -> None:
+def _record_codex_model_access(cfg: Config, fp: str, profile: AuthoringProfile, selected_model: str) -> None:
     cfg.quota_cache.mkdir(parents=True, exist_ok=True)
     _write_json_atomic(
         cfg.quota_cache / "codex-model-access.json",
@@ -383,14 +417,14 @@ def _record_codex_model_access(cfg: Config, fp: str, profile: AuthoringProfile, 
             "fetched_at": int(time.time()),
             "fp": fp,
             "primary_model": profile.model,
-            "fallback_model": profile.fallback_model,
-            "available": available,
+            "fallback_models": list(profile.fallback_models),
+            "selected_model": selected_model,
         },
     )
 
 
 def note_codex_round_rejection(cfg: Config, profile: AuthoringProfile, selected: AuthoringProfile) -> None:
-    """Cache a model miss that the authoring round itself hit, so the next round takes the fallback.
+    """Cache a model miss that the authoring round itself hit, so the next round takes the next fallback.
 
     The probe runs the host's `codex`; a Bubble round runs the sandbox image's, which can reject a
     model the host CLI accepts. ``profile`` is the unresolved default, ``selected`` what the round ran.
@@ -402,17 +436,23 @@ def note_codex_round_rejection(cfg: Config, profile: AuthoringProfile, selected:
     if not details or not _codex_model_rejected(*details):
         return
     detail = details[1] or details[2] or f"HTTP {details[0]}"
-    if selected.model != profile.model:
+    chain = (profile.model, *profile.fallback_models)
+    try:
+        idx = chain.index(selected.model)
+    except ValueError:
+        idx = len(chain) - 1
+    if idx >= len(chain) - 1:
         warn_red(f"codex: the authoring round rejected the fallback model {selected.model} ({detail})")
         return
+    next_model = chain[idx + 1]
     fp = Quota(cfg).codex_account_fingerprint()
     if fp is not None:
-        _record_codex_model_access(cfg, fp, profile, False)
+        _record_codex_model_access(cfg, fp, profile, next_model)
     warn_red(
-        f"codex: the authoring round rejected {profile.model} ({detail}) although the host model-access "
-        f"probe accepted it; the sandbox Codex CLI may be older than the host's. "
+        f"codex: the authoring round rejected {selected.model} ({detail}) although it was the "
+        f"selected model; the sandbox Codex CLI may be older than the host's. "
         + (
-            f"Later rounds use {profile.fallback_model} until the cached result expires."
+            f"Later rounds use {next_model} until the cached result expires."
             if fp is not None
             else "No Codex account fingerprint, so the miss is not cached."
         )

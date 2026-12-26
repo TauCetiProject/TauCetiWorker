@@ -824,13 +824,20 @@ only for testing and may stay logged out. Their skip lines for a missing or expi
 left to the operator`) are expected:
 do not report, file or log in again over them unless Kim asks ([Providers](repair-task.md#providers)).
 
-Codex through a ChatGPT account serves the default Sol profile (`gpt-6.1-sol`, with its probe and
-the `gpt-6-luna` fallback); no model pin is needed. A Codex CLI too old to know `gpt-6.1-sol` fails
-instead: it logs "Model metadata for `gpt-6.1-sol` not found" and the server answers `model_not_found`
-("The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account"), so the `codex`
-provider fails and the task falls through to `api`. That error means an outdated CLI, not an account
-limit: update it (`npm install -g @openai/codex@latest`) and restart the worker. On 2026-11-05 chungus
-had 0.154.0, which failed this way; 0.166.0 answers normally on the same Pro account.
+Codex through a ChatGPT account serves the default Sol profile (`gpt-6.2-sol`); no model pin is needed.
+The repair task runs that model directly, without the authoring workers' access probe and fallback
+chain. When it is refused, the `codex` provider fails and the task falls through to `api`. The host
+checks (`--check`, which the installer runs) therefore send the model one tiny request and fail when
+Codex confirms the refusal. They report `not checked` while the subscription could take no task (such
+as logged out, expired, over its pace or unmeasurable), and `not confirmed` after any other failure.
+
+An account without the model and a Codex CLI too old for it can get the same refusal: the server answers
+`model_not_found` ("The '<model>' model is not supported when using Codex with a ChatGPT account."), and
+Codex may first warn "Model metadata for `<model>` not found" in either case. A refusal that says the
+model "requires a newer version of Codex" points at the CLI. Check `codex --version` first: Codex's
+model catalog lists 0.166.0 as the minimum client for `gpt-6.2-sol`. To update it, run
+`npm install -g @openai/codex@latest` and restart the worker. On 2026-11-05 chungus had 0.154.0, which
+failed this way on `gpt-6.1-sol`; 0.166.0 answered normally on the same Pro account.
 
 ### Install and update
 

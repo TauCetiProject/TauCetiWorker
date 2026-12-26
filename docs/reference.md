@@ -152,12 +152,13 @@ already started keeps the list it began with.
 
 ## Codex model selection
 
-The committed Codex authoring profile defaults to `gpt-6.1-sol`. Before the real
+The committed Codex authoring profile defaults to `gpt-6.2-sol`. Before the real
 authoring task, the worker makes a tiny read-only Sol access probe and caches the
-result for one hour for that worker and ChatGPT account. It selects
-`gpt-6-luna` only after two consecutive structured 400, 403, or 404 rejections
-that identify a model-access problem. Rate limits, server errors, context errors,
-malformed output, and ordinary failures pause the round without downgrading. Both
+result for one hour for that worker and ChatGPT account. It steps down the
+fallback chain (`gpt-6.1-sol`, then `gpt-6-luna`) only after two consecutive
+structured 400, 403, or 404 rejections that identify a model-access problem for
+each skipped model. Rate limits, server errors, context errors,
+malformed output, and ordinary failures pause the round without downgrading. All
 probes are read-only, and the real authoring prompt is always executed exactly
 once.
 
@@ -495,7 +496,7 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_AGY_HOME` | login user's `$HOME` | Antigravity config/credential source home (preserves access across isolated worker homes; checked file-first for `.gemini/antigravity-cli/antigravity-oauth-token`). |
 | `TAUCETI_AGY_LINUX_BIN` | resolved `agy` binary | Override path to a Linux ELF `agy` binary mounted read-only into Bubble when the host CLI is not directly usable inside Linux containers. |
 | `TAUCETI_INHERIT_CLAUDE_CONFIG` | _(unset)_ | `1` gives an isolated worker your own `CLAUDE.md`, `settings.json`, and skills instead of its own. Off by default: a round should not depend on whose config dir it ran from, and personal instructions can contradict the task prompt. |
-| `TAUCETI_AUTHORING_CODEX_MODEL` / `TAUCETI_AUTHORING_CODEX_EFFORT` | `gpt-6.1-sol` (Luna fallback) / `high` | Codex authoring profile. An explicit model disables automatic fallback; unrelated host configuration remains available. |
+| `TAUCETI_AUTHORING_CODEX_MODEL` / `TAUCETI_AUTHORING_CODEX_EFFORT` | `gpt-6.2-sol` (`gpt-6.1-sol` → Luna fallback) / `high` | Codex authoring profile. An explicit model disables automatic fallback; unrelated host configuration remains available. |
 | `TAUCETI_AUTHORING_CLAUDE_MODEL` / `TAUCETI_AUTHORING_CLAUDE_EFFORT` | `claude-opus-5-6` / `high` | Claude authoring profile; the default is an exact model rather than the moving `opus` alias. |
 | `TAUCETI_CLAUDE_MODEL` | `claude-opus-5-6` | Claude review-model override. Host and Bubble reviews explicitly pass the same default model as authoring; authoring overrides remain independent. |
 | `TAUCETI_AUTHORING_KIRO_MODEL` / `TAUCETI_AUTHORING_KIRO_EFFORT` | `gpt-5.6-sol` / `high` | Exact Kiro authoring profile. `claude-opus-5` selects Opus; Kiro Auto is never used. |

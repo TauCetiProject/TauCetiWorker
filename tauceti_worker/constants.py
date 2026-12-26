@@ -315,14 +315,18 @@ AGENT_NAMES = {
 # Reproducible authoring defaults. Provider selection remains quota-driven; once
 # selected, host and bubble launchers consume this exact model/effort profile.
 # Claude reviews share this default; other review models follow the review engine's policy.
-CODEX_AUTHORING_FALLBACK_MODEL = "gpt-6-luna"
+CODEX_AUTHORING_FALLBACK_MODELS = ("gpt-6.1-sol", "gpt-6-luna")
 # A model entitlement normally changes only when an account's subscription changes. Keep the
 # side-effect-free access probe out of every round while still noticing an upgrade promptly.
 CODEX_MODEL_ACCESS_TTL = 3600
+# The oldest Codex CLI that serves the default Codex model below (`minimal_client_version` in Codex's
+# model catalog). An older client can be refused with the same error as an account without the model.
+CODEX_DEFAULT_MODEL_MIN_CLI = "0.166.0"
 AUTHORING_DEFAULTS = {
-    # Prefer flagship Sol for authoring. A cached preflight probe selects Luna only when Codex confirms
-    # that this repository default is unavailable to the current subscription.
-    "codex": ("gpt-6.1-sol", "high"),
+    # Prefer flagship Sol for authoring. A cached preflight probe walks CODEX_AUTHORING_FALLBACK_MODELS
+    # (gpt-6.1-sol, then gpt-6-luna) only when Codex confirms that a higher model is unavailable to the
+    # current subscription.
+    "codex": ("gpt-6.2-sol", "high"),
     # Pin Claude authoring and reviews to an exact model, not the moving opus alias.
     # The review engine must price a new model first, so update TauCetiReview before this default.
     "claude": ("claude-opus-5-6", "high"),

@@ -591,8 +591,8 @@ rather than wandering onto other work.
 
 | `--agent` | Model | Billing |
 | --- | --- | --- |
-| `auto` (default) | Codex (`gpt-6.1-sol` → Luna if unavailable, high) preferred; Claude (`claude-opus-5-6`, high) fallback | subscription, paced |
-| `codex` | `gpt-6.1-sol`, high effort; Luna fallback if Sol is unavailable | subscription, paced |
+| `auto` (default) | Codex (`gpt-6.2-sol` → `gpt-6.1-sol` → Luna if unavailable, high) preferred; Claude (`claude-opus-5-6`, high) fallback | subscription, paced |
+| `codex` | `gpt-6.2-sol`, high effort; `gpt-6.1-sol` → Luna fallback if unavailable | subscription, paced |
 | `claude` | `claude-opus-5-6`, high effort | subscription, paced |
 | `agy` | `gemini-pro-orchestrator-neon` (Orchestrator Neon; model IDs carry effort tiers; explicit-only) | subscription, paced (`agy -p /usage`) |
 | `kiro` | `gpt-5.6-sol`, high effort by default; exact `claude-opus-5` opt-in | subscription credits, unpaced |
@@ -604,6 +604,10 @@ That model needs Claude Code 2.1.354 or later; older clients report it as `unrec
 On the host, workers use the first `claude` on their `PATH`, so check its `claude --version`;
 the production hosts' install and update path is in `docs/production-config.md` (H27).
 Set `TAUCETI_CLAUDE_MODEL` to override reviews independently of the authoring profile.
+
+The default Codex model, `gpt-6.2-sol`, needs Codex 0.166.0 or later. The model is chosen with the
+first `codex` on the host's `PATH`, for Bubble rounds too, so check its `codex --version`: with an
+older client, rounds author on a fallback model.
 
 Set a default with `TAUCETI_AGENT`. Kiro and the OpenRouter agents are unpaced
 and never run on their own; you have to ask for them by name. Kiro always passes
@@ -621,7 +625,7 @@ TauCeti isolates Kiro's browser-login store so the persisted login cannot take
 precedence over the key.
 
 For an explicit provider, `--author-model` and `--author-effort` override the
-profile for one run. Pinning a Codex model also disables the automatic Luna
+profile for one run. Pinning a Codex model also disables the automatic
 fallback. Every authoring launch prints its effective provider, model, effort,
 and sandbox.
 
