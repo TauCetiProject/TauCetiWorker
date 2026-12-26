@@ -25,7 +25,7 @@
 #
 # Env: CLAIM_REPO (default TauCetiProject/TauCeti), TAUCETI_WORKER_ID (default host-pid),
 #      CLAIM_TTL (default 1500), CLAIM_GITDIR_BASE (per-repo scratch parent),
-#      CLAIM_GITDIR (explicit scratch object store override).
+#      CLAIM_GITDIR (explicit scratch object store override), CLAIM_DETAIL (kept in the lease).
 set -uo pipefail
 
 if [[ -n "${TAUCETI_SOURCE_BINDING:-}" ]]; then
@@ -72,14 +72,16 @@ lease_json() {
 # build_oid JSON — write an orphan commit (empty tree) whose message is JSON; print its oid.
 build_oid() { printf '%s' "$1" | g commit-tree "$(empty_tree)"; }
 
-# payload KEY EXPIRES — the lease JSON for a claim I'm taking now.
+# payload KEY EXPIRES — the lease JSON for a claim I'm taking now. CLAIM_DETAIL, when set, is kept
+# in it as `detail`: what exactly the holder does under KEY (a progress report: the report's branch).
 payload() {
     local n; n=$(now)
     jq -nc --arg s "tauceti-claim/v1" --arg o "$WID" --arg h "$(hostname)" \
         --argjson pid "$$" --argjson aq "$n" --argjson ex "$2" --arg res "$1" \
-        --arg observed "${CLAIM_OBSERVED_OID:-}" \
+        --arg observed "${CLAIM_OBSERVED_OID:-}" --arg detail "${CLAIM_DETAIL:-}" \
         '{schema:$s, owner:$o, host:$h, pid:$pid, acquired_at:$aq, expires_at:$ex,
-          resource:$res, observed_branch_oid:($observed | if . == "" then null else . end)}'
+          resource:$res, observed_branch_oid:($observed | if . == "" then null else . end)}
+         + (if $detail == "" then {} else {detail:$detail} end)'
 }
 
 # push_cas REF EXPECTED NEWOID — CAS push (EXPECTED="" ⇒ create-only). 0 win, 1 lost/rejected.
