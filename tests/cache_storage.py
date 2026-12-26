@@ -250,6 +250,15 @@ class Storage(unittest.TestCase):
             entry.mkdir(parents=True)
             (entry / name).write_bytes(b"x" * 8192)
             atomic_json(entry / "entry.json", {"data": {}})
+            os.utime(entry / "entry.json", (time.time() - storage.WORKING_SET - 4 * 3600,) * 2)  # colder
+            for key, age in (
+                ((("6", "7") if disabled else ("8", "9"))[0] * 16, storage.WORKING_SET_SETTLED + 60),
+                (
+                    (("6", "7") if disabled else ("8", "9"))[1] * 16,
+                    0,
+                ),
+            ):
+                self.entry(key, age=age)  # the working set, which an estimate never deletes for the cap
             legacy = self.pool / "artifacts" / name
             canonical = canonical_store.store(self.pool) / "objects" / name
             for alias in (legacy, canonical):
@@ -845,13 +854,15 @@ class Storage(unittest.TestCase):
     def test_an_estimated_collection_over_the_cap_still_deletes_what_only_the_pool_holds(self):
         with patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"}):
             storage.collect([])
-            young = self.entry(age=3600)  # urgent: under the cap, younger entries go too
+            young = self.entry(age=storage.WORKING_SET + 4 * 3600)  # over the cap, unexpired entries go too
+            kept = self.working_set()  # but not the working set: an estimate may overstate the cap's overage
             linked = self.entry("b" * 16, age=4 * 86400)
             os.link(linked / "data", self.root / "private")
             with patch.object(storage, "inventory", side_effect=AssertionError("walked")):
                 result = storage.collect([])
         self.assertEqual(result["inventory"]["mode"], "estimated")
         self.assertFalse(young.exists())
+        self.assertTrue(kept.exists())
         self.assertTrue(linked.exists())  # a checkout may be using it: the next full inventory decides
 
     def test_an_estimated_collection_keeps_the_last_full_inventorys_reclamation_request(self):
@@ -1178,6 +1189,31 @@ class Storage(unittest.TestCase):
             pass
         self.assertTrue((self.pool / cache.HYDRATED).is_file())
 
+    def test_the_first_completion_does_not_displace_a_slow_hydration_that_began_before_it(self):
+        # A live upgrade: no completion recorded yet, a slow hydration reusing the 11-hour build,
+        # then another round's hydration completes.
+        complete = [self.entry(f"{index:016x}", age=11 * 3600 + index) for index in range(3)]
+        with contextlib.ExitStack() as stack:
+            with patch.object(cache.time, "time", return_value=time.time() - 3600):
+                stack.enter_context(cache.hydrating(self.pool))
+            with patch.object(cache.time, "time", return_value=time.time() - 1800), cache.hydrating(self.pool):
+                pass
+            self.assertTrue((self.pool / cache.HYDRATED).is_file())
+            self.entry("e" * 16, age=1800)
+            with patch.object(storage.shutil, "disk_usage", return_value=self.disk(67)):
+                storage.collect([])
+        self.assertTrue(all(entry.exists() for entry in complete))
+
+    def test_an_older_completion_published_last_does_not_move_the_anchor_back(self):
+        with contextlib.ExitStack() as stack:
+            with patch.object(cache.time, "time", return_value=time.time() - 7200):
+                older = stack.enter_context(contextlib.ExitStack())
+                older.enter_context(cache.hydrating(self.pool))
+            with patch.object(cache.time, "time", return_value=time.time() - 3600), cache.hydrating(self.pool):
+                pass
+            older.close()  # the hydration that began first finishes last
+        self.assertAlmostEqual(cache.hydrations(self.pool)[0], time.time() - 3600, delta=60)
+
     def test_a_dead_hydrations_record_is_ignored_and_pruned(self):
         directory = self.pool / cache.HYDRATIONS
         directory.mkdir()
@@ -1187,16 +1223,16 @@ class Storage(unittest.TestCase):
         with patch.object(storage.shutil, "disk_usage", return_value=self.disk(67)):
             storage.collect([])
         self.assertFalse(old.exists(), "no hydration under way since 20 hours ago")
-        self.assertEqual(list(directory.iterdir()), [])
+        self.assertEqual([path.name for path in directory.iterdir()], [".lock"])
 
     def test_a_hydration_that_fails_records_no_completion(self):
         with self.assertRaises(RuntimeError), cache.hydrating(self.pool):
-            self.assertEqual(len(cache.hydrations(self.pool)[1]), 1)
+            self.assertEqual(cache.hydrations(self.pool)[1:], ([cache.hydrations(self.pool)[1][0]], True))
             raise RuntimeError("expansion failed")
-        self.assertEqual(cache.hydrations(self.pool), (None, []))
+        self.assertEqual(cache.hydrations(self.pool), (None, [], False))
         with cache.hydrating(self.pool):
             pass
-        last, active = cache.hydrations(self.pool)
+        last, active, _ = cache.hydrations(self.pool)
         self.assertAlmostEqual(last, time.time(), delta=60)
         self.assertEqual(active, [])
 
@@ -1266,6 +1302,26 @@ class Storage(unittest.TestCase):
         self.assertEqual(result["inventory"]["reason"], "build trees reclaimed")
         self.assertTrue(all(entry.exists() for entry in entries), "under the cap once the tree went")
 
+    def test_an_estimate_over_the_cap_never_deletes_the_working_set(self):
+        # A full walk found the pool over its cap; a round's own cache cleanup has since brought it
+        # under, which the estimate cannot see for up to 6 hours.
+        cold = self.entry("c" * 16, age=storage.WORKING_SET + 4 * 3600)
+        entries = [self.entry(f"{index:016x}", age=7200 + index) for index in range(3)]
+        disk = self.disk(110)
+        row = dict.fromkeys(storage._INVENTORY_KEYS, 0)
+        row.update(managed_bytes=8 * 1024**2, used_bytes=disk.total - disk.free)
+        now = time.time() - 60
+        record = dict(at=now, attempted_at=now, pool=str(self.pool), devices={str(self.pool.stat().st_dev): row})
+        atomic_json(self.inventory_record, record)
+        with (
+            patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": str(1 / 1024)}),
+            patch.object(storage.shutil, "disk_usage", return_value=disk),
+        ):
+            result = storage.collect([], opened=set())
+        self.assertEqual(result["inventory"]["mode"], "estimated")
+        self.assertFalse(cold.exists(), "colder entries still go for the estimated cap")
+        self.assertTrue(all(entry.exists() for entry in entries))
+
     def test_a_deferred_walk_after_idle_trees_went_keeps_the_inventory_stale(self):
         entries = [self.entry(f"{index:016x}", age=7200 + index) for index in range(3)]
         cfg = self.worker("one", entries[0])
@@ -1308,6 +1364,55 @@ class Storage(unittest.TestCase):
             storage.collect([], opened=set())
         self.assertFalse(orphan.exists())
         self.assertTrue(leased.exists(), "the pool was back under its cap once the orphan went")
+
+    def test_the_canonical_sweep_sees_free_space_fall_while_it_skips_leased_objects(self):
+        from tauceti_worker import canonical_store
+
+        directory = canonical_store.store(self.pool)
+        objects = [self.canonical_object(c * 16 + ".olean") for c in "abcd"]
+        (directory / "uses").mkdir(parents=True, exist_ok=True)
+        (directory / "uses" / "checkout.list").write_text("".join(path.name + "\n" for path in objects))
+        real_limits, real_sweep = storage.limits, canonical_store.sweep
+        state = dict(sweeping=False, judged=0)
+
+        def limits(path):
+            usage, cap = real_limits(path)
+            if state["sweeping"]:
+                state["judged"] += 1  # the sweep's pressure check: 110 GiB at the first, then 95
+                return self.disk(110 if state["judged"] == 1 else 95), cap
+            return usage, cap
+
+        def sweep(*args, **kwargs):
+            state["sweeping"] = True
+            return real_sweep(*args, **kwargs)
+
+        with (
+            patch.object(canonical_store, "PRESSURE_CHECK_SECONDS", 0),
+            patch.object(canonical_store, "sweep", sweep),
+            patch.object(storage, "limits", limits),
+            patch.object(storage.shutil, "disk_usage", return_value=self.disk(110)),
+        ):
+            storage.collect([], opened=set())
+        self.assertGreater(state["judged"], 1)
+        self.assertFalse(all(path.exists() for path in objects), "95 GiB is under the floor again")
+
+    def test_expired_leases_the_sweep_removes_count_against_the_cap(self):
+        from tauceti_worker import canonical_store
+
+        directory = canonical_store.store(self.pool)
+        leased = self.canonical_object("b" * 16 + ".olean")
+        (directory / "uses").mkdir(parents=True, exist_ok=True)
+        (directory / "uses" / "checkout.list").write_text(leased.name + "\n")
+        expired = directory / "uses" / "gone.list"
+        expired.write_bytes(b"g" * 4 * 1024**2)
+        os.utime(expired, (0, 0))
+        with (
+            patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": str(1 / 1024)}),  # 1 MiB
+            patch.object(storage.shutil, "disk_usage", return_value=self.disk(150)),
+        ):
+            storage.collect([], opened=set())
+        self.assertFalse(expired.exists())
+        self.assertTrue(leased.exists(), "the pool was back under its cap once the expired lease went")
 
     def test_the_canonical_sweep_stops_evicting_leased_objects_once_back_over_the_floor(self):
         from tauceti_worker import canonical_store

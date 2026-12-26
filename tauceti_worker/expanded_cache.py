@@ -161,44 +161,69 @@ HYDRATED = "hydrated.json"  # in the pool: when the last hydration that complete
 
 
 @contextlib.contextmanager
+def _hydration_metadata(pool):
+    """The short pool lock over hydration records: taking a record's prior completion and making
+    the record visible, publishing a completion and removing the record, and the collector's
+    snapshot of both. Never held while a hydration runs. Best effort: without it, records still
+    work, and a race only makes the collector keep more."""
+    stream = None
+    try:
+        directory = pool / HYDRATIONS
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        stream = (directory / ".lock").open("a+")
+        fcntl.flock(stream, fcntl.LOCK_EX)
+    except OSError as error:
+        log(f"expanded cache: hydration records unlocked: {error}")
+    try:
+        yield
+    finally:
+        if stream is not None:
+            stream.close()
+
+
+@contextlib.contextmanager
 def hydrating(pool):
     """Record a hydration under way and, once it completes, when it began.
 
     The pool collector keeps the build last hydrated in full and whatever a hydration under way
     may reuse (`cache_storage.collect`): a slow hydration's first batches must not make the
-    collector take the previous complete build for an old one. The record is held under an
-    exclusive flock and is visible only once locked, so one whose lock is free is a dead
-    hydration's. Recording is best effort: a hydration never fails for want of its record."""
+    collector take the previous complete build for an old one, nor may a later completion (another
+    round's build), so the record carries the completion before it began (``after``). The record
+    is held under an exclusive flock and is visible only once locked, so one whose lock is free is
+    a dead hydration's. Recording is best effort: a hydration never fails for want of its record."""
     directory = pool / HYDRATIONS
     started = time.time()
-    # The completion before this one began: what this hydration may be reusing, which a later
-    # completion (another round's build) must not displace while this one runs.
-    before = read_json(pool / HYDRATED).get("started_at")
     stream = temporary = path = None
-    try:
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd, temporary = tempfile.mkstemp(dir=directory, prefix=".pending-", suffix=".json")
-        stream = os.fdopen(fd, "w")
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        json.dump(dict(started_at=started, after=before if _number(before) else None, pid=os.getpid()), stream)
-        stream.flush()
-        path = directory / Path(temporary).name.removeprefix(".pending-")
-        os.replace(temporary, path)
-    except OSError as error:
-        log(f"expanded cache: hydration under way not recorded: {error}")
+    with _hydration_metadata(pool):
+        before = read_json(pool / HYDRATED).get("started_at")
+        try:
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd, temporary = tempfile.mkstemp(dir=directory, prefix=".pending-", suffix=".json")
+            stream = os.fdopen(fd, "w")
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            json.dump(dict(started_at=started, after=before if _number(before) else None, pid=os.getpid()), stream)
+            stream.flush()
+            path = directory / Path(temporary).name.removeprefix(".pending-")
+            os.replace(temporary, path)
+        except OSError as error:
+            log(f"expanded cache: hydration under way not recorded: {error}")
+    completed = False
     try:
         yield
-        last = read_json(pool / HYDRATED)
-        if not isinstance(last, dict) or not _number(last.get("started_at")) or last["started_at"] <= started:
-            try:
-                atomic_json(pool / HYDRATED, dict(started_at=started, finished_at=time.time()))
-            except OSError as error:
-                log(f"expanded cache: completed hydration not recorded: {error}")
+        completed = True
     finally:
-        with contextlib.suppress(OSError):
-            for name in (temporary, path):
-                if name is not None:
-                    Path(name).unlink(missing_ok=True)
+        with _hydration_metadata(pool):
+            if completed:
+                last = read_json(pool / HYDRATED).get("started_at")
+                if not _number(last) or last <= started:
+                    try:
+                        atomic_json(pool / HYDRATED, dict(started_at=started, finished_at=time.time()))
+                    except OSError as error:
+                        log(f"expanded cache: completed hydration not recorded: {error}")
+            with contextlib.suppress(OSError):
+                for name in (temporary, path):
+                    if name is not None:
+                        Path(name).unlink(missing_ok=True)
         if stream is not None:
             with contextlib.suppress(OSError):  # a buffered write that failed (ENOSPC) fails again
                 stream.close()
@@ -210,32 +235,38 @@ def _number(value):
 
 def hydrations(pool, *, prune=True):
     """(when the last completed hydration began or None, when each hydration under way began and
-    when the completion before it began, if any).
+    when the completion before it began, whether one under way has no such completion), read in
+    one snapshot under the records' lock.
 
     A record whose lock is free is a dead hydration's: ``prune`` deletes it, and a temporary
     record never renamed into place once it is a day old."""
-    last = read_json(pool / HYDRATED)
-    last = last.get("started_at") if isinstance(last, dict) else None
-    active = []
+    active, unpinned = [], False
     directory = pool / HYDRATIONS
-    for path in directory.glob("*.json") if directory.is_dir() and not directory.is_symlink() else ():
-        try:
-            if path.name.startswith("."):
-                if prune and time.time() - path.lstat().st_mtime > 86400:
-                    path.unlink(missing_ok=True)
-                continue
-            with path.open() as stream:
-                try:
-                    fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    record = json.loads(stream.read() or "{}")
-                    active.extend(value for value in (record.get("started_at"), record.get("after")) if _number(value))
+    with _hydration_metadata(pool) if directory.is_dir() else contextlib.nullcontext():
+        last = read_json(pool / HYDRATED).get("started_at")
+        for path in directory.glob("*.json") if directory.is_dir() and not directory.is_symlink() else ():
+            try:
+                if path.name.startswith("."):
+                    if prune and time.time() - path.lstat().st_mtime > 86400:
+                        path.unlink(missing_ok=True)
                     continue
-                if prune:
-                    path.unlink(missing_ok=True)
-        except (OSError, ValueError, AttributeError):
-            continue
-    return (last if _number(last) else None), active
+                with path.open() as stream:
+                    try:
+                        fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        record = json.loads(stream.read() or "{}")
+                        if _number(record.get("started_at")):
+                            active.append(record["started_at"])
+                            if _number(record.get("after")):
+                                active.append(record["after"])
+                            else:
+                                unpinned = True
+                        continue
+                    if prune:
+                        path.unlink(missing_ok=True)
+            except (OSError, ValueError, AttributeError):
+                continue
+    return (last if _number(last) else None), active, unpinned
 
 
 class LinkDeferred(Unavailable):

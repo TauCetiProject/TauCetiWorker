@@ -1515,6 +1515,9 @@ def _logged(phase, run):
     return report
 
 
+PRESSURE_CHECK_SECONDS = 5  # a sweep skipping leased objects still sees free space fall meanwhile
+
+
 def sweep(
     pool,
     report,
@@ -1535,8 +1538,8 @@ def sweep(
 
     Link counts are evidence, not a refcount: a checkout or private store that links an object
     keeps it alive. Names a checkout recorded at a recent relink are kept unless under pressure:
-    ``urgent`` at the start, then ``pressure(freed)`` (bytes freed so far) at the first candidate
-    and after each eviction.
+    ``urgent`` at the start, then ``pressure(freed)`` (bytes freed so far, expired leases
+    included) at the first candidate, after each eviction and every ``PRESSURE_CHECK_SECONDS``.
     ``stop()`` turning true ends the sweep like its deadline; ``report["evicted_objects"]`` counts
     the objects it evicted. ``housekeeping=False`` leaves expired leases and orphaned sidecars to
     the collector: their unlocked deletion can race a relink renewing them.
@@ -1553,7 +1556,7 @@ def sweep(
     if not objects.is_dir():
         return 0
     leased = None
-    freed, judged = 0, None
+    freed, judged, judged_at = 0, None, 0.0
     # Open descriptors add no link: protect every inode the collector saw open.
     guard = Guard(opened=opened)
     refused = rejected(pool)
@@ -1563,7 +1566,10 @@ def sweep(
             break
         with contextlib.suppress(FileNotFoundError):
             if now - lease.stat().st_mtime > lifetime:
+                size = lease.stat().st_blocks * 512
                 remove(lease, pool, report, dry=dry, check_users=False, mounts=[])
+                if not dry and not lease.exists():
+                    freed += size  # counted before pressure is judged: the pool shrank by it
     for entry in os.scandir(objects):  # Lazily: the store can hold millions of objects.
         path = Path(entry.path)
         if past(deadline):
@@ -1590,8 +1596,8 @@ def sweep(
                     aliases.append(old)
             if info.st_nlink > len(aliases):
                 continue
-            if pressure is not None and freed != judged:
-                judged = freed
+            if pressure is not None and (freed != judged or time.monotonic() - judged_at >= PRESSURE_CHECK_SECONDS):
+                judged, judged_at = freed, time.monotonic()
                 urgent = pressure(freed)
             if not urgent:
                 if leased is None:
