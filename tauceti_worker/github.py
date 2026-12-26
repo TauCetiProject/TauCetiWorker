@@ -1539,6 +1539,14 @@ class GitHub:
         """The newest state of one commit-status context on `sha`, fresh; "" when absent or unreadable."""
         return str(self.commit_status_row(sha, context).get("state", ""))
 
+    def commit_status_detail(self, sha: str, context: str) -> dict:
+        """The newest row of one commit-status context on `sha`, fresh, as `{"state", "description"}`
+        strings; {} when absent or unreadable."""
+        row = self.commit_status_row(sha, context)
+        if not row:
+            return {}
+        return {"state": str(row.get("state", "")), "description": str(row.get("description") or "")}
+
     def commit_status_row(self, sha: str, context: str) -> dict:
         """The newest commit status of one context on `sha` (its `state` and `description`), fresh;
         {} when absent or unreadable."""
@@ -1553,6 +1561,25 @@ class GitHub:
         except (ValueError, AttributeError):
             return {}
         return max(rows, key=lambda s: s.get("id") or 0) if rows else {}
+
+    def commit_status_history(self, sha: str, context: str) -> list[dict] | None:
+        """Every row one commit-status context has posted on `sha`, newest first, fresh, each as
+        `{"state", "description"}`. None when unreadable, or when `sha` has a full page (100) of status
+        rows, since the rest of the history would then be unseen."""
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            return None
+        with transport.read_context(fresh=True):
+            result = self._gh(["api", f"repos/{self.repo}/commits/{sha}/statuses?per_page=100"])
+        if result.returncode:
+            return None
+        try:
+            rows = json.loads(result.stdout)
+        except ValueError:
+            return None
+        if not isinstance(rows, list) or len(rows) >= 100 or not all(isinstance(s, dict) for s in rows):
+            return None
+        rows = sorted((s for s in rows if s.get("context") == context), key=lambda s: s.get("id") or 0, reverse=True)
+        return [{"state": str(s.get("state", "")), "description": str(s.get("description") or "")} for s in rows]
 
     def add_label(self, pr: int, name: str) -> bool:
         result = self._gh(["api", "-X", "POST", f"repos/{self.repo}/issues/{int(pr)}/labels", "-f", f"labels[]={name}"])

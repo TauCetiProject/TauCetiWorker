@@ -73,6 +73,53 @@ class RebaseBudgetUnavailable(ValueError):
 UNCHANGED_REVIEW_TTL = peer_claims.UNCHANGED_REVIEW_TTL_S
 
 
+def ci_failure_recurred_after_main_merge(counters, pr: int, head: str) -> bool:
+    """Whether `head` is the one a fix-ci attempt pushed after merging the base branch.
+
+    A red build on that head is a failure that recurred after a repair attempt and a main merge, so
+    it is evidence for closing the PR, once the closure confirms it is the same failure the attempt
+    set out to repair (`ci_failure_signature`). A fresh head without such an attempt, a head whose
+    only failure predates the attempt, or a head already found to fail differently, is not."""
+    recorded = getattr(counters, "ci_main_merge_head", None)
+    return bool(head) and recorded is not None and recorded(pr) == head
+
+
+def ci_closure_supported(survey) -> bool:
+    """Whether a spent red-CI PR in `survey` may be closed automatically: on GitHub only, for now.
+
+    The closure's evidence (the `build` status rows and their verdicts, the base compare, the push
+    receipt) is read from GitHub. A Forgejo source's spent red-CI PR stays open, as every spent
+    red-CI PR did before; Forgejo support is to follow separately."""
+    return not hasattr(survey, "source_repository")
+
+
+# PR CI's `build` status descriptions (TauCetiTools' pr-build.yml) that are a completed verdict on the
+# head's own sources. Anything else is not evidence for closing a PR: infrastructure, a build that never
+# ran, a check that did not complete or asks for a re-run, a check whose description also covers its
+# own failure to execute (the import header preflight, both shim expiry checks), and any description
+# PR CI adds later. The build verdict itself has one residual ambiguity: a Lean process killed in a way
+# CI does not classify as infrastructure (memory, say) is reported the same way. A description may
+# carry a suffix after "; " (bors staging's repair-output note), so each is matched as a prefix.
+CI_FAILURE_VERDICTS = (
+    "sandboxed build, audit, or simp-NF lint failed",
+    "a pre-build source check failed",
+)
+
+
+def ci_failure_signature(state, description) -> str:
+    """What failed, as PR CI's `build` status names it, if it is a completed verdict on the head.
+
+    The matching `CI_FAILURE_VERDICTS` entry, or "" for anything else (a state other than failure, or a
+    description not on that list). Two heads with the same signature failed in the same stage of the
+    same check; an empty signature is never evidence for closing a PR."""
+    from tauceti_tools.self_tested import red_build
+
+    text = " ".join(str(description or "").split())
+    if str(state or "").lower() != "failure" or not red_build(state, text):
+        return ""
+    return next((verdict for verdict in CI_FAILURE_VERDICTS if text.startswith(verdict)), "")
+
+
 class Counters:
     def __init__(self, cfg: Config):
         self.state = cfg.state
@@ -149,6 +196,48 @@ class Counters:
             f"rebase-foreign-launch-{pr}.json",
             json.dumps({"pr": pr, "head": head, "evidence_main": evidence, "integration_main": main}),
         )
+
+    def record_ci_main_merge(self, pr: int, *, start: str, head: str, main: str, failure: str) -> None:
+        """Remember that a fix-ci attempt launched at head `start`, failing with `failure` (its
+        `ci_failure_signature`), pushed `head`, which contains `main`, the base branch tip read before
+        the attempt started."""
+        self._atomic_write(
+            f"ci-main-merge-{pr}.json",
+            json.dumps({"start": start, "head": head, "main": main, "failure": failure, "at": time.time()}),
+        )
+
+    def _ci_main_merge(self, pr: int) -> dict:
+        try:
+            value = json.loads((self.state / f"ci-main-merge-{pr}.json").read_text())
+        except (OSError, ValueError):
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    def ci_main_merge_head(self, pr: int) -> str:
+        """The head a fix-ci attempt produced by merging the base branch, or "" if none is recorded,
+        the record names no failure, or that head was already found to fail differently."""
+        value = self._ci_main_merge(pr)
+        head, failure = value.get("head"), value.get("failure")
+        if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
+            return ""
+        if not isinstance(failure, str) or not failure or value.get("declined") == head:
+            return ""
+        return head
+
+    def ci_main_merge_failure(self, pr: int) -> str:
+        """The `ci_failure_signature` the recorded attempt set out to repair, or ""."""
+        failure = self._ci_main_merge(pr).get("failure")
+        return failure if isinstance(failure, str) else ""
+
+    def decline_ci_main_merge(self, pr: int, head: str) -> None:
+        """`head` failed differently from the recorded failure: it is no longer evidence for closing."""
+        value = self._ci_main_merge(pr)
+        if value.get("head") == head:
+            self._atomic_write(f"ci-main-merge-{pr}.json", json.dumps({**value, "declined": head}))
+
+    def clear_ci_main_merge(self, pr: int) -> None:
+        """Forget the recorded head: a later fix-ci attempt started, so the recorded one was not the last."""
+        (self.state / f"ci-main-merge-{pr}.json").unlink(missing_ok=True)
 
     def _rebase_progress(self, pr: int) -> dict | None:
         try:
@@ -339,6 +428,9 @@ class PRInfo:
     # A failed `scope` status on this head. For a self-tested head, which skips PR CI, PR status
     # posts it when the diff fails PR CI's size guards; queue admission refuses that head too.
     scope_failed: bool = False
+    # Every `build` status on this head is FAILURE. ERROR and the other BUILD_FAIL states may be
+    # infrastructure, so only this is evidence for retiring a PR without a model call.
+    build_failure_only: bool = False
     work_targets: tuple[str, ...] = ()
     origin_pr: str = ""
 
@@ -397,6 +489,7 @@ class PRInfo:
             author_is_bot=bool((d.get("author") or {}).get("is_bot")),
             build_success=bool(build_states) and all(s == "SUCCESS" for s in build_states),
             build_failed=any(s in BUILD_FAIL for s in build_states),
+            build_failure_only=bool(build_states) and all(s == "FAILURE" for s in build_states),
             labels=tuple((lb.get("name") or "") for lb in (d.get("labels") or [])),
             build_status_at=max([t for t in posted if t is not None], default=None),
             updated_at=str(d.get("updatedAt") or ""),
@@ -426,7 +519,7 @@ class Candidate:
     bump_integration_failure: bool = False
     bump_pending: bool = False  # an automatic bump taken before its build finished
     automatic_bump: bool = False  # the review bot's own bump PR, whose red head has unlimited rounds
-    final_resolution: bool = False  # existing own-PR fix or rebase budget is spent; resolve or close
+    final_resolution: bool = False  # existing own-PR fix, rebase or fix-ci budget is spent; resolve or close
     close_at_review_cap: bool = False  # an owned PR whose review errored MAX_REVIEW_ERRORS times: close it
     partial_history: bool = False  # selected from PR facts; the agent/engine investigates missing history
     rereview: bool = False  # a review of a PR already reviewed at an earlier head: closest to approval
@@ -1515,6 +1608,20 @@ def classify_survey(
         per_pr = counters.read(f"ci-pr-{p.number}")
         c.attempts, c.budget = per_head, MAX_CI_ATTEMPTS
         if per_head >= MAX_CI_ATTEMPTS or per_pr >= MAX_CI_PR_ATTEMPTS:
+            if (
+                ci_closure_supported(sv)
+                and sv.owns(p)
+                and not p.automatic_bump
+                and p.build_failure_only
+                and ci_failure_recurred_after_main_merge(counters, p.number, p.head_oid)
+            ):
+                # The build still fails on the head this worker's own fix-ci attempt produced by
+                # merging the base branch: neither a fresh head nor a one-off infrastructure failure.
+                # Dispatch closes it after re-reading the budgets, the claim and the live build status.
+                c.final_resolution = True
+                c.reason = "fix-ci attempts spent; close the authored PR"
+                sv.red_ci.actionable.append(c)
+                continue
             sv.red_ci.suppressed.append(c)
         else:
             sv.red_ci.actionable.append(c)

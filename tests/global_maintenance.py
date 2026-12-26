@@ -23,6 +23,8 @@ from tauceti_worker.work_units import RoundOpts, run_round
 
 work = importlib.import_module("tauceti_worker.work_units")
 HEAD = "a" * 40
+# PR CI's `build` description for a failed build (TauCetiTools pr-build.yml): a verdict on the head.
+VERDICT = "sandboxed build, audit, or simp-NF lint failed"
 branch_claimed_elsewhere = work._branch_claimed_elsewhere
 
 
@@ -80,13 +82,19 @@ class GlobalMaintenance(unittest.TestCase):
             rebase_requested=forbidden,
         )
         self.counter_values = {}
+        self.merged_heads = {}  # the head each PR's last fix-ci attempt pushed after merging main
+        self.declined = []  # (pr, head) found to fail differently from the repaired failure
         self.w = SimpleNamespace(
             cfg=cfg,
             gh=gh,
             claims=SimpleNamespace(),
             rs=ReviewState(cfg, gh),
             counters=SimpleNamespace(
-                read=lambda key: self.counter_values.get(key, 0), write=lambda k, v: self.counter_values.update({k: v})
+                read=lambda key: self.counter_values.get(key, 0),
+                write=lambda k, v: self.counter_values.update({k: v}),
+                ci_main_merge_head=lambda pr: self.merged_heads.get(pr, ""),
+                ci_main_merge_failure=lambda pr: VERDICT if self.merged_heads.get(pr) else "",
+                decline_ci_main_merge=lambda pr, head: self.declined.append((pr, head)),
             ),
         )
         self.opts = RoundOpts(
@@ -996,6 +1004,9 @@ class GlobalMaintenance(unittest.TestCase):
         if route == "rebase":
             sv, c, _ = self.rebase_fixture()
             return lambda: work._close_spent_pr(self.w, sv, c, stage="rebase")
+        if route == "fix-ci":
+            sv, c, _ = self.ci_fixture()
+            return lambda: work._close_spent_pr(self.w, sv, c, stage="fix-ci")
         sv, c, _ = self.spent_fixture()
         if route == "fix cap":
             return lambda: work._close_capped_pr(self.w, sv, c)
@@ -1011,7 +1022,7 @@ class GlobalMaintenance(unittest.TestCase):
 
         counters = self.w.counters
         # A claim error defers within the outage wait, then proceeds unclaimed; neither closes.
-        for route in ("rebase", "fix cap", "review cap"):
+        for route in ("rebase", "fix-ci", "fix cap", "review cap"):
             for wait in ("600", "0"):
                 with self.subTest(route=route, wait=wait):
                     self.w.counters = counters
@@ -1072,6 +1083,478 @@ class GlobalMaintenance(unittest.TestCase):
         ):
             self.assertEqual(work.dispatch("rebase", self.w, sv, c, self.opts), 0)
         self.assertEqual(close.call_args.kwargs["stage"], "rebase")
+
+    def test_spent_owned_fix_ci_is_selected_for_closure_only_on_failure(self):
+        from tauceti_worker.survey import MAX_CI_PR_ATTEMPTS
+
+        self.opts.only = ["fix-ci", "roadmap"]
+        self.counter_values["ci-pr-10"] = MAX_CI_PR_ATTEMPTS
+        flags = []
+        cases = (
+            ("FAILURE", HEAD, [("fix-ci", 10)]),
+            ("ERROR", HEAD, [("roadmap", 0)]),
+            # A head that no attempt of this worker pushed after merging main is not closed.
+            ("FAILURE", "", [("roadmap", 0)]),
+            ("FAILURE", "b" * 40, [("roadmap", 0)]),
+        )
+        for state, merged, expected in cases:
+            with self.subTest(state=state, merged=merged):
+                self.merged_heads[10] = merged
+                pr = row(10, "Other")
+                pr["pr"]["statusCheckRollup"] = [{"context": "build", "state": state}]
+                self.run_round([pr], lambda stage, c: flags.append(c.final_resolution) or 0)
+                self.assertEqual([(s, n) for s, n, *_ in self.calls][:1], expected)
+        self.assertEqual(flags[:1], [True])
+
+    def ci_fixture(self, **changes):
+        rollup = [{"context": "build", "state": "FAILURE"}]
+        changes = {"statusCheckRollup": rollup, "headRefName": "roadmap/work", "baseRefName": "main", **changes}
+        sv, _, live = self.spent_fixture(**changes)
+        self.counter_values[f"ci-10-{HEAD[:12]}"] = 3
+        self.merged_heads[10] = HEAD
+        self.build_status = {"state": "failure", "description": VERDICT}
+        self.w.gh.commit_status_detail = lambda sha, context: dict(self.build_status)
+        self.build_history = None  # every `build` row on the head, newest first; None: the newest alone
+        self.w.gh.commit_status_history = lambda sha, context: (
+            [dict(self.build_status)] if self.build_history is None else self.build_history
+        )
+        return sv, work.Candidate(10, HEAD, final_resolution=True), live
+
+    def test_spent_fix_ci_closure_needs_a_failure_after_this_heads_main_merge(self):
+        # The per-PR budget is spent, but this head never had an attempt of its own (a fresh push),
+        # or its red build predates the attempt (an infrastructure failure the attempt left alone).
+        for name, merged in (("fresh head", ""), ("older merged head", "b" * 40)):
+            for state in ("FAILURE", "ERROR"):
+                with self.subTest(name, state=state):
+                    self.counter_values.clear()
+                    sv, c, _ = self.ci_fixture(statusCheckRollup=[{"context": "build", "state": state}])
+                    self.counter_values.update({f"ci-10-{HEAD[:12]}": 0, "ci-pr-10": 5})
+                    self.merged_heads[10] = merged
+                    with patch.object(work, "gh_run") as mutation:
+                        self.assertIsNone(work._close_spent_pr(self.w, sv, c, stage="fix-ci"))
+                    mutation.assert_not_called()
+                    self.w.claims.begin_branch_work.assert_not_called()
+
+    def ci_attempt(
+        self,
+        *,
+        before,
+        pushed,
+        compare="ahead",
+        owner="science",
+        published=None,
+        status=None,
+        bubble=False,
+        recorded=None,
+        source=None,
+    ):
+        """Run do_fix_ci with the agent replaced: it moves the live head to `pushed`. `recorded` is a
+        head an earlier last attempt recorded; `source` the round's source binding."""
+        from tauceti_worker.survey import Counters
+
+        main = "c" * 40
+        sv = work.Survey(worker_id="test", me_login="science")
+        sv.open_prs = [PRInfo.from_json(row(10, "Other", author=owner)["pr"])]
+        self.w.counters = Counters(SimpleNamespace(state=Path(tempfile.mkdtemp(dir=self.tmp.name))))
+        for key, value in before.items():
+            self.w.counters.write(key, value)
+        if recorded:
+            self.w.counters.record_ci_main_merge(10, start="0" * 40, head=recorded, main=main, failure=VERDICT)
+        live = {"state": "OPEN", "headRefOid": HEAD}
+        reads = []
+
+        def api_jq(path, jq):
+            reads.append(path)
+            return main if path.endswith("/git/ref/heads/main") else compare
+
+        status = {"state": "failure", "description": VERDICT} if status is None else status
+
+        def commit_status_detail(sha, context):
+            reads.append(f"status {sha} {context}")
+            return dict(status)
+
+        self.w.gh = SimpleNamespace(
+            api_jq=api_jq, pr_view=lambda *_: dict(live), commit_status_detail=commit_status_detail
+        )
+        prompts = []
+
+        def agent(_w, _sv, c, *args, extra_prompt="", **kwargs):
+            prompts.append(extra_prompt)
+            live["headRefOid"] = pushed
+            if published is None and pushed != HEAD:
+                c.progress = {"published": pushed}  # this round's git-safe-push receipt
+            elif published:
+                c.progress = {"published": published}
+            return 0
+
+        with source or contextlib.nullcontext(), patch.object(work, "_do_fixlike", side_effect=agent):
+            self.assertEqual(work.do_fix_ci(self.w, sv, work.Candidate(10, HEAD), self.opts, bubble), 0)
+        return prompts[0], reads, main
+
+    def test_last_fix_ci_attempt_merges_main_and_records_the_pushed_head(self):
+        pushed = "d" * 40
+        cases = {
+            "last per-head attempt": ({f"ci-10-{HEAD[:12]}": 2}, "ahead", pushed),
+            "last per-PR attempt": ({"ci-pr-10": 4}, "ahead", pushed),
+            "base already contained": ({"ci-pr-10": 4}, "identical", pushed),
+            "pushed without the merge": ({"ci-pr-10": 4}, "diverged", ""),
+            "nothing pushed": ({"ci-pr-10": 4}, "ahead", ""),
+            "budget left": ({"ci-pr-10": 3}, "ahead", ""),
+        }
+        for name, (before, compare, recorded) in cases.items():
+            with self.subTest(name):
+                head = HEAD if name == "nothing pushed" else pushed
+                extra, reads, main = self.ci_attempt(before=before, pushed=head, compare=compare)
+                if name == "budget left":
+                    self.assertEqual(extra, "")
+                    self.assertEqual(reads, [])
+                else:
+                    self.assertIn("git merge --no-edit origin/main", extra)
+                    self.assertIn("closed without another repair attempt", extra)
+                self.assertEqual(self.w.counters.ci_main_merge_head(10), recorded)
+                if recorded:
+                    self.assertIn(f"compare/{main}...{pushed}", reads[-1])
+
+    def test_last_fix_ci_attempt_records_only_its_own_live_push(self):
+        # A peer's fresh head is not this round's push: no receipt, or a receipt the peer overtook.
+        for name, published in (("no receipt", ""), ("overtaken", "e" * 40)):
+            with self.subTest(name):
+                self.ci_attempt(before={"ci-pr-10": 4}, pushed="d" * 40, published=published)
+                self.assertEqual(self.w.counters.ci_main_merge_head(10), "")
+
+    def test_last_fix_ci_attempt_on_another_authors_pr_does_not_merge_main(self):
+        extra, reads, _ = self.ci_attempt(before={"ci-pr-10": 4}, pushed="d" * 40, owner="peer")
+        self.assertEqual((extra, reads), ("", []))
+        self.assertEqual(self.w.counters.ci_main_merge_head(10), "")
+
+    def test_failure_after_the_last_attempts_main_merge_closes_the_pr(self):
+        pushed = "d" * 40
+        self.ci_attempt(before={"ci-pr-10": 4}, pushed=pushed)
+        counters = self.w.counters
+        sv, _, live = self.ci_fixture(headRefOid=pushed)
+        self.w.counters = counters
+        c = work.Candidate(10, pushed, final_resolution=True)
+        with patch.object(work, "gh_run", side_effect=lambda *a, **k: live.update(state="CLOSED")) as mutation:
+            self.assertEqual(work._close_spent_pr(self.w, sv, c, stage="fix-ci"), 0)
+        self.assertIn(f"could not make CI pass at head `{pushed}`", mutation.call_args.args[0][-1])
+
+    def test_ci_failure_signature_is_only_a_completed_verdict(self):
+        from tauceti_worker.survey import ci_failure_signature
+
+        self.assertEqual(ci_failure_signature("failure", VERDICT), VERDICT)
+        # Bors staging appends a note on repair outputs, which varies from run to run.
+        self.assertEqual(ci_failure_signature("failure", VERDICT + "; reused 12 repair outputs"), VERDICT)
+        self.assertEqual(
+            ci_failure_signature("FAILURE", "a pre-build source check   failed; see the failed guard step"),
+            "a pre-build source check failed",
+        )
+        for state, description in (
+            ("error", VERDICT),
+            ("pending", VERDICT),
+            ("success", "ok"),
+            ("failure", ""),
+            ("failure", "infrastructure failure: the CI host ran out of threads; CI recovery retries once"),
+            ("failure", "infrastructure failure: a runner setup step failed; CI recovery retries once"),
+            ("failure", "build not run \u2014 complete source fetch failed; re-run pr-build"),
+            ("failure", "build not run \u2014 tested H/B/T identity missing or invalid"),
+            ("failure", "build not run \u2014 see the scope check"),
+            ("failure", "dot-notation lint did not complete; re-run pr-build"),
+            # The probe can fail to execute (Lean unable to inspect Mathlib), not only reject sources.
+            ("failure", "shim expiry probe failed \u2014 see failed checker step"),
+            # These checks report their own failure to execute (a killed Lean driver, a bubblewrap
+            # launch failure) with the same description as a rejection.
+            ("failure", "import header preflight failed \u2014 see importing-file/header diagnostics"),
+            ("failure", "shim expiry metadata invalid \u2014 see failed checker step"),
+            ("failure", "Mathlib replacements landed \u2014 autonomous shim migration required"),
+            ("failure", "integration with captured main conflicts; the PR needs a rebase onto main, see H/B in run"),
+            ("failure", "a description PR CI does not use yet"),
+        ):
+            with self.subTest(state=state, description=description):
+                self.assertEqual(ci_failure_signature(state, description), "")
+
+    def test_spent_fix_ci_closure_needs_the_same_failure_on_the_merged_head(self):
+        other = "import header preflight failed \u2014 see importing-file/header diagnostics"
+        infra = "infrastructure failure: the build ran past the hosted runner time limit; CI recovery retries once"
+        cases = {
+            "different verdict": ({"state": "failure", "description": other}, True),
+            # Both are source verdicts, but not the one the last attempt set out to repair.
+            "the other source verdict": (
+                {"state": "failure", "description": "a pre-build source check failed; see the failed guard step"},
+                True,
+            ),
+            "infrastructure as FAILURE": ({"state": "failure", "description": infra}, True),
+            "build never ran": ({"state": "failure", "description": "build not run \u2014 see the scope check"}, True),
+            "shim probe error": (
+                {"state": "failure", "description": "shim expiry probe failed \u2014 see failed checker step"},
+                True,
+            ),
+            # Not a completed failure: no evidence either way, so the head is not declined for good.
+            "unreadable": ({}, False),
+            "pending re-run": ({"state": "pending", "description": VERDICT}, False),
+        }
+        for name, (status, declined) in cases.items():
+            with self.subTest(name):
+                self.counter_values.clear()
+                self.declined.clear()
+                sv, c, _ = self.ci_fixture()
+                self.build_status = status
+                with patch.object(work, "gh_run") as mutation:
+                    self.assertIsNone(work._close_spent_pr(self.w, sv, c, stage="fix-ci"))
+                mutation.assert_not_called()
+                self.assertEqual(self.declined, [(10, HEAD)] if declined else [])
+
+    def test_spent_fix_ci_closure_ignores_the_repair_output_note(self):
+        sv, c, live = self.ci_fixture()
+        self.build_status = {"state": "failure", "description": VERDICT + "; no repair outputs"}
+        with patch.object(work, "gh_run", side_effect=lambda *a, **k: live.update(state="CLOSED")) as mutation:
+            self.assertEqual(work._close_spent_pr(self.w, sv, c, stage="fix-ci"), 0)
+        self.assertIn(f"still fails the same way ({VERDICT})", mutation.call_args.args[0][-1])
+        self.assertEqual(self.declined, [])
+
+    def test_last_fix_ci_attempt_without_a_verdict_does_not_merge_main(self):
+        # An infrastructure failure, a build that never ran or a re-run in progress is no failure to
+        # compare against later, so the last attempt runs as an ordinary one and records nothing.
+        for status in (
+            {
+                "state": "failure",
+                "description": "infrastructure failure: a runner setup step failed; CI recovery retries once",
+            },
+            {"state": "failure", "description": "build not run \u2014 complete source fetch failed; re-run pr-build"},
+            {"state": "pending", "description": ""},
+            {},
+        ):
+            with self.subTest(status=status):
+                extra, reads, _ = self.ci_attempt(before={"ci-pr-10": 4}, pushed="d" * 40, status=status)
+                self.assertEqual(extra, "")
+                self.assertIn(f"status {HEAD} build", reads)
+                self.assertEqual(self.w.counters.ci_main_merge_head(10), "")
+
+    def test_last_fix_ci_attempt_in_bubble_does_not_merge_main(self):
+        # A bubble push leaves no git-safe-push receipt on the host, so it could never be recorded.
+        extra, reads, _ = self.ci_attempt(before={"ci-pr-10": 4}, pushed="d" * 40, bubble=True)
+        self.assertEqual((extra, reads), ("", []))
+        self.assertEqual(self.w.counters.ci_main_merge_head(10), "")
+
+    def test_a_later_fix_ci_attempt_drops_the_head_an_earlier_one_recorded(self):
+        # HEAD was recorded by an earlier last attempt (its per-head budget, say). The attempt that
+        # spends the per-PR budget leaves no evidence of its own: it pushed nothing, or found no
+        # verdict to compare. The earlier record is not evidence about this final attempt.
+        infra = {"state": "failure", "description": "infrastructure failure: a runner setup step failed"}
+        for name, status in (("nothing pushed", None), ("no verdict to compare", infra)):
+            with self.subTest(name):
+                self.ci_attempt(before={"ci-pr-10": 4}, pushed=HEAD, status=status, recorded=HEAD)
+                self.assertEqual(self.w.counters.ci_main_merge_head(10), "")
+                counters = self.w.counters
+                sv, c, _ = self.ci_fixture()
+                self.w.counters = counters
+                with patch.object(work, "gh_run") as mutation:
+                    self.assertIsNone(work._close_spent_pr(self.w, sv, c, stage="fix-ci"))
+                mutation.assert_not_called()
+
+    def test_spent_fix_ci_closure_needs_every_build_on_the_head_to_fail_that_way(self):
+        # The newest `build` row carries the repaired verdict, but an earlier run on the same head
+        # ended otherwise (CI recovery retried an infrastructure failure, say): every build on the
+        # final head must fail with the verdict seen before the attempt.
+        newest = {"state": "failure", "description": VERDICT}
+        infra = "infrastructure failure: the CI host ran out of threads; CI recovery retries once"
+        cases = {
+            "infrastructure, then the verdict": ([newest, {"state": "failure", "description": infra}], True),
+            "another verdict, then this one": (
+                [newest, {"state": "failure", "description": "a pre-build source check failed"}],
+                True,
+            ),
+            "an error, then the verdict": ([newest, {"state": "error", "description": VERDICT}], True),
+            "green, then red": ([newest, {"state": "success", "description": "build passed"}], True),
+            # No evidence either way: the head is left open this time, not declined for good.
+            "history unreadable": ("unreadable", False),
+            "history without a completed row": ([{"state": "pending", "description": ""}], False),
+        }
+        for name, (history, declined) in cases.items():
+            with self.subTest(name):
+                self.counter_values.clear()
+                self.declined.clear()
+                sv, c, _ = self.ci_fixture()
+                self.build_history = history
+                if history == "unreadable":
+                    self.w.gh.commit_status_history = lambda sha, context: None
+                with patch.object(work, "gh_run") as mutation:
+                    self.assertIsNone(work._close_spent_pr(self.w, sv, c, stage="fix-ci"))
+                mutation.assert_not_called()
+                self.assertEqual(self.declined, [(10, HEAD)] if declined else [])
+        # Two runs with the verdict, and a pending row between them, still close.
+        sv, c, live = self.ci_fixture()
+        self.build_history = [
+            newest,
+            {"state": "pending", "description": "re-running"},
+            {"state": "failure", "description": VERDICT + "; reused 3 repair outputs"},
+        ]
+        with patch.object(work, "gh_run", side_effect=lambda *a, **k: live.update(state="CLOSED")):
+            self.assertEqual(work._close_spent_pr(self.w, sv, c, stage="fix-ci"), 0)
+
+    def test_github_build_status_history_is_every_row_of_the_context(self):
+        import json
+
+        from tauceti_worker.github import GitHub
+
+        gh = GitHub("org/repo")
+        infra = "infrastructure failure: a runner setup step failed"
+        rows = [
+            {"id": 1, "context": "build", "state": "failure", "description": infra},
+            {"id": 3, "context": "build", "state": "failure", "description": VERDICT},
+            {"id": 2, "context": "scope", "state": "success", "description": "ok"},
+        ]
+
+        def reply(stdout, returncode=0):
+            return SimpleNamespace(returncode=returncode, stdout=stdout)
+
+        with patch.object(gh, "_gh", return_value=reply(json.dumps(rows))) as query:
+            self.assertEqual(
+                gh.commit_status_history(HEAD, "build"),
+                [{"state": "failure", "description": VERDICT}, {"state": "failure", "description": infra}],
+            )
+        self.assertEqual(query.call_args.args[0], ["api", f"repos/org/repo/commits/{HEAD}/statuses?per_page=100"])
+        # Unreadable, not a list, or a full page whose older rows would go unseen.
+        for stdout, returncode in (
+            (json.dumps(rows), 1),
+            ("not json", 0),
+            (json.dumps({"statuses": rows}), 0),
+            (json.dumps([rows[0]] * 100), 0),
+        ):
+            with self.subTest(stdout=stdout[:20], returncode=returncode):
+                with patch.object(gh, "_gh", return_value=reply(stdout, returncode)):
+                    self.assertIsNone(gh.commit_status_history(HEAD, "build"))
+        with patch.object(gh, "_gh") as query:
+            self.assertIsNone(gh.commit_status_history("not-a-sha", "build"))
+        query.assert_not_called()
+
+    def test_fix_ci_closure_is_off_for_a_forgejo_round(self):
+        # Forgejo support is to follow separately: a round bound to a Forgejo source (even while its
+        # activation is deferred) neither sets up closure evidence nor closes, whatever its source
+        # can answer.
+        from tauceti_worker import worker_sources
+
+        forgejo = SimpleNamespace(repository=SimpleNamespace(key="forgejo:https://git.example/o/r"))
+        counters = self.w.counters
+        extra, reads, _ = self.ci_attempt(
+            before={"ci-pr-10": 4}, pushed="d" * 40, source=worker_sources.deferring(forgejo)
+        )
+        self.assertEqual((extra, reads), ("", []))
+        self.assertEqual(self.w.counters.ci_main_merge_head(10), "")
+        # A head that a GitHub round would close stays open.
+        self.w.counters = counters
+        sv, c, _ = self.ci_fixture()
+        with worker_sources.deferring(forgejo), patch.object(work, "gh_run") as mutation:
+            self.assertIsNone(work._close_spent_pr(self.w, sv, c, stage="fix-ci"))
+        mutation.assert_not_called()
+        self.w.claims.begin_branch_work.assert_not_called()
+
+    def test_ci_main_merge_record_keeps_the_failure_and_its_decline(self):
+        from tauceti_worker.survey import Counters, ci_failure_recurred_after_main_merge
+
+        counters = Counters(SimpleNamespace(state=Path(self.tmp.name)))
+        pushed = "d" * 40
+        counters.record_ci_main_merge(10, start=HEAD, head=pushed, main="c" * 40, failure=VERDICT)
+        self.assertEqual((counters.ci_main_merge_head(10), counters.ci_main_merge_failure(10)), (pushed, VERDICT))
+        self.assertTrue(ci_failure_recurred_after_main_merge(counters, 10, pushed))
+        counters.decline_ci_main_merge(10, "e" * 40)  # another head: the record stands
+        self.assertEqual(counters.ci_main_merge_head(10), pushed)
+        counters.decline_ci_main_merge(10, pushed)
+        self.assertEqual(counters.ci_main_merge_head(10), "")
+        self.assertFalse(ci_failure_recurred_after_main_merge(counters, 10, pushed))
+        # A record that names no failure is never evidence.
+        counters.record_ci_main_merge(11, start=HEAD, head=pushed, main="c" * 40, failure="")
+        self.assertEqual(counters.ci_main_merge_head(11), "")
+
+    def test_spent_fix_ci_budget_closes_without_another_model_call(self):
+        for counters in ({f"ci-10-{HEAD[:12]}": 3}, {f"ci-10-{HEAD[:12]}": 0, "ci-pr-10": 5}):
+            with self.subTest(counters=counters):
+                sv, c, live = self.ci_fixture()
+                self.counter_values.update(counters)
+
+                def closed(*args, live=live, **kwargs):
+                    live["state"] = "CLOSED"
+
+                with patch.object(work, "gh_run", side_effect=closed) as mutation:
+                    self.assertEqual(work._close_spent_pr(self.w, sv, c, stage="fix-ci"), 0)
+                comment = mutation.call_args.args[0][-1]
+                self.assertIn(f"could not make CI pass at head `{HEAD}`", comment)
+                self.assertIn("The branch is retained", comment)
+                self.w.claims.release.assert_called_once()
+
+    def test_spent_fix_ci_closure_not_confirmed_raises(self):
+        sv, c, _ = self.ci_fixture()
+        with patch.object(work, "gh_run") as mutation:
+            with self.assertRaisesRegex(NoProgress, "closure not confirmed"):
+                work._close_spent_pr(self.w, sv, c, stage="fix-ci")
+        mutation.assert_called_once()
+        self.w.claims.release.assert_called_once()
+
+    def test_spent_fix_ci_closure_guards_leave_the_pr_open(self):
+        def build(*states):
+            return {"statusCheckRollup": [{"context": "build", "state": state} for state in states]}
+
+        def spend_less(sv, c):
+            self.counter_values.update({f"ci-10-{HEAD[:12]}": 2, "ci-pr-10": 4})
+
+        cases = {
+            "label": ({"labels": [{"name": "keep"}]}, None),
+            "draft": ({"isDraft": True}, None),
+            "moved head": ({"headRefOid": "b" * 40}, None),
+            "live author": ({"author": {"login": "peer"}}, None),
+            "pending": (build("PENDING"), None),
+            "re-running": (build("FAILURE", "PENDING"), None),
+            "green": (build("SUCCESS"), None),
+            "error status": (build("ERROR"), None),
+            "no build status": (build(), None),
+            "lint-repair branch": ({"headRefName": "lint-repair/main"}, None),
+            "surveyed author": (
+                {},
+                lambda sv, c: setattr(sv, "open_prs", [PRInfo.from_json(row(10, "Other", author="peer")["pr"])]),
+            ),
+            "bump": (
+                {},
+                lambda sv, c: setattr(
+                    sv, "open_prs", [SimpleNamespace(number=10, author="science", automatic_bump=True)]
+                ),
+            ),
+            "not spent": ({}, spend_less),
+        }
+        for name, (changes, adjust) in cases.items():
+            with self.subTest(name):
+                self.counter_values.clear()
+                sv, c, _ = self.ci_fixture(**changes)
+                if adjust:
+                    adjust(sv, c)
+                with patch.object(work, "gh_run") as mutation:
+                    self.assertIsNone(work._close_spent_pr(self.w, sv, c, stage="fix-ci"))
+                mutation.assert_not_called()
+
+    def test_spent_fix_ci_closure_rechecks_the_budget_after_claim_and_reads(self):
+        for during in ("claim", "live read"):
+            with self.subTest(during=during):
+                sv, c, live = self.ci_fixture()
+
+                def refund(*args):
+                    self.counter_values[f"ci-10-{HEAD[:12]}"] = 2
+                    return True
+
+                if during == "claim":
+                    self.w.claims.begin_branch_work.side_effect = refund
+                else:
+                    self.w.gh.pr_view = lambda *a, live=live, refund=refund: refund() and dict(live)
+                with patch.object(work, "gh_run") as mutation:
+                    self.assertIsNone(work._close_spent_pr(self.w, sv, c, stage="fix-ci"))
+                mutation.assert_not_called()
+
+    def test_spent_fix_ci_dispatch_goes_to_closure(self):
+        sv, c, _ = self.ci_fixture()
+        with (
+            patch("tauceti_worker.github_outbox.pending_for", return_value=False),
+            patch.object(work, "_check_stage_read_quota"),
+            patch.object(work, "_close_spent_pr", return_value=0) as close,
+        ):
+            self.assertEqual(work.dispatch("fix-ci", self.w, sv, c, self.opts), 0)
+        self.assertEqual(close.call_args.kwargs["stage"], "fix-ci")
 
     def test_other_roadmap_maintenance_and_claim_fallthrough(self):
         # Model an independent worker's shuffled order. Claimed and contested
