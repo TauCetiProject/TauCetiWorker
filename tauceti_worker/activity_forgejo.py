@@ -8,11 +8,14 @@ so GitHub numbers and Forgejo numbers count separately.
 
 The first pass lists every PR (the backfill); later passes list only PRs updated since
 the previous complete pass. Each pass reads the issue listing (state, merge and close
-times) and fetches a PR once, when it is first seen, for its branch. Once a PR lands,
+times) and fetches a PR once, when it is first seen, for its branch. A pass that runs out
+of time resumes where it stopped, and a PR that cannot be read waits in a retry queue
+(`forgejo_retries`) without holding up the others. Once a PR lands,
 `measure` records its Lean LOC and review passes, which the GitHub state service
 supplies for GitHub PRs.
 """
 
+import http.client
 import json
 import re
 import time
@@ -28,10 +31,16 @@ BORS_MERGED_PREFIX = "[Merged by Bors] - "
 INTERVAL = 300
 SLACK = 600
 DEADLINE = 30
+MAX_PAGES = 10_000  # far above the real listing: a listing that never ends must not be read forever
 # Measurements of landed PRs: a per-pass time budget and batch, and the retry delay.
 MEASURE_SECONDS = 10
 MEASURE_LIMIT = 200
 RETRY = 3600
+# PRs whose details could not be read: a per-pass time budget and the longest delay between attempts.
+RETRY_SECONDS = 10
+RETRY_MAX = 86400
+OUTAGE = 3  # consecutive failed PR reads that end a pass
+UNREADABLE = (OSError, ValueError, KeyError, TypeError, AttributeError)
 WORKER = re.compile(r"-(fleet-[0-9a-f]{8}-[0-9]+)$")
 
 
@@ -50,116 +59,15 @@ def _get(repo, path, timeout=10):
         repo.forge.api_url + "/repos/" + repo.name + path,
         headers={"Accept": "application/json", "User-Agent": "TauCetiWorker/1.0 (activity)"},
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.load(response)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.load(response)
+    except http.client.HTTPException as error:  # e.g. IncompleteRead: the response was cut short
+        raise OSError(f"Forgejo response unreadable: {type(error).__name__}") from error
 
 
 def _epoch(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() if value else None
-
-
-def refresh(db, machine, now, errors, env):
-    repo = repository(env)
-    key = repo.key
-    row = db.execute("SELECT value FROM meta WHERE key='forgejo_prs'").fetchone()
-    state = json.loads(row[0]) if row else {}
-    if state.get("repo", key) != key:
-        state = {}  # a checkpoint of another repository says nothing about this one
-    state["repo"] = key
-    # The backfill continues every pass until it completes; afterwards passes are spaced.
-    if state.get("through") and now - state.get("attempted", 0) < INTERVAL:
-        return
-    # A backfill pass resumes one page before the page where the previous one stopped (a failed or
-    # slow page, or the per-pass fetch deadline), so a host that cannot finish in one pass makes
-    # progress instead of rereading the whole PR index every pass. The listing is newest-created
-    # first: a new PR only pushes rows to later pages (reread, not skipped), and the page of overlap
-    # covers rows pulled earlier by up to a page of deleted PRs. A PR that changes during the
-    # backfill is read again by the first incremental pass, which starts from when it began.
-    backfill = None if state.get("through") else state.setdefault("backfill", {"started": now, "page": 1})
-    state["attempted"] = now
-    db.execute("INSERT OR REPLACE INTO meta VALUES ('forgejo_prs',?)", (json.dumps(state),))
-    db.execute("CREATE TABLE IF NOT EXISTS forgejo_prs(repo TEXT,number INTEGER,worker TEXT,PRIMARY KEY(repo,number))")
-    query = {"type": "pulls", "state": "all", "limit": 50}
-    if state.get("through"):
-        query["since"] = datetime.fromtimestamp(state["through"] - SLACK, UTC).isoformat()
-    stop = time.monotonic() + DEADLINE
-    complete = True
-    try:
-        reached = backfill["page"] if backfill else 1
-        for page in range(max(1, reached - 1), 10_000):
-            if backfill:
-                backfill["page"] = max(page, reached)  # a failed overlap page never moves the checkpoint back
-            rows = _get(repo, "/issues?" + urllib.parse.urlencode(dict(query, page=page)))
-            if not rows:
-                break
-            for issue in rows:
-                number = issue["number"]
-                owner = db.execute("SELECT worker FROM forgejo_prs WHERE repo=? AND number=?", (key, number)).fetchone()
-                if owner is None:
-                    if time.monotonic() > stop:
-                        complete = False
-                        if backfill:
-                            break  # the next pass resumes at this page
-                        continue
-                    pull = _get(repo, f"/pulls/{number}")
-                    # A landed PR's deleted branch survives only in the head label.
-                    match = WORKER.search(pull["head"].get("label") or pull["head"]["ref"])
-                    worker = match[1] if match and match[1].startswith("fleet-" + machine[:8] + "-") else None
-                    db.execute("INSERT INTO forgejo_prs VALUES (?,?,?)", (key, number, worker))
-                    if worker:
-                        db.execute(
-                            "INSERT OR IGNORE INTO prs(repo,number,worker,scope,created,head) VALUES (?,?,?,?,?,?)",
-                            (key, number, worker, machine, _epoch(pull["created_at"]), pull["head"]["sha"] or None),
-                        )
-                    owner = (worker,)
-                if owner[0] is None:
-                    continue
-                merged = (issue.get("pull_request") or {}).get("merged") is True
-                # The queue lands a PR by squash and closes it, unmerged, under the Bors title prefix.
-                landed = (
-                    issue["pull_request"].get("merged_at")
-                    if merged
-                    else issue["closed_at"]
-                    if issue["state"] == "closed" and (issue.get("title") or "").startswith(BORS_MERGED_PREFIX)
-                    else None
-                )
-                db.execute(
-                    "UPDATE prs SET state=?,landed=?,observed=?,checked=?,source='forgejo' WHERE repo=? AND number=?",
-                    (
-                        "OPEN" if issue["state"] == "open" else "MERGED" if merged else "CLOSED",
-                        _epoch(landed),
-                        now,
-                        now,
-                        key,
-                        number,
-                    ),
-                )
-            if backfill and not complete:
-                break
-        else:
-            complete = False  # the page cap is not the end of the listing
-    except (OSError, ValueError, KeyError, TypeError):
-        errors.append("Forgejo PR observations unavailable; retaining last-known data")
-        if backfill:  # keep the page reached, so the next pass resumes there
-            db.execute("INSERT OR REPLACE INTO meta VALUES ('forgejo_prs',?)", (json.dumps(state),))
-        return
-    if backfill and not complete:
-        db.execute("INSERT OR REPLACE INTO meta VALUES ('forgejo_prs',?)", (json.dumps(state),))
-    if complete:
-        # After a backfill, the incremental passes start from when it began, not when it ended.
-        started = state.pop("backfill")["started"] if backfill else now
-        state["through"] = started
-        db.execute("INSERT OR REPLACE INTO meta VALUES ('forgejo_prs',?)", (json.dumps(state),))
-        if started != now:
-            return  # rows read in earlier passes are not current; the first incremental pass refreshes them
-        # A complete listing since the last pass shows every other PR unchanged.
-        db.execute(
-            "UPDATE prs SET observed=?,checked=? WHERE repo=? AND landed IS NULL AND state IS NOT 'CLOSED'",
-            (now, now, key),
-        )
-
-
-SAFE = 2**53 - 1  # The state service's counters are JSON-safe integers.
 
 
 class _Deadline(Exception):
@@ -176,6 +84,199 @@ def _read(repo, path, stop):
         if left < 10 and time.monotonic() >= stop:
             raise _Deadline from None  # The pass's budget, not Forgejo, cut this read short.
         raise
+
+
+def _checkpoint(db, key):
+    """The repository's listing checkpoint: `through`, `attempted` and the unfinished `pass`, if any.
+
+    Checkpoints used to share one row. It moves to the repository it names or, if it names none, to
+    the only repository whose PRs are recorded; otherwise nothing says whose it was, and it is dropped.
+    """
+    row = db.execute("SELECT value FROM meta WHERE key='forgejo_prs'").fetchone()
+    if row:
+        old = json.loads(row[0])
+        seen = [r[0] for r in db.execute("SELECT DISTINCT repo FROM forgejo_prs LIMIT 2")]
+        owner = old.pop("repo", None) or (seen[0] if len(seen) == 1 else None)
+        if "backfill" in old:
+            old["pass"] = dict(old.pop("backfill"), since=None)
+        if owner:
+            db.execute("INSERT OR IGNORE INTO meta VALUES (?,?)", ("forgejo_prs:" + owner, json.dumps(old)))
+        db.execute("DELETE FROM meta WHERE key='forgejo_prs'")
+    row = db.execute("SELECT value FROM meta WHERE key=?", ("forgejo_prs:" + key,)).fetchone()
+    return json.loads(row[0]) if row else {}
+
+
+def _save(db, key, state):
+    """Commit the checkpoint together with the PR rows it covers, so neither survives without the other."""
+    db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("forgejo_prs:" + key, json.dumps(state)))
+    db.commit()
+
+
+def _observation(item):
+    """(state, landed) of a PR, from its issue-listing row or its own `/pulls/N` object."""
+    pull = item.get("pull_request") or item
+    merged = pull.get("merged") is True
+    # The queue lands a PR by squash and closes it, unmerged, under the Bors title prefix.
+    landed = (
+        pull.get("merged_at")
+        if merged
+        else item["closed_at"]
+        if item["state"] == "closed" and (item.get("title") or "").startswith(BORS_MERGED_PREFIX)
+        else None
+    )
+    return "OPEN" if item["state"] == "open" else "MERGED" if merged else "CLOSED", _epoch(landed)
+
+
+def _observe(db, key, number, observation, now):
+    db.execute(
+        "UPDATE prs SET state=?,landed=?,observed=?,checked=?,source='forgejo' WHERE repo=? AND number=?",
+        (*observation, now, now, key, number),
+    )
+
+
+def _record(db, repo, machine, number, now, stop, issue=None):
+    """Read a PR once for its owner and record it. Every field is parsed before the first write.
+
+    Its state comes from its listing row `issue` or, on a retry, from the PR itself.
+    """
+    pull = _read(repo, f"/pulls/{number}", stop)
+    # A landed PR's deleted branch survives only in the head label.
+    match = WORKER.search(pull["head"].get("label") or pull["head"]["ref"])
+    worker = match[1] if match and match[1].startswith("fleet-" + machine[:8] + "-") else None
+    if worker:
+        created, head = _epoch(pull["created_at"]), pull["head"]["sha"] or None
+        observation = _observation(issue or pull)
+        db.execute(
+            "INSERT OR IGNORE INTO prs(repo,number,worker,scope,created,head) VALUES (?,?,?,?,?,?)",
+            (repo.key, number, worker, machine, created, head),
+        )
+        _observe(db, repo.key, number, observation, now)
+    db.execute("INSERT OR REPLACE INTO forgejo_prs VALUES (?,?,?)", (repo.key, number, worker))
+    db.execute("DELETE FROM forgejo_retries WHERE repo=? AND number=?", (repo.key, number))
+
+
+def _defer(db, key, number, now):
+    """Queue a PR whose details could not be read, doubling its delay after each failure."""
+    db.execute(
+        """INSERT INTO forgejo_retries VALUES (?,?,1,?) ON CONFLICT(repo,number)
+           DO UPDATE SET attempts=attempts+1,due=?+MIN(?,?*(1<<MIN(attempts,20)))""",
+        (key, number, now + INTERVAL, now, RETRY_MAX, INTERVAL),
+    )
+
+
+def _list(db, repo, machine, now, state):
+    """Advance the listing pass by up to DEADLINE seconds, committing each page with its checkpoint."""
+    key = repo.key
+    # A pass resumes one page before the page where the previous call stopped (a failed or slow page, or
+    # the deadline), so a host that cannot finish in one call makes progress instead of rereading the
+    # listing. The listing is newest-created first and `since` is fixed for the whole pass: a new or
+    # newly updated PR only pushes rows to later pages (reread, not skipped), and the page of overlap
+    # covers rows pulled earlier by up to a page of deleted PRs. A PR that changes during the pass is
+    # read again by the next one, which starts from when this one began.
+    current = state["pass"]
+    query = {"type": "pulls", "state": "all", "limit": 50}
+    if current["since"] is not None:
+        query["since"] = datetime.fromtimestamp(current["since"], UTC).isoformat()
+    stop = time.monotonic() + DEADLINE
+    failures = 0
+    reached = current["page"]
+    for page in range(max(1, reached - 1), MAX_PAGES + 1):
+        current["page"] = max(page, reached)  # a failed overlap page never moves the checkpoint back
+        rows = _read(repo, "/issues?" + urllib.parse.urlencode(dict(query, page=page)), stop)
+        if not rows:
+            break
+        for issue in rows:
+            number = issue["number"]
+            owner = db.execute("SELECT worker FROM forgejo_prs WHERE repo=? AND number=?", (key, number)).fetchone()
+            if owner and owner[0] is None:
+                continue
+            queued = "SELECT 1 FROM forgejo_retries WHERE repo=? AND number=?"
+            if not owner and db.execute(queued, (key, number)).fetchone():
+                continue  # _retry reads its current state when it is due
+            try:
+                if owner:
+                    _observe(db, key, number, _observation(issue), now)
+                    continue
+                _record(db, repo, machine, number, now, stop, issue)
+                failures = 0
+            except UNREADABLE as error:
+                _defer(db, key, number, now)
+                failures += 1
+                if failures == OUTAGE:  # Forgejo, not these PRs, is failing
+                    raise OSError("consecutive PR reads failed") from error
+        _save(db, key, state)
+    else:
+        raise ValueError("unbounded listing")  # the page cap is not the end of the listing
+    # The next pass starts from when this one began, not when it ended.
+    started = state.pop("pass")["started"]
+    state["through"] = started
+    # A complete listing shows every other PR unchanged up to when the pass began.
+    db.execute(
+        "UPDATE prs SET observed=MAX(COALESCE(observed,0),?),checked=MAX(COALESCE(checked,0),?) "
+        "WHERE repo=? AND landed IS NULL AND state IS NOT 'CLOSED'",
+        (started, started, key),
+    )
+
+
+def _retry(db, repo, machine, now):
+    """Read queued PRs that are due, within their own budget so that a long pass cannot starve them."""
+    stop = time.monotonic() + RETRY_SECONDS
+    due = db.execute(
+        "SELECT number FROM forgejo_retries WHERE repo=? AND due<=? ORDER BY due,number", (repo.key, now)
+    ).fetchall()
+    failures = 0
+    for index, (number,) in enumerate(due):
+        try:
+            _record(db, repo, machine, number, now, stop)
+            failures = 0
+        except _Deadline:
+            if index:
+                return  # A later call reads this PR with a fresh budget.
+            _defer(db, repo.key, number, now)  # Not even a whole budget suffices.
+        except UNREADABLE:
+            _defer(db, repo.key, number, now)
+            failures += 1
+        db.commit()
+        if failures == OUTAGE:
+            return
+
+
+def refresh(db, machine, now, errors, env):
+    repo = repository(env)
+    key = repo.key
+    db.execute("CREATE TABLE IF NOT EXISTS forgejo_prs(repo TEXT,number INTEGER,worker TEXT,PRIMARY KEY(repo,number))")
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS forgejo_retries"
+        "(repo TEXT,number INTEGER,attempts INTEGER,due REAL,PRIMARY KEY(repo,number))"
+    )
+    state = _checkpoint(db, key)
+    # Earlier versions could record an owned PR's owner without its prs row: read such a PR again.
+    orphans = """FROM forgejo_prs WHERE repo=? AND worker IS NOT NULL AND NOT EXISTS
+        (SELECT 1 FROM prs WHERE prs.repo=forgejo_prs.repo AND prs.number=forgejo_prs.number)"""
+    db.execute("INSERT OR IGNORE INTO forgejo_retries SELECT repo,number,0,? " + orphans, (now, key))
+    db.execute("DELETE " + orphans, (key,))
+    # An unfinished pass continues at once; finished passes, and incremental ones that failed, are spaced.
+    current = state.get("pass")
+    if (current and not current.get("failed")) or now - state.get("attempted", 0) >= INTERVAL:
+        if not current:
+            since = state["through"] - SLACK if state.get("through") else None
+            state["pass"] = current = {"started": now, "since": since, "page": 1}
+        current.pop("failed", None)
+        state["attempted"] = now
+        try:
+            _list(db, repo, machine, now, state)
+        except _Deadline:
+            pass  # The next call resumes at this page.
+        except UNREADABLE:
+            errors.append("Forgejo PR observations unavailable; retaining last-known data")
+            current["failed"] = current["since"] is not None
+            _save(db, key, state)
+            return
+    _save(db, key, state)
+    _retry(db, repo, machine, now)
+
+
+SAFE = 2**53 - 1  # The state service's counters are JSON-safe integers.
 
 
 def _pages(repo, path, stop):
