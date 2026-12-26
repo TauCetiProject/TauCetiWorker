@@ -795,7 +795,32 @@ reserve over 2000 GiB.
 The pool also keeps a free-space floor, 100 GiB by default (`TAUCETI_CACHE_FREE_FLOOR_GIB` sets it
 for a host, `0` turns it off; the default never exceeds 15% of a small disk). Below it, pool
 collection is urgent, a running collection turns urgent as soon as free space falls below it, and
-urgent collection stops only once free space is back above both the floor and the stop reserve. The
+urgent collection stops once free space is back above the floor (or above the fixed 60 GiB stop
+reserve or the start reserve, where either is higher); with the floor turned off it stops at the
+stop reserve as before. Urgent collection keeps the pool's working set: the entries (and Mathlib archives, downloads and
+stages) reused since 6
+hours (`WORKING_SET`) before the last hydration that completed began, or before a hydration still
+under way began, or before the completion that preceded it began, if earlier. Each hydration records itself under the pool's `hydrations/` while it
+runs and in `hydrated.json` once complete. The window also counts from the most recent reuse before
+any hydration under way, or from the one before it while that is under an hour old, whichever is
+older, for hydrations that recorded nothing (an older runtime, or a record that could not be
+written). A short lock
+(`hydrations/.lock`) covers each record's publication and removal and the collector's reading of
+them, never the hydration itself. Deleting the
+working set frees space only until the next round downloads it again (chungus2, ref 571: about 58
+GiB). It goes, oldest first, only for the size cap as a full inventory in the same run measured it,
+for entries past the 72-hour expiry, or when free space is critically short: below 20 GiB, or while
+admission's critical latch is set, until free space is back over the 40 GiB low-water mark at which
+the latch releases. If space turns critically short after the working set was skipped, the same
+run goes back over the entries it kept, oldest first, until free space is back over 40 GiB
+(`working_set_second_pass`). Where keeping the working set is all that holds ordinary pressure
+(`pressure_held_by_working_set`), the canonical sweep keeps leases and no worker is asked for its
+private cache. The canonical sweep that follows rechecks free space and the cap after each
+eviction and every 5 s, counting expired leases and helper files removed (the cap only as a full
+inventory in the same run measured it), and stops evicting objects a checkout recently recorded once urgent collection would
+stop; a sweep that began without urgency never turns urgent. The cleanup report counts the entries kept for the working set (`working_set_kept`) and the
+young entries skipped because other names link all of their data, so deleting them alone would
+free nothing (`no_reclaimable_payload`). The
 collector runs hourly, while rounds keep storing builds in between (on a shared 3.5 TiB host the
 pool grew by 20 to 30 GiB per hour), so the places where builds enter the pool check the floor too:
 preparation that expanded CI archives and a round-end relink that published objects only ask the

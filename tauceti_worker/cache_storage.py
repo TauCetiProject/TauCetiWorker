@@ -31,6 +31,12 @@ INVENTORY_INTERVAL = 12 * 3600
 CAP_INVENTORY_INTERVAL = 6 * 3600
 INVENTORY_PRESSURE_CHECK = 30  # seconds between free-space checks during a walk that may use the whole run
 INVENTORY_RETRY = 3600  # after a full inventory that did not finish within its run's deadline
+# Urgent collection keeps the entries reused within this long of the pool's most recent reuse (one
+# build's working set) unless free space is critically short (`collect`).
+WORKING_SET = 6 * 3600
+# Reuses this recent may be a hydration still under way: the working set also keeps the build last
+# reused before them, which that hydration may be about to reuse too.
+WORKING_SET_SETTLED = 3600
 
 
 def _hours(name, default):
@@ -115,8 +121,13 @@ def free_floor(total):
 
 
 def restored(usage, floor):
-    """Free space at which pressure collection of the pool stops: its usual target, or the floor."""
-    return max(headroom(usage.total, TARGET), floor)
+    """Free space at which pressure collection of the pool stops: with a floor, the floor (or the
+    fixed target, or where pressure starts, if higher); without one, the usual target. Not the
+    scaled target of a very large disk above its floor: on chungus2 that is 115 GB against a
+    107 GB floor, and a run that could not get back over it deleted every entry (ref 571)."""
+    if not floor:
+        return headroom(usage.total, TARGET)
+    return max(headroom(usage.total, TARGET, scaled=False), headroom(usage.total, LOW), floor)
 
 
 def _gib(value):
@@ -556,6 +567,24 @@ def _plan(record, pool, observed, now):
     return "estimated", estimate
 
 
+def _kept_bytes(pool, entry):
+    """What deleting a kept pool candidate would free: its files only pool names link."""
+    from .canonical_store import pool_aliases
+
+    total = 0
+    for path in entry.iterdir() if entry.is_dir() else [entry]:
+        try:
+            if not path.is_file() or path.is_symlink():
+                continue
+            info = path.stat()
+            count = len(pool_aliases(pool, path.name, info))
+            if info.st_nlink <= (1 if entry.is_dir() else 0) + max(1, count):
+                total += info.st_blocks * 512
+        except OSError:
+            continue
+    return total
+
+
 def identifying(entry, payload):
     """The payload files whose links show that a build tree uses this pool entry: its module
     outputs (``o`` in ``entry.json``, the .olean files) and its own archive (``l``), or all of it
@@ -827,10 +856,76 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
             return True
         return False
 
-    for clock, entry, key in sorted(candidates, key=stamp):
+    # The pool's working set: the entries reused within WORKING_SET before the last hydration that
+    # completed began (`expanded_cache.hydrating`), and since. That is the build its rounds hydrate,
+    # or last hydrated if they have stopped since. A hydration under way extends it back to when it
+    # began: the build before it may be the one it is reusing. A future time (a clock stepped back)
+    # counts as now, and a deletion left half done is no reuse.
+    last, active, _ = expanded_cache.hydrations(pool, prune=not dry) if owned else (None, [], False)
+    active = [min(value, now) for value in active]
+    anchors = [] if last is None else [last]
+    # Always also the reuse stamps, whichever anchor is older: a hydration may not have recorded
+    # itself (an older runtime during an upgrade, or a record it could not write), or may have begun
+    # before the first completion was recorded. The most recent reuse before any hydration under
+    # way, or the one before it while that is under an hour old, as such a hydration may still be
+    # under way. Where records are complete this is the newest build, so it seldom moves the anchor.
+    stamps = [
+        min(stamp(candidate), now)
+        for candidate in candidates
+        if candidate[1].parent.name == "entries"
+        and not candidate[1].name.endswith(".retention-deleting")
+        and stamp(candidate) < min(active, default=math.inf)
+    ]
+    settled = [value for value in stamps if value < now - WORKING_SET_SETTLED]
+    anchors.append(min(max(stamps, default=math.inf), max(settled, default=math.inf)))
+    working_since = min([now, *anchors, *active]) - WORKING_SET
+    # Below critical headroom the working set goes too, oldest first, and keeps going (as admission's
+    # latch holds rounds back) until free space is back over the low-water mark, where the latch
+    # releases, so a latched host recovers without an operator.
+    critical_marker = activity_root() / f"critical-{pool.stat().st_dev}.json" if owned else None
+    critical = bool(critical_marker and read_json(critical_marker).get("active", False))
+    kept = {}  # the working set kept this run: entry path -> candidate
+
+    def working(candidate, usage, cap):
+        """Kept as the working set: any pool candidate reused since ``working_since`` (an entry, a
+        Mathlib archive, a download or stage), so keeping entries never moves deletion onto younger
+        files that oldest-first collection would have kept. Deleting it frees space only until the
+        next round downloads it again (58 GiB on chungus2, ref 571): only critically short space or
+        the size cap deletes it, the cap only as this run's full inventory measured it. An estimate
+        only ever grows, so it can still count private data deleted since (a round's own cache
+        cleanup); it may still start a walk or delete colder entries."""
+        clock = stamp(candidate)
+        return (
+            urgent
+            and not candidate[1].name.endswith(".retention-deleting")
+            and clock >= working_since
+            and now - clock < LIFETIME
+            and not (critical and usage.free < headroom(usage.total, LOW, scaled=False))
+            and (remaining <= cap or mode != "full")
+        )
+
+    def passes():
+        """Oldest first, then once more over the working set kept so far if space has turned
+        critically short since: one pass alone could end below admission's threshold with the
+        working set it skipped still there (main would have deleted it). The second pass stops, as
+        the first does, once free space is back over the low-water mark."""
+        yield from sorted(candidates, key=stamp)
+        if not kept or dry or not owned:
+            return
+        usage = shutil.disk_usage(pool)
+        if critical or usage.free < headroom(usage.total, CRITICAL):
+            again = sorted(kept.values(), key=stamp)
+            kept.clear()
+            report["working_set_second_pass"] = len(again)
+            yield from again
+
+    for clock, entry, key in passes():
         if out_of_time():
             break
         usage, cap = limits(pool)
+        if usage.free >= headroom(usage.total, LOW, scaled=False):
+            critical = False  # admission's latch releases here; a later fall starts afresh
+        critical = critical or usage.free < headroom(usage.total, CRITICAL)
         if not urgent and not dry and usage.free < pool_floor:
             urgent = True  # free space fell below the floor during this run (rounds keep storing)
         if not urgent and now - stamp((clock, entry, key)) < LIFETIME:
@@ -841,12 +936,18 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                 continue
         if entry.parent.name in ("downloads", "staging", "helpers") and now - stamp((clock, entry, key)) < 4 * 3600:
             continue
+        if working((clock, entry, key), usage, cap):
+            kept[entry] = (clock, entry, key)
+            continue
         try:
             with expanded_cache.locked(pool, key, readonly=dry):
                 disposable_stage = entry.parent.name in ("downloads", "staging", "helpers")
                 # Hydration refreshes the reuse stamp under this key's shared lock, so it can land
                 # between the look above and this lock: decide expiry again on the stamp now held.
                 if not urgent and now - stamp((clock, entry, key)) < LIFETIME:
+                    continue
+                if working((clock, entry, key), usage, cap):
+                    kept[entry] = (clock, entry, key)
                     continue
                 if disposable_stage and now - stamp((clock, entry, key)) < 4 * 3600:
                     continue
@@ -888,6 +989,9 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                     if i.st_nlink <= (1 if entry.is_dir() else 0) + max(1, count)
                 )
                 if not disposable_stage and urgent and now - stamp((clock, entry, key)) < LIFETIME and not reclaimable:
+                    # Deleting it alone would free nothing: other names link all of its payload (a
+                    # build tree outside the pool, or another entry with the same outputs).
+                    report["no_reclaimable_payload"] = report.get("no_reclaimable_payload", 0) + 1
                     continue
                 unique = sum(p.stat().st_blocks * 512 for p in names if p.is_file() and p.stat().st_nlink == 1)
                 remove(entry, pool, report, dry=dry, check_users=False, mounts=[])
@@ -909,11 +1013,34 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
             continue
         except OSError as error:
             note(report, "errors", str(error))
+    kept = {entry: candidate for entry, candidate in kept.items() if entry.exists()}
+    if kept:
+        report["working_set_kept"] = len(kept)
+    # Keeping the working set may be all that holds ordinary pressure (not critical shortage): then
+    # the canonical sweep keeps leases and no worker is asked for its private cache, as main would
+    # not have needed either once it had deleted these entries.
+    held_by_working_set = False
+    if kept and owned and not dry and urgent:
+        usage, cap = limits(pool)
+        if usage.free >= headroom(usage.total, CRITICAL) and not critical:
+            spared = sum(_kept_bytes(pool, entry) for entry in kept)
+            held_by_working_set = usage.free + spared >= restored(usage, pool_floor) and remaining - spared <= cap
+    if held_by_working_set:
+        report["pressure_held_by_working_set"] = True
     for parent in (pool / "status", pool / "helpers"):
         for path in parent.glob("*") if owned else ():
             try:
-                if path.is_file() and not path.is_symlink() and now - path.stat().st_mtime > LIFETIME:
+                if not path.is_file() or path.is_symlink():
+                    continue
+                info = path.lstat()  # after the type checks, as close to the removal as the age check
+                if now - info.st_mtime > LIFETIME:
                     remove(path, pool, report, dry=dry, check_users=False, mounts=[])
+                    if not dry and not path.exists() and info.st_nlink == 1:
+                        # The cap check before and during the sweep counts it as gone.
+                        remaining -= info.st_blocks * 512
+                        removed_bytes[info.st_dev] = removed_bytes.get(info.st_dev, 0) + info.st_blocks * 512
+            except FileNotFoundError:
+                continue
             except OSError as error:
                 note(report, "errors", str(error))
     # Publication links its private staging file before making a canonical name,
@@ -936,6 +1063,8 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
                     remove(path, pool, report, dry=dry, check_users=False, mounts=[])
                 if not dry and not path.exists():
                     removed_bytes[info.st_dev] = removed_bytes.get(info.st_dev, 0) + info.st_blocks * 512
+                    if info.st_dev == pool_device:
+                        remaining -= info.st_blocks * 512  # the cap check below and in the sweep
             except BlockingIOError:
                 note(report, "protected", str(path))
             except FileNotFoundError:
@@ -945,12 +1074,28 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         # the canonical sweep then evicts only what has expired. Free space may also have fallen
         # below the floor since this run began.
         usage, cap = limits(pool)
-        if urgent and usage.free >= restored(usage, pool_floor) and remaining <= cap:
+        # As for the working set, only this run's full inventory can hold the sweep urgent for the
+        # cap: an estimate can count data deleted since, and leased objects would go for it.
+        if urgent and usage.free >= restored(usage, pool_floor) and (remaining <= cap or mode != "full"):
             urgent = False
+        elif held_by_working_set:
+            urgent = False  # the sweep keeps leases: only the working set holds the pressure
         elif usage.free < pool_floor:
             urgent = True
     if owned:
         from .canonical_store import sweep
+
+        sweeping = dict(urgent=urgent)
+
+        def pressure(freed):
+            # Urgency during the sweep only ends, as in the bundle loop, once free space is back over
+            # where urgent collection stops and the pool is under its cap. It never starts mid-sweep:
+            # a sweep that began without urgency keeps every lease, as before this check existed.
+            usage, cap = limits(pool)
+            over = mode == "full" and remaining - freed > cap
+            if sweeping["urgent"] and usage.free >= restored(usage, pool_floor) and not over:
+                sweeping["urgent"] = False
+            return sweeping["urgent"]
 
         # Canonical objects (and their adopted pool alias) go once no checkout or store links them.
         freed = sweep(
@@ -958,6 +1103,7 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
             report,
             dry=dry,
             urgent=urgent,
+            pressure=None if dry else pressure,
             now=now,
             lifetime=LIFETIME,
             remove=remove,
@@ -1009,6 +1155,9 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_dead
         if row["managed_bytes"] > row["limit_bytes"] or row["free_bytes"] < headroom(row["total"], LOW)
     ]
     report["pressure"] = bool(pressured)
+    if held_by_working_set:
+        # No private reclamation for pressure that only the kept working set holds.
+        pressured = [device for device in pressured if device != str(pool_device)]
     # Only a full inventory knows each worker's private bytes. Under pressure, a collection without one
     # keeps the last full one's request open, as its selected worker may be in a long
     # round, rather than cancel it or let it lapse before the next full inventory.
