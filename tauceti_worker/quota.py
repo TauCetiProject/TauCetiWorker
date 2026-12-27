@@ -2473,19 +2473,21 @@ class Quota:
         return self._fingerprint(self._codex_account_id(auth) or tok.get("access_token"))
 
     def claude_account_fingerprint(self) -> str | None:
-        """Non-secret cache identity for the Claude login this worker's agents spend under, or None when
-        no login can be read or the round bills the API. A login that names no account is identified by its
-        access token, so renewing the token also drops the cache entry; the file's path would survive a
-        change of account. $CLAUDE_CODE_OAUTH_TOKEN is included because host agents prefer it to the file."""
+        """Non-secret cache identity for the person whose Claude login this worker's agents spend under, or
+        None when no login can be read or the round bills the API, which reads no login at all. Unlike
+        _claude_account_key, an organisation is not enough: its members can have different models. A login
+        that names nobody is identified by its access token, so renewing the token also drops the cache
+        entry. $CLAUDE_CODE_OAUTH_TOKEN is included because host agents prefer it to the file."""
         from .claude_api import api_mode
 
-        oauth, _ = self._claude_agent_creds()
-        if api_mode() or not oauth:
+        if api_mode():
             return None
-        account = self._claude_account_key(oauth)
-        if not account.startswith("account:"):
-            account = oauth.get("accessToken")
-        return self._fingerprint(account, os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip())
+        oauth, _ = self._claude_agent_creds()
+        if not oauth:
+            return None
+        named = _claude_identity(oauth)
+        person = sorted(named["account"] or named["email"]) or [oauth.get("accessToken")]
+        return self._fingerprint(*person, os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip())
 
     def codex(self, *, refresh: bool = False, renew: bool = False) -> Provider:
         """Read the Codex usage endpoint and report whether codex may run. `renew` is the same per-caller

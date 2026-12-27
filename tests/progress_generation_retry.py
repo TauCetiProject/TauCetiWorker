@@ -543,7 +543,9 @@ class GenerationRetryTests(unittest.TestCase):
         self, failures=0, fail_stage="facts", code=76, timeout_stage=None, write_bodies=True, checkout_ok=True
     ):
         remaining = failures
-        options = SimpleNamespace(agent_name="fixture", work_model="claude", authoring_profile=self.profile)
+        options = SimpleNamespace(
+            agent_name="fixture", work_model=self.profile.provider, authoring_profile=self.profile
+        )
 
         def execute(args, **kwargs):
             nonlocal remaining
@@ -613,10 +615,17 @@ class GenerationRetryTests(unittest.TestCase):
         self.assertGreater(self.values["progress-attempt-ts"], 123)
 
     def test_the_writer_launches_the_model_the_round_selected(self):
-        self.profile = replace(self.profile, model="claude-sonnet-5-6", fallback_models=())
-        self.assertEqual(self.drive_inner(), 0)
-        argv, _env = host_agent_argv("prompt", self.launched)
-        self.assertEqual(argv[argv.index("--model") + 1], "claude-sonnet-5-6")
+        for provider, model in (
+            ("claude", "claude-sonnet-5-6"),
+            ("codex", "gpt-6.1-sol"),
+            ("codex", "gpt-6-luna"),
+            ("agy", "gemini-helium-high"),
+        ):
+            with self.subTest(provider=provider, model=model):
+                self.profile = replace(resolve_authoring_profile(provider), model=model, fallback_models=())
+                self.assertEqual(self.drive_inner(), 0)
+                argv, _env = host_agent_argv("prompt", self.launched)
+                self.assertEqual(argv[argv.index("--model") + 1], model)
 
     def test_writer_never_launched_on_mechanical_failure(self):
         for failures, stage, code, error in (

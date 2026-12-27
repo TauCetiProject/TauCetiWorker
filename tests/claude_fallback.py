@@ -234,6 +234,10 @@ with tempfile.TemporaryDirectory() as td:
         cache.unlink()
         reject()
         check("an API-billed refusal is not recorded for the login", cache.exists(), False)
+        with patch.object(tc.quota.Quota, "_claude_agent_creds", return_value=(None, False)) as read:
+            next_model()
+            reject()
+        check("an API-billed round does not read the login", read.call_count, 0)
     check("the login still tries Opus 5.6", next_model(), OPUS_56)
 
     # A login that names no account: only the token tells it from another one in the same file.
@@ -245,6 +249,23 @@ with tempfile.TemporaryDirectory() as td:
         check("an agent token from another account tries Opus 5.6", next_model(), OPUS_56)
     credentials.write_text(json.dumps({"claudeAiOauth": {"accessToken": "tok-b", "refreshToken": "ref-b"}}))
     check("another login that names no account tries Opus 5.6", next_model(), OPUS_56)
+
+    # Two people in one organisation, told apart by email or, without one, by token.
+    def org_login(token, **who):
+        credentials.write_text(
+            json.dumps({"claudeAiOauth": {"accessToken": token, "organizationUuid": "org-1", **who}})
+        )
+
+    org_login("tok-d", emailAddress="d@example.org")
+    reject()
+    org_login("tok-d2", emailAddress="d@example.org")
+    check("a renewed token keeps the same person's choice", next_model(), SONNET_56)
+    org_login("tok-e", emailAddress="e@example.org")
+    check("a colleague with another email tries Opus 5.6", next_model(), OPUS_56)
+    org_login("tok-f")
+    reject()
+    org_login("tok-g")
+    check("a colleague known only by token tries Opus 5.6", next_model(), OPUS_56)
 
     # A separate usage login only measures quota: the agents' own login decides.
     usage = Path(td) / "usage.json"
