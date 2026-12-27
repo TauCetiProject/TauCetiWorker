@@ -2290,11 +2290,11 @@ class InsertionRepair(QueueFixture):
     def setUp(self):
         super().setUp()
         self.controller.set_setting("repair_insertion_conflicts", True, "t")
-        self.base = self.repo.main_sha()
-        self.main = self.repo.advance_main({"Shared.lean": "line one\nmain\nline three\n"})
+        self.base = self.repo.advance_main({"TauCeti/Shared.lean": "line one\nbase\nline three\n"})
+        self.main = self.repo.advance_main({"TauCeti/Shared.lean": "line one\nmain\nline three\n"})
 
     def conflict(self, **kwargs):
-        return self.approve(101, {"Shared.lean": "line one\npr\nline three\n"}, start=self.base, **kwargs)
+        return self.approve(101, {"TauCeti/Shared.lean": "line one\npr\nline three\n"}, start=self.base, **kwargs)
 
     def test_worker_resolves_approved_head_and_only_the_rebased_tree_runs_ci(self):
         accepted = self.conflict()
@@ -2310,10 +2310,10 @@ class InsertionRepair(QueueFixture):
         def resolve(task):
             self.assertEqual((task.kind, task.onto), ("rebase_conflict", self.main))
             self.assertEqual(task.diagnostics[0]["commit"], head["tip"])
-            self.assertEqual(task.diagnostics[0]["paths"], ["Shared.lean"])
+            self.assertEqual(task.diagnostics[0]["paths"], ["TauCeti/Shared.lean"])
             return {
                 f"{PROJECT}#101": Resolution(
-                    {"Shared.lean": "line one\nmain and pr\nline three\n"}, explanation="Kept both changes."
+                    {"TauCeti/Shared.lean": "line one\nmain and pr\nline three\n"}, explanation="Kept both changes."
                 )
             }
 
@@ -2325,14 +2325,441 @@ class InsertionRepair(QueueFixture):
         self.assertEqual(self.repo.main_sha(), self.main)
         self.run_ci()
         self.tick(2)
-        self.assertEqual(self.repo.file_at("main", "Shared.lean"), "line one\nmain and pr\nline three\n")
+        self.assertEqual(self.repo.file_at("main", "TauCeti/Shared.lean"), "line one\nmain and pr\nline three\n")
         self.assertEqual(self.github.prs[101]["head_sha"], accepted)
+
+    def test_main_rename_outside_the_library_is_not_offered(self):
+        source = "TauCeti/Before.lean"
+        lines = "unchanged line\n" * 20
+        base = self.repo.advance_main({source: lines + "original\n"})
+        self.repo.advance_main({source: None, "Outside.lean": lines + "main\n"})
+        self.approve(101, {source: lines + "pr\n"}, start=base)
+        self.tick()
+        self.assertEqual(self.controller.inputs()[0]["reason"], "conflicts-with-main")
+        self.assertEqual(self.controller.store.count("tasks"), 0)
+
+    def test_modify_delete_conflict_preserving_an_executable_on_main_is_not_offered(self):
+        from tauceti_queue.fakes import run_git
+
+        path = "TauCeti/Shared.lean"
+        run_git(self.repo.scratch, "update-index", "--chmod=+x", path)
+        run_git(self.repo.scratch, "commit", "-m", "executable")
+        run_git(self.repo.scratch, "push", "origin", "HEAD:refs/heads/main")
+        run_git(self.repo.scratch, "checkout-index", "-f", "--", path)
+        self.approve(101, {path: None}, start=self.base)
+        self.tick()
+        self.assertEqual(self.controller.inputs()[0]["reason"], "conflicts-with-main")
+        self.assertEqual(self.controller.store.count("tasks"), 0)
+
+    def test_repair_cannot_introduce_a_control_change_after_restart(self):
+        self.conflict()
+        self.tick()
+        self.controller.set_setting("repair_insertion_conflicts", False, "t")
+        self.controller = reopen_controller(self.root, self.github, self.repo, self.clock)
+        self.addCleanup(self.controller.store.close)
+        self.controller.recover()
+
+        def resolve(task):
+            return {
+                f"{PROJECT}#101": Resolution(
+                    {"TauCeti/Shared.lean": "resolved\n", ".github/workflows/test.yml": "name: example\n"}
+                )
+            }
+
+        result = self.agent(script=resolve).run(self.controller)
+        self.assertFalse(result.accepted)
+        self.assertEqual(result.reason, "insertion-repair-scope")
+        self.assertFalse(self.github.dispatches)
 
     def test_opt_out_keeps_the_author_rebase_request(self):
         self.conflict(labels=["dont-repair-in-queue"])
         self.tick(2)
         self.assertEqual(self.controller.inputs()[0]["reason"], "conflicts-with-main")
         self.assertIn("needs-rebase", self.github.labels[101])
+        self.assertEqual(self.controller.store.count("tasks"), 0)
+
+    def test_discovered_opt_out_without_webhook_keeps_the_author_request(self):
+        self.conflict()
+        self.controller.observe_labels(101, ["dont-repair-in-queue"])
+        self.tick()
+        self.assertEqual(self.controller.inputs()[0]["reason"], "conflicts-with-main")
+        self.assertEqual(self.controller.store.count("tasks"), 0)
+
+    def test_live_opt_out_even_before_discovery(self):
+        self.conflict()
+        self.github.labels[101].add("dont-repair-in-queue")
+        self.tick()
+        self.assertEqual(self.controller.inputs()[0]["reason"], "conflicts-with-main")
+
+    def test_partial_unlabel_event_clears_the_cached_opt_out(self):
+        self.conflict(labels=["dont-repair-in-queue"])
+        self.github.labels[101].clear()
+        self.controller.handle_event(
+            "pull_request",
+            {"action": "unlabeled", "number": 101, "label": {"name": "dont-repair-in-queue"}, "pull_request": {}},
+        )
+        self.tick()
+        self.assertEqual(self.controller.inputs()[0]["state"], "inserted")
+
+    def test_live_closure_survives_a_later_clean_probe(self):
+        self.conflict()
+        self.github.prs[101]["state"] = "closed"
+        self.tick()
+        self.repo.advance_main({"TauCeti/Shared.lean": "line one\nbase\nline three\n"})
+        self.tick()
+        self.assertEqual(self.controller.inputs()[0]["reason"], "closed")
+        self.assertIsNone(self.head())
+
+    def test_live_block_is_recorded_before_another_batch_can_probe(self):
+        self.conflict()
+        self.github.labels[101].add("stacked-pr")
+        self.tick()
+        self.repo.advance_main({"TauCeti/Shared.lean": "line one\nbase\nline three\n"})
+        self.tick()
+        self.assertEqual(self.controller.inputs()[0]["last_probe"], "blocked-label")
+        self.assertIsNone(self.head())
+
+    def test_emergency_cannot_displace_a_pending_insertion_repair(self):
+        self.controller.set_setting("emergency_enabled", True, "t")
+        self.approve(100, {"Head.lean": "h\n"})
+        self.tick()
+        self.conflict()
+        self.tick()
+        batch = self.open_batch()
+        self.repo.advance_main({"TauCeti/Shared.lean": "line one\nbase\nline three\n"})
+        self.controller.request_emergency(PROJECT, 101, "admin-worker", surface="test")
+        self.tick()
+        self.assertEqual(self.controller.inputs()[1]["batch_id"], batch["id"])
+        self.assertIsNone(self.controller._emergency_batch())
+        self.assertEqual(
+            self.controller.store.journal_entries("emergency-refused")[-1]["detail"]["reason"], "insertion-repair"
+        )
+
+    def test_live_sprint_removal_survives_a_later_clean_probe(self):
+        self.controller.set_setting("sprint_label", "Sprint", "t")
+        self.conflict(labels=["sprint"])
+        self.github.labels[101].clear()
+        self.tick()
+        self.controller.observe_labels(101, ["sprint"])  # delayed listing from before the live read
+        self.repo.advance_main({"TauCeti/Shared.lean": "line one\nbase\nline three\n"})
+        self.tick()
+        self.assertEqual(self.controller.inputs()[0]["last_probe"], "sprint-label")
+        self.assertIsNone(self.head())
+
+    def test_live_vetoes_survive_removing_a_block_and_a_subsequent_clean_probe(self):
+        self.controller.set_setting("sprint_label", "Sprint", "t")
+        self.controller.set_setting("no_repair_labels", ["dont-repair-in-queue", "other-opt-out"], "t")
+        self.conflict(labels=["sprint"])
+        self.github.labels[101].clear()
+        self.github.labels[101].update(["dont-repair-in-queue", "other-opt-out", "stacked-pr"])
+        self.tick()
+        self.assertEqual(self.controller.inputs()[0]["last_probe"], "blocked-label")
+        for label in ("stacked-pr", "other-opt-out"):
+            self.github.labels[101].remove(label)
+            self.controller.handle_event(
+                "pull_request",
+                {"action": "unlabeled", "number": 101, "label": {"name": label}, "pull_request": {}},
+            )
+        self.repo.advance_main({"TauCeti/Shared.lean": "line one\nbase\nline three\n"})
+        self.tick()
+        self.assertIsNone(self.head())
+        self.controller.set_setting("sprint_label", "", "t")
+        self.tick()
+        self.assertTrue(self.members(self.head())[0]["no_repair"])
+
+    def test_removal_during_live_read_is_not_overwritten_by_stale_block(self):
+        self.conflict()
+        self.github.labels[101].add("stacked-pr")
+        validate = self.controller.validate_pull
+
+        def while_reading(*args):
+            result = validate(*args)
+            self.github.labels[101].clear()
+            self.controller.handle_event(
+                "pull_request",
+                {
+                    "action": "unlabeled",
+                    "number": 101,
+                    "label": {"name": "stacked-pr"},
+                    "pull_request": {"labels": []},
+                },
+            )
+            return result
+
+        with patch.object(self.controller, "validate_pull", side_effect=while_reading):
+            self.tick()
+        self.assertIsNone(self.head())
+        self.tick()
+        self.assertEqual(self.controller.inputs()[0]["state"], "inserted")
+
+    def test_raced_block_must_be_rechecked_even_after_restart_and_a_clean_replay(self):
+        self.conflict()
+        self.github.labels[101].add("stacked-pr")
+        validate = self.controller.validate_pull
+
+        def while_reading(*args):
+            result = validate(*args)
+            self.controller.observe_labels(101, [])
+            return result
+
+        with patch.object(self.controller, "validate_pull", side_effect=while_reading):
+            self.tick()
+        self.assertIsNone(self.head())
+        self.controller.set_setting("repair_insertion_conflicts", False, "t")
+        self.controller = reopen_controller(self.root, self.github, self.repo, self.clock)
+        self.addCleanup(self.controller.store.close)
+        self.controller.recover()
+        self.repo.advance_main({"TauCeti/Shared.lean": "line one\nbase\nline three\n"})
+        self.tick()
+        self.assertEqual(self.controller.inputs()[0]["last_probe"], "blocked-label")
+        self.assertIsNone(self.head())
+
+    def test_failed_live_read_racing_a_partial_unlabel_still_requires_a_recheck(self):
+        self.controller.set_setting("sprint_label", "Sprint", "t")
+        self.conflict(labels=["sprint"])
+
+        def while_reading(*args):
+            self.github.labels[101].clear()
+            self.controller.handle_event(
+                "pull_request",
+                {"action": "unlabeled", "number": 101, "label": {"name": "sprint"}, "pull_request": {}},
+            )
+            return None, "fetch-failed: timeout"
+
+        with patch.object(self.controller, "validate_pull", side_effect=while_reading):
+            self.tick()
+        self.repo.advance_main({"TauCeti/Shared.lean": "line one\nbase\nline three\n"})
+        self.tick()
+        self.assertEqual(self.controller.inputs()[0]["last_probe"], "sprint-label")
+        self.assertIsNone(self.head())
+
+    def test_raced_block_is_rechecked_before_refusing_an_opted_out_conflict(self):
+        self.conflict()
+        labels = ["stacked-pr", "dont-repair-in-queue"]
+        self.github.labels[101].update(labels)
+        validate = self.controller.validate_pull
+
+        def while_reading(*args):
+            result = validate(*args)
+            self.controller.observe_labels(101, labels)
+            return result
+
+        with patch.object(self.controller, "validate_pull", side_effect=while_reading):
+            self.tick()
+        with patch.object(self.controller, "validate_pull", return_value=(None, "fetch-failed")):
+            self.tick()
+        self.assertEqual(self.controller.inputs()[0]["state"], "waiting")
+        self.tick()
+        self.assertEqual(self.controller.inputs()[0]["last_probe"], "blocked-label")
+        self.assertNotIn("needs-rebase", self.github.labels[101])
+
+    def test_partial_removal_preserves_other_opt_out_seen_during_re_evaluation(self):
+        self.controller.set_setting("no_repair_labels", ["first", "second"], "t")
+        self.conflict()
+        self.tick()
+
+        def reevaluate(task):
+            for labels in (["first"], ["first", "second"]):
+                self.controller.note_blocking_labels(self.controller.inputs()[0], labels)
+            self.controller.observe_labels(101, ["first"])  # an older listing arrived late
+            self.controller.handle_event(
+                "pull_request",
+                {"action": "unlabeled", "number": 101, "label": {"name": "first"}, "pull_request": {}},
+            )
+
+        agent = self.agent(script=lambda task: {f"{PROJECT}#101": Resolution({"TauCeti/Shared.lean": "edited\n"})})
+        result = agent.run(self.controller, before_submit=reevaluate)
+        self.assertEqual(result.reason, "no-repair-edited")
+
+    def test_interrupted_opt_out_update_does_not_commit_a_partial_snapshot(self):
+        self.conflict()
+        self.tick()
+        initial = self.controller.inputs()[0]
+        with patch.object(self.controller, "_record_no_repair", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.controller.observe_labels(101, ["dont-repair-in-queue"])
+        self.assertEqual(self.controller.inputs()[0]["labels"], initial["labels"])
+        self.assertFalse(self.members(self.head())[0]["no_repair"])
+        self.controller.observe_labels(101, ["dont-repair-in-queue"])
+        self.assertTrue(self.members(self.head())[0]["no_repair"])
+
+    def test_out_of_order_removal_of_the_same_opt_out_cannot_authorize_an_edit(self):
+        self.conflict()
+        self.tick()
+
+        def redeliver(task):
+            name = "dont-repair-in-queue"
+            self.github.labels[101].add(name)
+            for action, labels in (("labeled", [{"name": name}]), ("unlabeled", [])):
+                self.controller.handle_event(
+                    "pull_request",
+                    {"action": action, "number": 101, "label": {"name": name}, "pull_request": {"labels": labels}},
+                )
+
+        agent = self.agent(script=lambda task: {f"{PROJECT}#101": Resolution({"TauCeti/Shared.lean": "edited\n"})})
+        result = agent.run(self.controller, before_submit=redeliver)
+        self.assertEqual(result.reason, "no-repair-edited")
+        self.assertTrue(self.members(self.head())[0]["no_repair"])
+
+    def test_raced_opt_out_at_submission_is_an_infrastructure_retry(self):
+        self.controller.set_setting("stalled_head_eject_ordinary", True, "t")
+        self.controller.set_setting("stalled_head_eject_releases", 1, "t")
+        self.conflict()
+        self.tick()
+        agent = self.agent(script=lambda task: {f"{PROJECT}#101": Resolution({"TauCeti/Shared.lean": "edited\n"})})
+        task = agent.claim(self.controller)
+        tip = agent.produce(task)
+        fetch = self.controller.source.fetch_pr
+
+        def redeliver_while_reading(*args):
+            stale = fetch(*args)
+            name = "dont-repair-in-queue"
+            self.github.labels[101].add(name)
+            for action, labels in (("labeled", [{"name": name}]), ("unlabeled", [])):
+                self.controller.handle_event(
+                    "pull_request",
+                    {"action": action, "number": 101, "label": {"name": name}, "pull_request": {"labels": labels}},
+                )
+            return stale
+
+        with patch.object(self.controller.source, "fetch_pr", side_effect=redeliver_while_reading):
+            with self.assertRaises(TaskError) as caught:
+                self.controller.submit_task(task.task_id, task.claim_token, tip)
+        self.assertEqual(caught.exception.code, "insertion-labels-unavailable")
+        self.assertEqual(self.controller.store.count("submissions"), 0)
+        self.tick()
+        self.assertEqual(self.controller.inputs()[0]["state"], "inserted")
+        self.assertNotIn("needs-rebase", self.github.labels[101])
+        self.assertEqual(self.controller.submit_task(task.task_id, task.claim_token, tip).reason, "no-repair-edited")
+
+    def test_submission_needs_readable_labels_and_a_live_claim_after_refresh(self):
+        self.conflict()
+        self.tick()
+        agent = self.agent(script=lambda task: {f"{PROJECT}#101": Resolution({"TauCeti/Shared.lean": "edited\n"})})
+        task = agent.claim(self.controller)
+        tip = agent.produce(task)
+        with patch.object(self.controller.source, "fetch_pr", side_effect=TimeoutError()):
+            with self.assertRaises(TaskError) as caught:
+                self.controller.submit_task(task.task_id, task.claim_token, tip)
+        self.assertEqual(caught.exception.code, "insertion-labels-unavailable")
+        fetch = self.controller.source.fetch_pr
+
+        def release_while_reading(*args):
+            self.controller.release_task(task.task_id, task.claim_token, "released")
+            return fetch(*args)
+
+        with patch.object(self.controller.source, "fetch_pr", side_effect=release_while_reading):
+            result = self.controller.submit_task(task.task_id, task.claim_token, tip)
+        self.assertEqual(result.reason, "claim-superseded")
+        self.assertFalse(self.github.dispatches)
+
+    def test_old_full_removal_cannot_clear_a_different_opt_out(self):
+        self.controller.set_setting("no_repair_labels", ["first", "second"], "t")
+        self.conflict()
+        self.tick()
+        self.controller.observe_labels(101, ["first"])
+        self.controller.observe_labels(101, ["second"])
+        for label, guarded in (("first", True), ("second", False)):
+            self.controller.handle_event(
+                "pull_request",
+                {"action": "unlabeled", "number": 101, "label": {"name": label}, "pull_request": {"labels": []}},
+            )
+            self.assertEqual(bool(self.members(self.head())[0]["no_repair"]), guarded)
+
+    def test_shadow_mode_does_not_create_an_unfetchable_task(self):
+        self.controller.set_setting("publication_enabled", False, "t")
+        self.conflict()
+        self.tick()
+        self.assertEqual(self.controller.inputs()[0]["reason"], "conflicts-with-main")
+        self.assertEqual(self.controller.store.count("tasks"), 0)
+
+    def test_seed_restores_a_missing_shadow_approval_ref(self):
+        self.controller.set_setting("publication_enabled", False, "t")
+        accepted = self.conflict()
+        ref = self.controller.input_ref(101, accepted)
+        chain.git(self.repo.clone, "update-ref", "-d", ref)
+        self.controller.set_setting("publication_enabled", True, "t")
+        self.tick()
+        task = self.controller.claim_task("worker", "admin-worker")
+        self.assertIn(ref, task.retained_refs)
+        self.assertEqual(self.repo.rev_parse(ref), accepted)
+
+    def test_seed_waits_for_publication_before_a_claim(self):
+        accepted = self.conflict()
+        self.tick()
+        head = self.head()
+        for ref, sha in (
+            (self.controller.input_ref(101, accepted), accepted),
+            (self.controller.batch_ref(head["id"], head["version"]), head["tip"]),
+        ):
+            key = {"key": f"retain:{ref}:{sha}"}
+            self.controller.store.update("outbox", key, state="pending")
+            self.assertIsNone(self.controller.claim_task("worker", "admin-worker"))
+            self.controller.store.update("outbox", key, state="done")
+        self.controller.set_setting("publication_enabled", False, "t")
+        self.assertIsNone(self.controller.claim_task("worker", "admin-worker"))
+        self.controller.set_setting("publication_enabled", True, "t")
+        self.assertIsNotNone(self.controller.claim_task("worker", "admin-worker"))
+
+    def test_seed_checkpoint_waits_for_publication_even_after_a_pause(self):
+        self.conflict()
+        self.tick()
+        agent = self.agent(script=lambda task: {f"{PROJECT}#101": Resolution({"TauCeti/Shared.lean": "edited\n"})})
+        task = agent.claim(self.controller)
+        tip = agent.produce(task)
+        notes = json.dumps({"repair_checkpoint": [{"kind": "lint", "message": "unused"}]})
+        self.controller.set_setting("publication_enabled", False, "t")
+        result = self.controller.submit_task(task.task_id, task.claim_token, tip, notes, checkpoint=True)
+        self.assertEqual(result.reason, "repair-checkpoint")
+        self.controller.set_setting("publication_enabled", True, "t")
+        self.assertIsNone(self.controller.claim_task("second", "second-admin"))
+        self.tick()
+        resumed = self.controller.claim_task("second", "second-admin")
+        self.assertEqual(resumed.extra["repair_checkpoint"]["tip"], tip)
+        self.assertEqual(resumed.extra["repair_checkpoint"]["diagnostics"], json.loads(notes)["repair_checkpoint"])
+
+    def test_discovered_opt_out_after_insertion_rejects_worker_edits(self):
+        self.conflict()
+        self.tick()
+        self.controller.set_setting("repair_insertion_conflicts", False, "t")
+        agent = self.agent(script=lambda task: {f"{PROJECT}#101": Resolution({"TauCeti/Shared.lean": "edited\n"})})
+        result = agent.run(
+            self.controller, before_submit=lambda task: self.controller.observe_labels(101, ["dont-repair-in-queue"])
+        )
+        self.assertEqual(result.reason, "no-repair-edited")
+        self.assertFalse(self.github.dispatches)
+
+    def test_main_moving_before_claim_preserves_the_checked_target(self):
+        self.conflict()
+        self.tick()
+        [original] = self.controller.store.rows("tasks", {"state": "open"})
+        self.assertEqual(
+            self.controller.rebuild_head(PROJECT, "admin-worker"), {"rebuilt": False, "reason": "insertion-repair"}
+        )
+        newer = self.repo.advance_main({"TauCeti/New.lean": "later\n"})
+        self.tick(2)
+        [current] = self.controller.store.rows("tasks", {"state": "open"})
+        self.assertEqual((current["id"], current["onto"]), (original["id"], self.main))
+        agent = self.agent(script=lambda task: {f"{PROJECT}#101": Resolution({"TauCeti/Shared.lean": "fixed\n"})})
+        self.assertTrue(agent.run(self.controller).accepted)
+        self.tick()
+        self.assertEqual(self.head()["base"], newer)
+        self.assertEqual(len(self.github.dispatches), 1)
+
+    def test_executable_or_link_is_outside_library_scope(self):
+        for mode in ("100755", "120000", "160000"):
+            diff = f":100644 {mode} aaaaaaa bbbbbbb M\0TauCeti/Shared.lean\0"
+            with patch.object(chain, "git", return_value=diff):
+                self.assertFalse(self.controller._library_only(self.base, self.main))
+
+    def test_github_only_queue_also_excludes_control_changes(self):
+        self.approve(
+            101,
+            {"TauCeti/Shared.lean": "conflict\n", ".github/workflows/test.yml": "name: example\n"},
+            start=self.base,
+        )
+        self.tick()
+        self.assertEqual(self.controller.inputs()[0]["reason"], "conflicts-with-main")
         self.assertEqual(self.controller.store.count("tasks"), 0)
 
     def test_disabled_during_probe_does_not_transfer_ownership(self):
@@ -2364,7 +2791,7 @@ class InsertionRepair(QueueFixture):
 
     def test_bad_import_on_the_approved_tree_does_not_create_a_repair(self):
         self.approve(
-            101, {"Shared.lean": "conflict\n", "TauCeti/Uses.lean": "import TauCeti.Missing\n"}, start=self.base
+            101, {"TauCeti/Shared.lean": "conflict\n", "TauCeti/Uses.lean": "import TauCeti.Missing\n"}, start=self.base
         )
         self.tick()
         self.assertEqual(self.controller.inputs()[0]["reason"], "conflicts-with-main")
@@ -2384,8 +2811,24 @@ class InsertionRepair(QueueFixture):
         self.assertEqual(self.controller.store.count("tasks"), 0)
         self.assertEqual(self.controller.store.count("members"), 0)
 
+    def test_unclaimed_repair_does_not_bypass_admission_for_next_batch(self):
+        self.approve(100, {"Head.lean": "h\n"})
+        self.tick()
+        self.conflict()
+        self.tick()
+        self.approve(102, {"TauCeti/Shared.lean": "other\n"}, start=self.base, labels=["dont-repair-in-queue"])
+        admission = self.controller.admission = types.SimpleNamespace(
+            policy=types.SimpleNamespace(revision="test"),
+            state=types.SimpleNamespace(summary=lambda: {}),
+            is_current=lambda number, head: number != 102,
+            withdraw=unittest.mock.Mock(),
+        )
+        self.tick()
+        self.assertEqual(self.controller.inputs()[2]["state"], "waiting")
+        self.assertNotIn("needs-rebase", self.github.labels[102])
+        admission.withdraw.assert_not_called()
+
     def test_later_insertions_go_around_the_unclaimed_repair(self):
-        self.controller.set_setting("pre_rebase_enabled", False, "t")
         self.approve(100, {"Head.lean": "h\n"})
         self.tick()
         self.conflict()
@@ -2395,6 +2838,8 @@ class InsertionRepair(QueueFixture):
         self.approve(102, {"Next.lean": "n\n"})
         self.tick()
         self.assertEqual([m["number"] for m in self.members(repair)], [101])
+        [task] = self.controller.store.rows("tasks", {"state": "open", "batch_id": repair["id"]})
+        self.assertEqual((task["kind"], task["onto"]), ("rebase_conflict", self.main))
         next_batch = self.controller.store.row("batches", {"id": self.controller.inputs()[2]["batch_id"]})
         self.assertEqual(next_batch["base"], self.main)
 

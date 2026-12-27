@@ -1130,6 +1130,9 @@ class Controller:
         self._own_gap_refusals: set[tuple[int, str, str | None]] = set()
         # Labels this process has made sure exist in the repository (`_ensure_labels`).
         self._labels_ensured: set[tuple[str, str]] = set()
+        # A concurrent label observation invalidates an unlocked insertion read,
+        # including a removal which leaves an already-empty cache unchanged.
+        self._insertion_reads: dict[int, set[object]] = {}
         # Where escalations are told to the operator besides the status page (`_notify`): the Zulip
         # bot `TAUCETI_QUEUE_ZULIP_CONFIG` configures, unless the caller passes one. A configuration
         # that cannot be read is reported among the status alerts rather than stopping the service.
@@ -1342,6 +1345,10 @@ class Controller:
             for task in self.store.rows(
                 "tasks", {"batch_id": batch["id"], "state": TASK_OPEN, "kind": TASK_REBASE_CONFLICT}
             ):
+                if self._pending_insertion_repair(batch):
+                    checkpoint = self._repair_checkpoint(task)
+                    if checkpoint:
+                        wanted.append((checkpoint["retained_ref"], checkpoint["tip"]))
                 # The unused pre-rebase a head-time rebase names (`_pre_rebased_chain`), which its worker fetches.
                 for diagnostic in loads(task["diagnostics"], []):
                     if isinstance(diagnostic, dict) and diagnostic.get("kind") == "pre_rebased_chain":
@@ -2332,6 +2339,8 @@ class Controller:
             current = self.store.row("inputs", {"id": current["id"]})
             if current is None or current["state"] not in (INPUT_WAITING, INPUT_RESERVED, INPUT_INSERTED):
                 return
+            self._insertion_reads.pop(current["id"], None)
+            self._observe_insertion_opt_out(current, labels)
             if blocked == loads(current["blocked_labels"], []):
                 return
             now = self.clock() if now is None else now
@@ -2365,9 +2374,52 @@ class Controller:
             return False
         if isinstance(pull.get("labels"), list):
             labels = [label.get("name") if isinstance(label, dict) else label for label in pull["labels"]]
-            no_repair = self._carries_no_repair(labels)
+            labels = {str(label).lower() for label in labels}
         else:
-            no_repair = payload.get("action") == "labeled"
+            labels = set(loads(current["labels"], []))
+        # A complete webhook snapshot can still predate another label's
+        # addition. Only the named removal can lift an insertion opt-out.
+        protected = self._protect_insertion_labels(current)
+        if protected:
+            labels.update(set(loads(current["labels"], [])) & names)
+        if protected or not isinstance(pull.get("labels"), list):
+            if payload.get("action") == "labeled":
+                labels.add(changed)
+            else:
+                labels.discard(changed)
+        # An explicit opt-out event can remove protection retained across discovery.
+        with self.store.transaction():
+            self.store.update("inputs", {"id": current["id"]}, labels=dumps(sorted(labels)))
+            return self._record_no_repair(
+                self.store.row("inputs", {"id": current["id"]}) or current, self._carries_no_repair(labels), now
+            )
+
+    def _protect_insertion_labels(self, row):
+        if row["state"] == INPUT_INSERTED:
+            batch = self.store.row("batches", {"id": row["batch_id"]})
+            return bool(batch and self._pending_insertion_repair(batch))
+        return row["state"] in (INPUT_WAITING, INPUT_RESERVED) and (
+            self.setting("repair_insertion_conflicts") or loads(row.get("evidence"), {}).get("insertion_label_recheck")
+        )
+
+    def _observe_insertion_opt_out(self, row, labels):
+        """A positive opt-out on discovery or re-evaluation also protects an in-flight
+        insertion. A stale listing without the label must never undo a webhook."""
+        if row["state"] not in (INPUT_INSERTED, INPUT_RESERVED):
+            return
+        observed = {str(label).lower() for label in labels or ()} & self._no_repair_labels()
+        if not observed or not self._protect_insertion_labels(row):
+            return
+        # Re-evaluation may be the only source for multiple opt-outs. A later
+        # single-label removal must not drop protection for the others.
+        cached = set(loads(row["labels"], []))
+        with self.store.transaction():
+            if not observed.issubset(cached):
+                self.store.update("inputs", {"id": row["id"]}, labels=dumps(sorted(cached | observed)))
+            self._record_no_repair(row, True, self.clock())
+
+    def _record_no_repair(self, current, no_repair, now):
+        self._insertion_reads.pop(current["id"], None)
         if not no_repair and self._control_input(current):
             return True  # a control-file change is never repaired, whatever its labels say
         if no_repair == bool(current["no_repair"]):
@@ -2778,6 +2830,24 @@ class Controller:
             batch = self.store.row("batches", {"id": task["batch_id"]})
             if batch is None:
                 continue
+            if self._pending_insertion_repair(batch):
+                if not self.setting("publication_enabled") or not self._published_ref(
+                    self.batch_ref(batch["id"], task["batch_version"]), task["tip"]
+                ):
+                    continue
+                if any(
+                    not self._published_ref(self.input_ref(m["number"], m["accepted_head"]), m["accepted_head"])
+                    for m in self._task_members(task)
+                ):
+                    continue
+                checkpoint = self._repair_checkpoint(task)
+                if (
+                    checkpoint
+                    and not self._published_ref(checkpoint["retained_ref"], checkpoint["tip"])
+                    and self._local_ref(checkpoint["retained_ref"]) == checkpoint["tip"]
+                    and self._checkpoint_valid(task, batch, checkpoint["tip"])
+                ):
+                    continue  # Let the next worker resume the checkpoint after the outbox publishes it.
             if task["kind"] == TASK_PRE_REBASE:
                 if self._pre_rebase_task_current(task, batch):
                     found.append((task, batch))
@@ -2824,6 +2894,11 @@ class Controller:
             )
         )
         return found
+
+    def _published_ref(self, ref: str, sha: str) -> bool:
+        """A missing entry (e.g. a shadow-mode input) does not establish publication."""
+        entry = self.store.row("outbox", {"key": f"retain:{ref}:{sha}"})
+        return entry is not None and entry["state"] == "done" and entry["result"] == "retained"
 
     def _ref_publishing(self, ref: str, sha: str) -> bool:
         """`_retain` queued `ref` at `sha` for GitHub and the push has not succeeded yet. A worker fetches
@@ -2994,6 +3069,31 @@ class Controller:
                 raise TaskError("unknown-claim", "no claim with that token on this task")
             if self.candidate_ci is not None:
                 self._source_request_access(source_access, claim=claim)
+            live_labels = None
+            if task["kind"] == TASK_REBASE_CONFLICT and claim["released_at"] is None:
+                seed = self.store.row("batches", {"id": task["batch_id"]})
+                if seed and self._pending_insertion_repair(seed):
+                    # A late removal webhook can refer to an earlier application
+                    # of the same opt-out. Recheck before accepting worker edits.
+                    members = self._members(seed["id"])
+                    if len(members) == 1:
+                        input_id = members[0]["input_id"]
+                        read = self._start_insertion_read(input_id)
+                        try:
+                            with self._lock.unlocked(priority=True):
+                                pull = self.source.fetch_pr(self.repository, members[0]["number"])
+                                live_labels = self._insertion_labels(pull)
+                        except Exception as error:  # noqa: BLE001 - never authorize edits on a failed read
+                            self.log.warning("cannot recheck insertion opt-out for task %s: %s", task_id, error)
+                        finally:
+                            if not self._finish_insertion_read(input_id, read):
+                                live_labels = None
+                        # Re-read ownership and receipts after yielding the lock.
+                        now = self.clock()
+                        task = self.store.row("tasks", {"id": task_id})
+                        claim = self.store.row("claims", {"task_id": task_id, "token": claim_token})
+                        if task is None or claim is None:
+                            raise TaskError("unknown-claim", "insertion claim no longer exists")
             # A lost HTTP response must not cause a second adoption. This is a
             # receipt for this exact claim/tip, never permission to adopt stale work.
             receipt = self.store.row(
@@ -3101,6 +3201,17 @@ class Controller:
                     for m in unexplained
                 ]
                 return reject("explanation-required", violations)
+            if self._pending_insertion_repair(batch):
+                if live_labels is None:
+                    # The worker retries delivery on a service error without
+                    # discarding a verified resolution or counting a rejection.
+                    raise TaskError("insertion-labels-unavailable", "Retry after refreshing the PR labels.")
+                if self._carries_no_repair(live_labels):
+                    for member in members:
+                        self._observe_insertion_opt_out(
+                            self.store.row("inputs", {"id": member["input_id"]}), live_labels
+                        )
+                    members = self._task_members(task)
             edited_no_repair = self._no_repair_edits(task, members, comparison)
             if edited_no_repair:
                 violations = [
@@ -3115,6 +3226,19 @@ class Controller:
                     for m in edited_no_repair
                 ]
                 return reject("no-repair-edited", violations)
+            if self._pending_insertion_repair(batch):
+                try:
+                    if not self._library_only(task["onto"], tip_sha):
+                        return reject(
+                            "insertion-repair-scope",
+                            [
+                                chain.Violation(
+                                    "insertion-repair-scope", "Keep the insertion repair within library sources."
+                                )
+                            ],
+                        )
+                except chain.ChainError:
+                    return reject("scope-unavailable")
             scope_supported = True
             if (
                 self.mixed is not None
@@ -3728,10 +3852,14 @@ class Controller:
         warm_revs = self._warm_revs(task, batch)
         if self._can_checkpoint_repair(task):
             extra["can_checkpoint_repair"] = True
-            checkpoint = self.store.row(
-                "submissions", {"task_id": task["id"], "reason": REPAIR_CHECKPOINT}, order="id DESC"
-            ) or self._prepare_handoff(task, batch)
-            if checkpoint is not None:
+            checkpoint = self._repair_checkpoint(task) or self._prepare_handoff(task, batch)
+            if checkpoint is not None and (
+                not self._pending_insertion_repair(batch)
+                or (
+                    self._published_ref(checkpoint["retained_ref"], checkpoint["tip"])
+                    and self._checkpoint_valid(task, batch, checkpoint["tip"])
+                )
+            ):
                 tip = checkpoint["tip"]
                 extra["repair_checkpoint"] = self._checkpoint_record(checkpoint)
                 refs.append(checkpoint["retained_ref"])
@@ -3802,6 +3930,9 @@ class Controller:
             binding=self._task_binding(task),
         )
 
+    def _repair_checkpoint(self, task):
+        return self.store.row("submissions", {"task_id": task["id"], "reason": REPAIR_CHECKPOINT}, order="id DESC")
+
     def _can_checkpoint_repair(self, task: dict[str, Any]) -> bool:
         # Not a `pre_rebase`: it resolves conflicts only (decision 153, S1) and has nothing to checkpoint.
         # A `prepare` checkpoints only on its last round, and its checkpoint ends it: the chain goes to the
@@ -3855,6 +3986,8 @@ class Controller:
             members = self._task_members(task)
             records = [self._chain_member(member) for member in members]
             if not chain.validate(self.clone, task["onto"], tip, records).ok:
+                return False
+            if self._pending_insertion_repair(batch) and not self._library_only(task["onto"], tip):
                 return False
             comparison = chain.compare(self.clone, task["base"], task["tip"], task["onto"], tip)
         except (chain.ChainError, subprocess.SubprocessError, OSError) as error:
@@ -4099,7 +4232,7 @@ class Controller:
         input, as `inputs.labels`, which sprint mode reads (also for a member, should it be returned)."""
         from .mixed_identity import source_record
 
-        names = dumps(sorted({str(label).lower() for label in labels}))
+        observed = {str(label).lower() for label in labels}
         where = {
             "repository": self.repository,
             "state": [INPUT_WAITING, INPUT_RESERVED, INPUT_INSERTED],
@@ -4108,6 +4241,14 @@ class Controller:
         }
         with self._lock:
             for row in self.store.rows("inputs", where):
+                self._insertion_reads.pop(row["id"], None)
+                self._observe_insertion_opt_out(row, labels)
+                # Listings can predate a webhook. Keep each known opt-out until
+                # an explicit label event removes it, even if a listing omits it.
+                keep = set()
+                if row["no_repair"] and self._protect_insertion_labels(row):
+                    keep = set(loads(row["labels"], [])) & self._no_repair_labels()
+                names = dumps(sorted(observed | keep))
                 if row["labels"] != names:
                     self.store.update("inputs", {"id": row["id"]}, labels=names)
                     if self.setting("sprint_label"):
@@ -5365,11 +5506,7 @@ class Controller:
             for batch in batches:
                 # An insertion repair starts on the PR's fork point. Don't append other inputs
                 # to that old tree, even before a worker claims the task or after a restart.
-                if (
-                    batch["version"] == 1
-                    and batch["base"] != self._canonical
-                    and self.store.row("inputs", {"batch_id": batch["id"], "last_probe": "insertion-repair"})
-                ):
+                if self._pending_insertion_repair(batch):
                     continue
                 if any(c["operation"] in BATCH_TASK_OPERATIONS for c in self._active_claims(batch["id"])):
                     # A `prepare` task, or the batch's rebase onto `main`, holds this batch: insertion goes
@@ -5388,16 +5525,9 @@ class Controller:
                 if not remaining:
                     break
             if target is None:
-                # An out-of-scope input already tried on canonical cannot be
-                # helped by another empty batch on that same tree. A primary
-                # reversal clears the wait; a new canonical allows one retry.
-                remaining = [
-                    row
-                    for row in remaining
-                    if not (
-                        row["last_probe"].startswith("source-ci-scope:") and row["last_probe_tip"] == self._canonical
-                    )
-                ]
+                # All existing batches may have been skipped. Check admission
+                # before creating another one, including for opted-out conflicts.
+                remaining = [row for row in remaining if self._probe_eligible(row, None)]
                 if not remaining or len(batches) >= max(1, int(self.setting("open_batch_limit"))):
                     break
                 assert self._canonical is not None
@@ -5423,12 +5553,15 @@ class Controller:
         """The input's recorded conflict against this batch is against the batch's current base."""
         return loads(row["probe_conflicts"], {}).get(str(batch["id"])) == batch["base"]
 
-    def _probe_eligible(self, row: dict[str, Any], batch: dict[str, Any]) -> bool:
-        if row["last_probe"] == MISSING_SOURCE_IN_FLIGHT and row["last_probe_base"] == batch["base"]:
+    def _probe_eligible(self, row: dict[str, Any], batch: dict[str, Any] | None) -> bool:
+        """A not-yet-created batch has no recorded conflicts and starts on canonical."""
+        base = self._canonical if batch is None else batch["base"]
+        tip = self._canonical if batch is None else batch["tip"]
+        if row["last_probe"] == MISSING_SOURCE_IN_FLIGHT and row["last_probe_base"] == base:
             return False  # the source it imports is still in flight; no batch on this base has it
         return (
-            row["last_probe_tip"] != batch["tip"]
-            and not self._conflicted_with(row, batch)
+            row["last_probe_tip"] != tip
+            and (batch is None or not self._conflicted_with(row, batch))
             and (self.admission is None or self.admission.is_current(row["number"], row["head_sha"]))
         )
 
@@ -5482,9 +5615,45 @@ class Controller:
             self._clear_admission_state(batch["id"])
         self._cancel_superseded_runs(batch["id"], now, reason=f"batch removed ({reason})")
 
+    def _pending_insertion_repair(self, batch) -> bool:
+        """Only the seed version, independent of the current runtime setting."""
+        return (
+            batch["version"] == 1
+            and self.store.row("journal", {"batch_id": batch["id"], "kind": "insertion-repair"}) is not None
+        )
+
+    def _library_only(self, base, tip) -> bool:
+        raw = chain.git(self.clone, "diff", "--raw", "--no-renames", "-z", base, tip, "--")
+        entries = iter(raw.split("\0")[:-1])
+        for meta, path in zip(entries, entries, strict=True):
+            before, after = meta.removeprefix(":").split()[:2]
+            if {before, after} - {"000000", "100644"} or not admission_planning.project_source(path):
+                return False
+        return True
+
+    def _start_insertion_read(self, input_id):
+        """Track concurrent reads separately. One label observation invalidates all of them."""
+        token = object()
+        self._insertion_reads.setdefault(input_id, set()).add(token)
+        return token
+
+    def _finish_insertion_read(self, input_id, token):
+        pending = self._insertion_reads.get(input_id)
+        if not pending or token not in pending:
+            return False
+        pending.remove(token)
+        if not pending:
+            del self._insertion_reads[input_id]
+        return True
+
+    @staticmethod
+    def _insertion_labels(pull):
+        return getattr(pull, "labels", None) if getattr(pull, "labels_available", True) else None
+
     def _can_repair_insertion(self, row, batch) -> bool:
         return (
             self.setting("repair_insertion_conflicts")
+            and self.setting("publication_enabled")
             and self.setting("repair_concurrency") > 0
             and batch["version"] == 0
             and batch["tip"] == batch["base"] == self._canonical
@@ -5492,6 +5661,7 @@ class Controller:
             and batch["urgent"] != URGENT_EMERGENCY
             and row["urgent"] != URGENT_EMERGENCY
             and not row["no_repair"]
+            and not self._carries_no_repair(loads(row["labels"], []))
             and not self._control_input(row)
             and not isinstance(row["number"], SourceNumber)
             and not self.native_source
@@ -5509,16 +5679,49 @@ class Controller:
         if len(bases) != 1:
             return None
         base = bases[0]
+        # GitHub-only queues need not run the control-lane classifier. Independently
+        # bound the experiment to library sources, including both sides of renames.
+        if not self._library_only(base, member.head_sha):
+            return None
         seed = chain.build(self.clone, base, [member], chain_id=chain_id)
         if seed.status != chain.CLEAN or seed.commits[0].empty:
             return None
         gaps, unavailable, supported = self._replay_preflight(base, base, seed, grants)
         if gaps or unavailable or not supported:
             return None
-        replay = chain.replay(self.clone, base, seed.tip, canonical, chain_id=chain_id)
-        if replay.status != chain.CONFLICT:
+        # A rename on main can also redirect a *clean* part of the merge outside
+        # the library. Inspect the provisional tree, but never retain it as a member.
+        merged = chain.merge_trees(self.clone, canonical, seed.tip, merge_base=base)
+        if not self._library_only(canonical, merged.tree):
             return None
+        replay = chain.replay(self.clone, base, seed.tip, canonical, chain_id=chain_id)
+        if not replay.conflict or not replay.conflict.conflict_paths:
+            return None
+        paths = replay.conflict.conflict_paths
+        if not all(admission_planning.project_source(p) for p in paths):
+            return None
+        # A modify/delete conflict can leave main's entry unchanged in the provisional
+        # tree. Check its mode directly as well, allowing paths already gone on main.
+        for start in range(0, len(paths), 64):
+            entries = chain.git(
+                self.clone, "--literal-pathspecs", "ls-tree", "-z", canonical, "--", *paths[start : start + 64]
+            )
+            if any(not entry.startswith("100644 ") for entry in entries.split("\0") if entry):
+                return None
         return seed, replay
+
+    def _hold_insertion(self, row, batch, claim, now, reason):
+        """Changed or unreadable admission inputs must be checked again before a terminal decision."""
+        with self.store.transaction():
+            self.store.update(
+                "inputs", {"id": row["id"]}, state=INPUT_WAITING, batch_id=None, last_probe="admission-recheck"
+            )
+            self._release_claim(claim, "admission-recheck", now)
+            self._count("insertion_checks_held")
+            self.store.journal(
+                now, "insertion-check-held", batch["id"], number=row["number"], head=row["head_sha"], reason=reason
+            )
+        return False
 
     def _probe(self, row: dict[str, Any], batch: dict[str, Any], now: float) -> bool:
         """Reserve the input, claim the open batch, replay the squash onto its tip; commit or roll back.
@@ -5558,7 +5761,10 @@ class Controller:
         grants = self._batch_grants(batch, row)
         canonical = self._canonical
         allow_repair = self._can_repair_insertion(row, batch)
+        recheck_labels = loads(row.get("evidence"), {}).get("insertion_label_recheck")
+        read = self._start_insertion_read(row["id"]) if allow_repair or recheck_labels else None
         repair = None
+        live_pull = None
         inherited: set[tuple[str, str]] = set()
         try:
             with self._lock.unlocked():
@@ -5576,9 +5782,16 @@ class Controller:
                 if (result.status == chain.CLEAN or repair is not None) and callable(check):
                     held = check(row["number"], row["head_sha"])
                     held = held if isinstance(held, str) else None  # a reason, or nothing to hold
+                if held is None and (repair is not None or recheck_labels):
+                    live_pull, held = self.validate_pull(self.repository, row["number"], row["head_sha"])
+                    if held is None and self._insertion_labels(live_pull) is None:
+                        held = "labels unavailable"
+                    if held is None and self._blocking_labels(live_pull):
+                        held = "blocking label"
         except chain.ChainError as error:
             failure = error
         finally:
+            labels_current = read is not None and self._finish_insertion_read(row["id"], read)
             chain.delete_chain_ref(self.clone, chain_id)
         fresh = self.store.row("inputs", {"id": row["id"]})
         if fresh is None or fresh["state"] != INPUT_RESERVED:
@@ -5588,6 +5801,35 @@ class Controller:
                     self.store.update("inputs", {"id": row["id"]}, batch_id=None)
                 self._release_claim(claim, "input-withdrawn", now)
             return False
+        if live_pull is not None and held in ("head-mismatch", "closed", "draft", "base-branch"):
+            # A later clean probe must not insert a head we already know is stale.
+            reason = "head-changed" if held == "head-mismatch" else held
+            with self.store.transaction():
+                self.store.update("inputs", {"id": row["id"]}, state=INPUT_CANCELLED, batch_id=None, reason=reason)
+                self._release_claim(claim, "input-withdrawn", now)
+                self.store.journal(now, "withdrawn", number=row["number"], reason=reason)
+                self._status_notice(fresh, "withdrawn")
+            return False
+        if (repair is not None or recheck_labels) and not labels_current:
+            live_pull, held = None, "labels changed during insertion"
+        if repair is not None and not recheck_labels:
+            # Keep live validation for every later probe of this input. An old
+            # listing can arrive after a veto, and the next replay may be clean.
+            evidence = loads(fresh.get("evidence"), {})
+            evidence["insertion_label_recheck"] = True
+            fresh["evidence"] = dumps(evidence)
+            self.store.update("inputs", {"id": fresh["id"]}, evidence=fresh["evidence"])
+        live_labels = self._insertion_labels(live_pull)
+        if live_labels is not None:
+            # Keep every veto before returning for any one of them. A missed webhook
+            # can otherwise admit an ineligible member on a later, clean probe.
+            labels = {str(label).lower() for label in live_labels}
+            sprint = self.setting("sprint_label").lower()
+            cached = set(loads(fresh["labels"], []))
+            if sprint and sprint in cached and sprint not in labels:
+                self.store.update("inputs", {"id": fresh["id"]}, labels=dumps(sorted(cached - {sprint})))
+            self.note_blocking_labels(fresh, labels.union(loads(fresh["blocked_labels"], [])), now)
+            fresh = self.store.row("inputs", {"id": row["id"]}) or fresh
         if self._label_blocked(fresh):
             # A blocking label arrived while the probe ran: it waits, unplaced, until the label goes.
             with self.store.transaction():
@@ -5646,8 +5888,10 @@ class Controller:
                 )
                 self._release_claim(claim, "batch-moved", now)
             return False
+        if held is not None and (repair is not None or recheck_labels):
+            return self._hold_insertion(row, batch, claim, now, held)
         if repair is not None:
-            if self._can_repair_insertion(row, current):
+            if self._can_repair_insertion(row, current) and not self._carries_no_repair(live_pull.labels):
                 result = repair[0]
             else:
                 repair = None  # opted out or disabled during the probe; ordinary conflict handling
@@ -5859,19 +6103,10 @@ class Controller:
                     now, "probe-missing-source", batch["id"], number=row["number"], tip=batch["tip"], gaps=listed
                 )
             return False
+        if held is not None:
+            return self._hold_insertion(row, batch, claim, now, held)
         version = batch["version"] + 1
         with self.store.transaction():
-            if held is not None:
-                # The inputs admission evaluated have changed or could not be read: evaluate again.
-                self.store.update(
-                    "inputs", {"id": row["id"]}, state=INPUT_WAITING, batch_id=None, last_probe="admission-recheck"
-                )
-                self._release_claim(claim, "admission-recheck", now)  # the check re-dirtied the PR if needed
-                self._count("insertion_checks_held")
-                self.store.journal(
-                    now, "insertion-check-held", batch["id"], number=row["number"], head=row["head_sha"], reason=held
-                )
-                return False
             if self.admission is not None and not self.admission.is_current(row["number"], row["head_sha"]):
                 self.store.update(
                     "inputs", {"id": row["id"]}, state=INPUT_WAITING, batch_id=None, last_probe="admission-pending"
@@ -5905,12 +6140,15 @@ class Controller:
                 {"id": row["id"]},
                 state=INPUT_INSERTED,
                 batch_id=batch["id"],
-                last_probe="insertion-repair" if repair else "inserted",
+                last_probe="inserted",
             )
             self._retain(self.batch_ref(batch["id"], version), result.tip)
             self._release_claim(claim, "inserted", now)
             if repair is not None:
                 assert canonical is not None
+                # The approval may predate publication or a replacement of the
+                # local clone. Retain the freshly fetched input for this task too.
+                self._retain(self.input_ref(row["number"], row["head_sha"]), row["head_sha"])
                 seeded = self.store.row("batches", {"id": batch["id"]})
                 assert seeded is not None
                 task_id = self._create_task(
@@ -6684,6 +6922,20 @@ class Controller:
                 # The running head carries the PR (alone, or eviction is off): it lands with the head.
                 self._emergency_waits(None, f"emergency request #{row['number']} lands with head {owner['id']}", now)
                 return None
+            if self._pending_insertion_repair(owner):
+                # The worker may already be resolving this exact member. A second
+                # owner would leave the original task live after the singleton lands.
+                with self.store.transaction():
+                    self._clear_emergency_request(row)
+                    self.store.journal(
+                        now,
+                        "emergency-refused",
+                        owner["id"],
+                        number=row["number"],
+                        reason="insertion-repair",
+                        kept_in=owner["id"],
+                    )
+                continue
             return self._emergency_singleton(row, owner, now)
         return None
 
@@ -7944,7 +8196,13 @@ class Controller:
     def _rebase_head(self, head: dict[str, Any], canonical: str, now: float) -> bool:
         """Replay the head onto the canonical commit; True when it is now based there."""
         task = self._open_task(head)
-        if task is not None and task["kind"] == "rebase_conflict" and task["onto"] == canonical:
+        # A seed was checked against its original target. Resolve that task first, then
+        # rebase the adopted chain as usual if main moved during the repair.
+        if (
+            task is not None
+            and task["kind"] == "rebase_conflict"
+            and (task["onto"] == canonical or self._pending_insertion_repair(head))
+        ):
             self._reasons.append(f"head {head['id']} waits for a worker to resolve rebase conflict task {task['id']}")
             return False
         if self._active_claims(head["id"]):
@@ -8253,6 +8511,8 @@ class Controller:
         a clean replay leaves the batch and its preparation as they are, and is recorded per batch
         version and canonical commit so it is not repeated."""
         canonical = self._canonical
+        if self._pending_insertion_repair(batch):
+            return False
         if not canonical or batch["base"] == canonical:
             return True
         if batch["pre_rebase_state"]:
@@ -9368,6 +9628,8 @@ class Controller:
         started, and its resolutions rarely carry to the new target (465's 1410 reused none of 1401's
         212). An older claim runs to the end: the batch is then on `main`, and its pre-rebase carries
         only the head's own conflicts."""
+        if self._pending_insertion_repair(batch):
+            return False  # The first repair must resolve the checked target before a speculative rebase.
         claims = self._active_claims(batch["id"], task_id=task["id"])
         age = now - min(claim["created_at"] for claim in claims) if claims else None
         if age is not None and age >= int(self.setting("pre_rebase_takeover_seconds")):
@@ -10805,6 +11067,10 @@ class Controller:
                 return {"rebuilt": False, "reason": "no-head"}
             if self._active_claims(head["id"]):
                 return {"rebuilt": False, "reason": "claimed"}
+            if self._pending_insertion_repair(head):
+                # Rebuilding on the fork point would discard the required first
+                # repair and make its unchecked chain look like an ordinary batch.
+                return {"rebuilt": False, "reason": "insertion-repair"}
             members = self._members(head["id"])
             edited = [m["number"] for m in members if m["provenance"] != "clean"]
             if edited:
@@ -12991,7 +13257,9 @@ class Controller:
             return None
         # Evidence against an earlier `main` is replaced once the head is rebased (`_reconcile_head`).
         target = task["onto"] if task["kind"] == TASK_REBASE_CONFLICT else head["base"]
-        if self._canonical and target != self._canonical:
+        # A seed keeps its original task even after main advances. Its failures still
+        # count towards ordinary stall recovery for that one pinned member.
+        if self._canonical and target != self._canonical and not self._pending_insertion_repair(head):
             return None
         submissions = self.store.rows("submissions", {"task_id": task["id"]}, order="id")
         progress = [s for s in submissions if s["accepted"] or s["reason"] == REPAIR_CHECKPOINT]
@@ -13165,7 +13433,12 @@ class Controller:
             if kind == "infrastructure":
                 return None, f"{where} include an infrastructure failure"
             if kind == "conflict":
-                if task["kind"] == TASK_REBASE_CONFLICT and self._canonical and task["onto"] != self._canonical:
+                if (
+                    task["kind"] == TASK_REBASE_CONFLICT
+                    and self._canonical
+                    and task["onto"] != self._canonical
+                    and not self._pending_insertion_repair(head)
+                ):
                     return None, "the rebase conflict was against an earlier `main`"
                 hits = [m for m in members if m["source_pr"] == finding.get("source_pr")]
                 label = f"the rebase conflict at {finding.get('source_pr')}"

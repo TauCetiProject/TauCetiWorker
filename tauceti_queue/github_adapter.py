@@ -125,6 +125,7 @@ class PullRequest(ports.PullRequest):
     merged: bool = False
     updated_at: str = ""
     comments_count: int = 0
+    labels_available: bool = True
 
     @classmethod
     def from_json(cls, data: dict) -> PullRequest:
@@ -141,6 +142,8 @@ class PullRequest(ports.PullRequest):
             state=str(data.get("state") or ""),
             draft=bool(data.get("draft")),
             labels=tuple(str(label.get("name")) for label in data.get("labels") or [] if isinstance(label, dict)),
+            labels_available=isinstance(data.get("labels"), list)
+            and all(isinstance(label, dict) and isinstance(label.get("name"), str) for label in data["labels"]),
             base_sha=str(base.get("sha") or ""),
             author_id=int(user.get("id") or 0),
             head_repo=str(((head.get("repo") or {}).get("full_name")) or ""),

@@ -555,6 +555,19 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.controller.calls[-1], ("report_inference", "w1", False, "credits"))
         self.assertEqual(self.request("POST", "/tasks/claim", b"[1]", self.bearer("ghp_worker"))[0], 400)
 
+    def test_insertion_label_failure_requests_delivery_retry(self):
+        error = CodedError("insertion-labels-unavailable", "retry")
+        with patch.object(self.controller, "submit_task", side_effect=error):
+            for action in ("result", "checkpoint"):
+                status, body = self.request(
+                    "POST",
+                    f"/tasks/17/{action}",
+                    {"claim_token": "t1", "tip_sha": HEAD},
+                    self.bearer("ghp_worker"),
+                )
+                self.assertEqual(status, 503)
+                self.assertEqual(body["error"], error.code)
+
     def test_controller_errors_map_to_statuses(self):
         self.controller.fail_with = ValueError("worker identity missing")
         self.assertEqual(
