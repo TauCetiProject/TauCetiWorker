@@ -434,6 +434,34 @@ class Sources(Fixture):
         native.recent = [pull(10)]
         self.assertEqual(self.states(native, self.github("listing")), ("done", "", ["Alg.2"]))
 
+    def test_an_unseen_landing_is_judged_by_where_it_and_the_verdicts_are_in_the_history(self):
+        native = Forge(url="https://forge.invalid/org/lib")
+        opened, unseen = "open", "inflight"
+        for landed, records, expected in (
+            # The verdict was on the library before the landing, which a later audit confirmed.
+            (R2, [("incomplete", [], R1), ("confirms", ["10"], R3)], unseen),
+            (R2, [("rejects", ["10"], R1), ("confirms", ["10"], R3)], unseen),
+            # It was on a library that held the landing, before the confirmation, with it or after it.
+            (R1, [("incomplete", [], R2), ("confirms", ["10"], R3)], opened),
+            (R2, [("incomplete", [], R3), ("confirms", ["10"], R3)], opened),
+            (R1, [("confirms", ["10"], R2), ("rejects", ["10"], R3)], opened),
+            # Another landing's rejection says nothing of this one.
+            (R2, [("rejects", ["11"], R3), ("confirms", ["10"], R3)], unseen),
+            # A landing the history does not place holds its section, as it would if it were listed.
+            (None, [("incomplete", [], R1), ("confirms", ["10"], R3)], unseen),
+            (None, [("rejects", ["10"], R1), ("confirms", ["10"], R3)], opened),
+        ):
+            self.landed = {(GITHUB, 10): landed}
+            self.assess(*records)
+            for listed in (goal(), V2):
+                with self.subTest(landed=landed, records=records, v2=listed == V2):
+                    status, note, offered = self.states(native, self.github("listing"), listed=listed)
+                    self.assertEqual((status, offered), (expected, ["Alg.1"] if expected == opened else []))
+                    self.assertEqual(note == "unseen", expected == unseen)
+                    # What the round would make of the landing if GitHub showed it.
+                    seen = self.states(native, self.github(rows=[pull()]), listed=listed)
+                    self.assertEqual(seen[2] == ["Alg.1"], expected == opened)
+
     def test_a_queue_landing_whose_proof_cannot_be_read_is_not_offered(self):
         native = Forge(url="https://forge.invalid/org/lib")
         row = {**pull(state="CLOSED"), "title": "[Merged by Bors] - x"}

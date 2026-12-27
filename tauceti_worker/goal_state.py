@@ -377,12 +377,13 @@ class View:
     def _seen(self) -> set[str | None]:
         return {aq.marker_ref(*pull) for pull, fact in self.facts.items() if fact["verified"]}
 
-    def _cited(self, key: Key) -> set[str]:
-        """The marker refs a confirming assessment of the section names."""
+    def _cited(self, key: Key, texts: frozenset | None = None) -> set[str]:
+        """The marker refs a confirming assessment of the section names, of one of `texts` if given."""
         return {
             ref
             for record in self.index.assessments.get(key, ())
             if record.get("verdict") == "confirms"
+            and (texts is None or (record["fp_rule"], aq.shown(record["fp"])) in texts)
             for ref in _marker_refs(record)
         }
 
@@ -462,24 +463,28 @@ class View:
         records = {**got.records, "markers": [reviewed], "credit_chains": []}
         return aq._state().effective({**section.spec(), "fp_rule": rule, "fp": fp}, records).unlocks_dependants
 
-    def _landed_unseen(self, section: aq.Section) -> bool:
+    def _landed_unseen(self, section: aq.Section, got: aq.Gathered) -> bool:
         """Whether the section landed, as far as is known, in a repository this round could not read or
-        does not: an assessment confirms a landing no source showed, or a listed landing's queue proof
-        could not be read."""
+        does not: an assessment confirms a landing no source showed, and shown, it would hold or
+        complete the section under the verdicts there are, placed by the library's history; or a listed
+        landing's queue proof could not be read."""
         read = {_source_name(source) for source in self.sources if not _unreadable(source)}
         if len(read) == len(self.sources) and aq.CONTENT_SOURCE in read:
             return False
         key = (section.area, section.key)
         if key in self.unsettled:
             return True
-        if not self._cited(key) or "incomplete" in self._verdicts(section):
+        markers, revisions = [], dict(got.records["revisions"])
+        for ref in self._cited(key, self._carried(section)) - self._seen():
+            marker = {"ref": ref, "landing": "merged", "verified": True, "partial": False}
+            sha = self.landings.get((aq.CONTENT_SOURCE, int(ref))) if ref.isdecimal() else None
+            if sha in self.inputs.revisions:
+                marker["revision"], revisions[sha] = sha, self.inputs.revisions[sha]
+            markers.append({**marker, "fp_rule": section.fp_rule, "fp": section.fp})
+        if not markers:
             return False
-        carried = self._carried(section)
-        named = {"confirms": set(), "rejects": set()}
-        for record in self.index.assessments[key]:
-            if record["verdict"] in named and (record["fp_rule"], aq.shown(record["fp"])) in carried:
-                named[record["verdict"]] |= _marker_refs(record)
-        return bool(named["confirms"] - named["rejects"] - self._seen())
+        records = {**got.records, "markers": markers, "revisions": revisions}
+        return aq._state().effective(section.spec(), records).status != "open"
 
     def _unfingerprinted(self, item: TargetItem) -> TargetItem:
         rows = self.index.landings.get((item.area, item.slug), ())
@@ -513,7 +518,7 @@ class View:
             ), state.basis
         if state.status == "in-flight":
             return replace(item, status="inflight"), state.basis
-        if self._landed_unseen(section):
+        if self._landed_unseen(section, got):
             return replace(item, status="inflight", note="unseen"), state.basis
         assessed = any(b.startswith("assessment:") for b in state.basis)
         if cr.Pair.of(item) in self.reported and not assessed and item.status == "open":

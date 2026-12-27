@@ -277,9 +277,10 @@ classification file that is unavailable or malformed ends the round as
 also reads is not required: when it cannot be read the round goes on, and says so in
 its log. The landings kept from it in earlier rounds still count. An item is not handed
 out when an assessment confirms a landing the round could not see (with
-`TAUCETI_ROADMAP_TARGETS_GITHUB=0` too) or when GitHub lists a landing whose queue
-proof cannot be read, and what needs such an item waits. Any other GitHub landing is
-then unknown to the round, as on a list without fingerprints. A
+`TAUCETI_ROADMAP_TARGETS_GITHUB=0` too), unless an assessment of a library that held
+that landing rejects it or finds the section incomplete, or when GitHub lists a landing
+whose queue proof cannot be read, and what needs such an item waits. Any other GitHub
+landing is then unknown to the round, as on a list without fingerprints. A
 credit chain that cannot be read holds only its own item; when the round then finds
 nothing eligible and such a chain holds an item in its scope, or a prerequisite such
 an item still needs in any area, it ends as `no-progress` naming the chain and its
