@@ -1054,6 +1054,23 @@ options change this:
 
 `disable`, `remove` and `manager-stop` still stop workers at once.
 
+On macOS a command that leaves the loop's process group, such as one started
+with `setsid` or a tool that daemonises itself, can outlive the loop. (On Linux,
+a fleet worker's scope, and within a round the launcher's child subreaper,
+contain such commands.) A new loop would then start in the same checkout while
+that command still writes there. So the macOS wrapper records the processes it
+sees descend from its loop, and before it starts a loop, or after a loop exits
+that the manager would retry, it waits for the recorded processes of earlier
+loops of the same worker to exit. Meanwhile the worker reports
+`waiting-resource` with their names and PIDs, and the manager's log names them.
+This covers a retry after the loop exits, `restart`, `disable` then `enable`,
+and `manager-stop` then a new manager. Nothing is signalled: a process that
+should not finish must be stopped by hand, and a long-lived one, such as a
+daemon the loop started that other programs share, holds the worker until it
+exits. `disable` ends the wait; `enable` waits again for the same processes.
+Processes are sampled twice a second, so one whose parent exits before it is
+sampled is not recorded and can still run alongside the next loop.
+
 To deploy new worker code without losing work:
 
 1. Update the code the manager runs: `git pull` in a source checkout, or
@@ -1301,6 +1318,7 @@ nothing uses.
 | `<state>/manager.log` | The detached manager's own console |
 | `<state>/logs/<id>/work-*.log` | Durable per-run console logs |
 | `<runtime>/manager.sock`, `w-<id>.sock` | Control sockets, mode 0600 |
+| `<runtime>/w-<id>.commands` | macOS: processes from earlier loops of that worker that the next loop waits for |
 
 `<state>` is `$TAUCETI_WORKERS_STATE_DIR`, else `$XDG_STATE_HOME/tauceti/workers`,
 else `~/Library/Application Support/tauceti/state/workers` on macOS, else

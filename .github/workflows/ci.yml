@@ -136,6 +136,11 @@ jobs:
         run: ./tauceti --help
       - name: Check native macOS live-use observations
         run: uv run python tests/live_use.py
+      - name: Check that a worker waits for its earlier loop's surviving commands
+        env:
+          TAUCETI_BACKGROUND_CLEANUP: "off"
+          TAUCETI_GITHUB_STATE_URL: ""
+        run: uv run python tests/surviving_commands.py
 
   prices:
     runs-on: ${{ vars.FLEET_INFRA_CI == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('{"group":"TauCetiInfra","labels":["self-hosted","linux","x64","tauceti-fleet-infra"]}') || 'ubuntu-24.04' }}
