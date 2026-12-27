@@ -833,6 +833,96 @@ raise SystemExit(w.run_manager(Path(sys.argv[2]),interval=.05))
             probe.terminate()
             probe.wait(5)
 
+    # Upgrade with stopped workers, from a literal TOML file (saving it with the older manager would
+    # erase `full_quality = false`). The older manager left `false` out of the serialised definition,
+    # so its stopped records carry the hash without the field. One reconciliation of the unchanged
+    # file must launch only what the older manager would have launched: the `always` worker. A
+    # `never` worker and a cleanly exited `on-failure` worker stay stopped whatever `full_quality`
+    # says, a halted one waits for a person, and a definition that really changed still launches.
+    import hashlib
+    import json
+
+    upgrade_config = root / "upgrade-workers.toml"
+    upgrade_ids = [
+        f"{policy}-{quality}" for policy in ("never", "onfailure", "always") for quality in ("off", "on", "unset")
+    ]
+    upgrade_config.write_text(
+        "version = 1\n"
+        + "".join(
+            f'\n[[workers]]\nid = "{wid}"\nrestart = "{ {"onfailure": "on-failure"}.get(wid.split("-")[0], wid.split("-")[0]) }"\n'
+            + {"off": "full_quality = false\n", "on": "full_quality = true\n", "unset": ""}[wid.split("-")[1]]
+            for wid in upgrade_ids
+        )
+        + '\n[[workers]]\nid = "halted-off"\nrestart = "always"\nfull_quality = false\n'
+        + '\n[[workers]]\nid = "edited-off"\nrestart = "never"\nfull_quality = false\nagent = "codex"\n'
+    )
+    upgrade_run, upgrade_state = root / "upgrade-run", root / "upgrade-state"
+    upgrade_state.mkdir(parents=True, exist_ok=True)
+    launched = root / "upgrade-launched"
+
+    def older_hash(spec):
+        # What the manager on main wrote: `true` kept, `false` and absent both left out.
+        older = {key: value for key, value in spec.as_dict().items() if key != "full_quality" or value is True}
+        payload = json.dumps(older, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+    for spec in wm.load_worker_specs(upgrade_config):
+        if spec.id == "edited-off":
+            spec = dataclasses.replace(spec, agent="claude")  # the record is for the definition before the edit
+        (upgrade_state / f"{spec.id}.json").write_text(
+            json.dumps(
+                {
+                    "id": spec.id,
+                    "managed": True,
+                    "state": "stopped",
+                    "spec_hash": older_hash(spec),
+                    "exit_code": wm.EX_HALTED if spec.id == "halted-off" else 0,
+                    "stopped_at": time.time() - 3600,
+                    "restart_count": 0,
+                }
+            )
+        )
+    code = """
+import sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from tauceti_worker import worker_manager as w
+def record(spec,*args,**kwargs):
+    with open(sys.argv[3],"a") as handle:
+        handle.write(spec.id+"\\n")
+    raise OSError("launches are mocked")
+w._launch_runner=record
+raise SystemExit(w.run_manager(Path(sys.argv[2]),interval=.05))
+"""
+    probe = subprocess.Popen(
+        [sys.executable, "-c", code, str(REPO), str(upgrade_config), str(launched)],
+        env=dict(os.environ, TAUCETI_RUNTIME_DIR=str(upgrade_run), TAUCETI_WORKERS_STATE_DIR=str(upgrade_state)),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        expected = {"always-off", "always-on", "always-unset", "edited-off"}
+        wait_for(lambda: launched.exists() and set(launched.read_text().split()) >= expected)
+        time.sleep(1)  # several further reconciliations: nothing else may follow
+        assert set(launched.read_text().split()) == expected, launched.read_text()
+        # An explicit restart is still honoured for a legacy stopped record.
+        assert wm._socket_request(upgrade_run / "manager.sock", {"action": "restart", "id": "never-off"}, timeout=2)
+        wait_for(lambda: "never-off" in launched.read_text().split())
+        assert set(launched.read_text().split()) == expected | {"never-off"}, launched.read_text()
+        assert wm._socket_request(upgrade_run / "manager.sock", {"action": "shutdown"}, timeout=2)
+        probe.wait(5)
+    finally:
+        if probe.poll() is None:
+            probe.terminate()
+            probe.wait(5)
+    # The live comparison is unchanged: a running worker recorded under the older hash is refreshed,
+    # so `--not-full-quality` reaches its next round.
+    off = wm.WorkerSpec.from_dict({"id": "live", "full_quality": False}, 0)
+    assert older_hash(off) != off.fingerprint() and older_hash(off) in off.recorded_fingerprints()
+    for raw in ({}, {"full_quality": True}):
+        same = wm.WorkerSpec.from_dict({"id": "live", **raw}, 0)
+        assert same.recorded_fingerprints() == {same.fingerprint()} == {older_hash(same)}
+
     print("worker manager: OK")
 finally:
     if manager is not None and manager.poll() is None:

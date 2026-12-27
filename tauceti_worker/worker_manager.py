@@ -623,6 +623,25 @@ class WorkerSpec:
         payload = json.dumps(self.as_dict(), sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
+    def recorded_fingerprints(self) -> frozenset[str]:
+        """Every fingerprint under which a stopped record may hold this unchanged definition.
+
+        Before `full_quality` became three-state, `false` was the default and was left out of the
+        serialised definition. A record written then for a definition that says `full_quality = false`
+        therefore carries the hash without the field. It is the same definition, so the terminal
+        decision in that record (stopped under `never`, a clean exit under `on-failure`, a halt)
+        still stands. A live worker is compared with `fingerprint()` alone, so that it is refreshed
+        and its next round gets `--not-full-quality`.
+        """
+        import hashlib
+
+        current = self.fingerprint()
+        if self.full_quality is not False:
+            return frozenset({current})
+        legacy = {key: value for key, value in self.as_dict().items() if key != "full_quality"}
+        payload = json.dumps(legacy, sort_keys=True, separators=(",", ":"))
+        return frozenset({current, hashlib.sha256(payload.encode()).hexdigest()[:16]})
+
     def work_argv(self) -> list[str]:
         argv = self_argv("work", "--loop", "--worker-id", self.id)
         if not self.github or self.forgejo:
@@ -1518,6 +1537,9 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                     ):
                         prior = observed
                     forced = wid in restart_ids or wid in enable_ids
+                    # A stopped record written before `full_quality = false` was serialised names the
+                    # same definition under its older hash; see WorkerSpec.recorded_fingerprints.
+                    recorded = prior.get("spec_hash") in spec.recorded_fingerprints()
                     # Adopted wrappers are not Popen children. A missing terminal
                     # receipt must still honor their restart policy and backoff.
                     if (
@@ -1537,14 +1559,14 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                     if not forced and (
                         outcome[1] == EX_HALTED
                         if outcome and outcome[0] == spec.fingerprint()
-                        else prior.get("spec_hash") == spec.fingerprint() and prior.get("exit_code") == EX_HALTED
+                        else recorded and prior.get("exit_code") == EX_HALTED
                     ):
                         continue
                     if (
                         not forced
                         and not (outcome and outcome[0] == spec.fingerprint())
                         and spec.restart == "never"
-                        and prior.get("spec_hash") == spec.fingerprint()
+                        and recorded
                         and prior.get("stopped_at")
                     ):
                         continue
@@ -1557,7 +1579,7 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                         not forced
                         and not (outcome and outcome[0] == spec.fingerprint())
                         and spec.restart == "on-failure"
-                        and prior.get("spec_hash") == spec.fingerprint()
+                        and recorded
                         and prior.get("exit_code") == 0
                     ):
                         continue
