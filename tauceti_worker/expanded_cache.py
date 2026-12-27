@@ -89,7 +89,7 @@ def _flock(path, *, deadline, shared=False):
         yield
 
 
-FETCH_TURN_SECONDS = 30 * 60  # longer than the largest fetch seen (155k archives, 13 min)
+FETCH_TURN_SECONDS = 15 * 60  # longer than the largest fetch seen (155k archives, 13 min)
 SHARED_DOWNLOADS = "shared-archives.json"  # in a download directory: archives other rounds may seed
 
 
