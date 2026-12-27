@@ -839,6 +839,15 @@ raise SystemExit(w.run_manager(Path(sys.argv[2]),interval=.05))
     # file must launch only what the older manager would have launched: the `always` worker. A
     # `never` worker and a cleanly exited `on-failure` worker stay stopped whatever `full_quality`
     # says, a halted one waits for a person, and a definition that really changed still launches.
+    #
+    # The older hash of `full_quality = false` is also the current hash of the same definition with
+    # the field unset, so the tolerance must not reach three further cases, each run through the
+    # manager's own drain and the reconciliation after it:
+    # - `live-*-off`: a worker still running under the older record. The manager drains it to apply
+    #   the opt-out; the record it leaves is not a terminal decision, and the replacement launches.
+    # - `edit-live-cur`: a worker running under a current record whose definition is edited from
+    #   unset to false. The same, on the new release alone.
+    # - `edit-stopped-cur`: the same edit for a worker that had exited cleanly. A real edit launches.
     import hashlib
     import json
 
@@ -855,7 +864,18 @@ raise SystemExit(w.run_manager(Path(sys.argv[2]),interval=.05))
         )
         + '\n[[workers]]\nid = "halted-off"\nrestart = "always"\nfull_quality = false\n'
         + '\n[[workers]]\nid = "edited-off"\nrestart = "never"\nfull_quality = false\nagent = "codex"\n'
+        + "".join(
+            f'\n[[workers]]\nid = "{wid}"\nrestart = "{policy}"\nfull_quality = false\n'
+            for wid, policy in (
+                ("live-never-off", "never"),
+                ("live-onfailure-off", "on-failure"),
+                ("edit-live-cur", "never"),
+                ("edit-stopped-cur", "on-failure"),
+            )
+        )
     )
+    running = {"live-never-off", "live-onfailure-off", "edit-live-cur"}
+    current_records = {"edit-live-cur", "edit-stopped-cur"}
     upgrade_run, upgrade_state = root / "upgrade-run", root / "upgrade-state"
     upgrade_state.mkdir(parents=True, exist_ok=True)
     launched = root / "upgrade-launched"
@@ -874,37 +894,68 @@ raise SystemExit(w.run_manager(Path(sys.argv[2]),interval=.05))
                 {
                     "id": spec.id,
                     "managed": True,
-                    "state": "stopped",
                     "spec_hash": older_hash(spec),
-                    "exit_code": wm.EX_HALTED if spec.id == "halted-off" else 0,
-                    "stopped_at": time.time() - 3600,
                     "restart_count": 0,
+                    # `edit-*-cur` were written by this release for the definition before the edit
+                    # (field unset); every other record predates the version field.
+                    **({"spec_record_version": wm.SPEC_RECORD_VERSION} if spec.id in current_records else {}),
+                    **(
+                        {"state": "idle", "next_action_at": time.time() + 3600, "started_at": time.time() - 60}
+                        if spec.id in running
+                        else {
+                            "state": "stopped",
+                            "exit_code": wm.EX_HALTED if spec.id == "halted-off" else 0,
+                            "stopped_at": time.time() - 3600,
+                        }
+                    ),
                 }
             )
         )
+    # Launches are recorded and refused. A running wrapper is simulated from its status file: it is
+    # alive until the manager drains it, and then leaves the record a real wrapper leaves after a
+    # clean drain (same hash and version, exit 0, a stop time).
     code = """
-import sys
+import json,sys,time
 from pathlib import Path
 sys.path.insert(0,sys.argv[1])
 from tauceti_worker import worker_manager as w
+alive=set(sys.argv[4].split(","))
 def record(spec,*args,**kwargs):
     with open(sys.argv[3],"a") as handle:
         handle.write(spec.id+"\\n")
     raise OSError("launches are mocked")
+def status(wid,state_dir=None,runtime_dir=None):
+    value=w.read_json(w.status_path(wid,state_dir))
+    value["alive"]=wid in alive
+    return value
+def drain(wid,runtime_dir=None):
+    alive.discard(wid)
+    path=w.status_path(wid)
+    value=json.loads(path.read_text())
+    value.update(state="stopped",exit_code=0,stopped_at=time.time())
+    path.write_text(json.dumps(value))
+    with open(sys.argv[3]+".drained","a") as handle:
+        handle.write(wid+"\\n")
+    return True
 w._launch_runner=record
+w.runner_status=status
+w._drain_runner=drain
 raise SystemExit(w.run_manager(Path(sys.argv[2]),interval=.05))
 """
+    drained = Path(str(launched) + ".drained")
     probe = subprocess.Popen(
-        [sys.executable, "-c", code, str(REPO), str(upgrade_config), str(launched)],
+        [sys.executable, "-c", code, str(REPO), str(upgrade_config), str(launched), ",".join(sorted(running))],
         env=dict(os.environ, TAUCETI_RUNTIME_DIR=str(upgrade_run), TAUCETI_WORKERS_STATE_DIR=str(upgrade_state)),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     try:
-        expected = {"always-off", "always-on", "always-unset", "edited-off"}
+        expected = {"always-off", "always-on", "always-unset", "edited-off", "edit-stopped-cur"} | running
         wait_for(lambda: launched.exists() and set(launched.read_text().split()) >= expected)
         time.sleep(1)  # several further reconciliations: nothing else may follow
         assert set(launched.read_text().split()) == expected, launched.read_text()
+        # Each running worker was drained once by the manager, and nothing else was.
+        assert sorted(drained.read_text().split()) == sorted(running), drained.read_text()
         # An explicit restart is still honoured for a legacy stopped record.
         assert wm._socket_request(upgrade_run / "manager.sock", {"action": "restart", "id": "never-off"}, timeout=2)
         wait_for(lambda: "never-off" in launched.read_text().split())
@@ -915,8 +966,7 @@ raise SystemExit(w.run_manager(Path(sys.argv[2]),interval=.05))
         if probe.poll() is None:
             probe.terminate()
             probe.wait(5)
-    # The live comparison is unchanged: a running worker recorded under the older hash is refreshed,
-    # so `--not-full-quality` reaches its next round.
+    # The hashes behind the cases above.
     off = wm.WorkerSpec.from_dict({"id": "live", "full_quality": False}, 0)
     assert older_hash(off) != off.fingerprint() and older_hash(off) in off.recorded_fingerprints()
     for raw in ({}, {"full_quality": True}):

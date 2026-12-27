@@ -632,6 +632,10 @@ class WorkerSpec:
         decision in that record (stopped under `never`, a clean exit under `on-failure`, a halt)
         still stands. A live worker is compared with `fingerprint()` alone, so that it is refreshed
         and its next round gets `--not-full-quality`.
+
+        The older hash is also the current hash of the same definition with the field unset. The
+        manager therefore uses this only for a record that predates SPEC_RECORD_VERSION and that it
+        did not itself produce by draining the worker for replacement; see `run_manager`.
         """
         import hashlib
 
@@ -1087,6 +1091,7 @@ def cmd_managed_runner(args) -> int:
                 process_group=None,
                 instance=uuid.uuid4().hex,
                 spec_hash=spec.fingerprint(),
+                spec_record_version=SPEC_RECORD_VERSION,
                 applied_spec=spec.as_dict(),
                 max_open_prs=spec.max_open_prs,
                 pending_read_policy=None,
@@ -1203,6 +1208,11 @@ def cmd_managed_runner(args) -> int:
 def _stop_runner(worker_id: str, runtime_dir: Path | None = None) -> bool:
     response = _socket_request(runner_socket(worker_id, runtime_dir), {"action": "stop"})
     return bool(response and response.get("ok"))
+
+
+# Version of the status record's `spec_hash`. Records without it were written when `full_quality =
+# false` was left out of the serialised definition; see WorkerSpec.recorded_fingerprints.
+SPEC_RECORD_VERSION = 2
 
 
 def _drain_runner(worker_id: str, runtime_dir: Path | None = None) -> bool:
@@ -1351,6 +1361,9 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
         exit_outcomes: dict[str, tuple[str, int]] = {}
         launch_failures: dict[str, tuple[str, int, float]] = {}
         stopping_workers: dict[str, float] = {}
+        # Workers this manager is stopping because their definition changed. Their stopped record
+        # is not a terminal decision: the replacement must launch whatever the restart policy.
+        replacing: set[str] = set()
         observed_workers: dict[str, dict] = {}
         scopes = worker_scopes.Scopes(runtime_dir)
         last_good: list[WorkerSpec] | None = None
@@ -1506,6 +1519,10 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                     ):
                         StatusPublisher(status_path(wid, state_dir)).update(restart_count=0)
                         launch_failures.pop(wid, None)
+                    if not should_run:
+                        replacing.discard(wid)
+                    elif is_live and changed:
+                        replacing.add(wid)
                     if is_live and (not should_run or changed or wid in restart_ids):
                         # Rounds are all-or-nothing: a restart (explicit, or for a changed definition)
                         # waits for the round in flight unless its optional deadline has passed.
@@ -1539,7 +1556,11 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                     forced = wid in restart_ids or wid in enable_ids
                     # A stopped record written before `full_quality = false` was serialised names the
                     # same definition under its older hash; see WorkerSpec.recorded_fingerprints.
-                    recorded = prior.get("spec_hash") in spec.recorded_fingerprints()
+                    recorded = prior.get("spec_hash") == spec.fingerprint() or (
+                        wid not in replacing
+                        and prior.get("spec_record_version") is None
+                        and prior.get("spec_hash") in spec.recorded_fingerprints()
+                    )
                     # Adopted wrappers are not Popen children. A missing terminal
                     # receipt must still honor their restart policy and backoff.
                     if (
@@ -1600,6 +1621,7 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                         unreported_exit(wid, spec.fingerprint())
                         continue
                     child_generations[wid] = spec.fingerprint()
+                    replacing.discard(wid)
                     exit_outcomes.pop(wid, None)
                     restart_ids.discard(wid)
                     restart_deadlines.pop(wid, None)
