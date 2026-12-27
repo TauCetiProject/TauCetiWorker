@@ -425,6 +425,7 @@ class Candidate:
     foreign_repair_base: str = ""  # explicit one-PR operator scope; never adds the fork to other stages
     bump_integration_failure: bool = False
     bump_pending: bool = False  # an automatic bump taken before its build finished
+    automatic_bump: bool = False  # the review bot's own bump PR, whose red head has unlimited rounds
     final_resolution: bool = False  # existing own-PR fix or rebase budget is spent; resolve or close
     close_at_review_cap: bool = False  # an owned PR whose review errored MAX_REVIEW_ERRORS times: close it
     partial_history: bool = False  # selected from PR facts; the agent/engine investigates missing history
@@ -1464,6 +1465,10 @@ def classify_survey(
                 through = meta.data.get("replies_through")
                 through = through if isinstance(through, int) else 0
                 pending_contest = bool(reply and reply["id"] > through)
+            if not blocking and rs.ledger_approved(p.number, p.head_oid):
+                # The fix-round cap counts rounds without an approval in between, so the heads sent
+                # back before this approval no longer count (work_units._fix_cap_reached).
+                peer_claims.note_approved_head(peer_claims.scope_of(gh), p.number, p.head_oid)
             disp, why = fix_disposition(
                 meta,
                 p.head_oid,
@@ -1548,6 +1553,7 @@ def classify_survey(
             else "bump-mathlib, build red",
             bump_integration_failure=integration,
             bump_pending=pending,
+            automatic_bump=p.automatic_bump,
         )
         per_head = counters.read(f"bump-{p.number}-{p.head_oid[:12]}")
         per_pr = counters.read(f"bump-pr-{p.number}")

@@ -35,8 +35,8 @@ MAX_FIX_ATTEMPTS = 3  # per-head: stop re-running the fixer on a commit it can't
 # head until the PR merges or CI closes it — so every PR reaches a terminal state.
 # Per PR and host: once review has sent this many other heads of a PR back for a fix, the fleet
 # closes the PR if it maintains it (its own, or an adopted Forgejo author's) and otherwise stops
-# offering it fix rounds. An approved PR leaves the fix stage for the queue, so the count only grows
-# while review keeps asking for changes.
+# offering it fix rounds. A worker that sees review approve a head (every rubric green) clears the
+# count, so it only grows while review keeps asking for changes with no approval in between.
 MAX_FIX_ROUNDS_WITHOUT_APPROVAL = 6
 MAX_INFRA_REFUNDS = 20  # per-head: how many times a provider outage may hand an attempt back before
 # the budget starts charging anyway. Not a cost control — the escalating loop back-off already caps
@@ -325,7 +325,7 @@ AUTHORING_DEFAULTS = {
     "codex": ("gpt-6.1-sol", "high"),
     # Pin Claude authoring and reviews to an exact model, not the moving opus alias.
     # The review engine must price a new model first, so update TauCetiReview before this default.
-    "claude": ("claude-opus-5-5", "high"),
+    "claude": ("claude-opus-5-6", "high"),
     # Pin Antigravity authoring and reviews to an exact model id on subscription quota; agy model
     # IDs encode reasoning tiers directly and gemini-pro-orchestrator-neon rejects --effort, so
     # default effort is None (explicit --author-effort still forwards --effort when set).
