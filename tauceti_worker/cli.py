@@ -45,6 +45,8 @@ from .agents import (
     bubble_supports_lake_cache_service,
     bubble_version_meets_minimum,
     ensure_fork_proxy_current,
+    grok_login_problem,
+    grok_process_env,
     installed_bubble_version,
     isolate_home,
     resolve_authoring_profile,
@@ -2091,8 +2093,15 @@ def cmd_host_doctor(args) -> int:
     grok_key = bool((os.environ.get("XAI_API_KEY") or "").strip())
     # The credential a round would use (see grok_process_env): the login, unless API billing is asked for.
     grok_login = _safe_exists(grok_auth) and os.environ.get("TAUCETI_GROK_BILLING") != "api"
+    grok_problem = grok_login_problem(os.environ, grok_auth)
     uses_key = grok_key and not grok_login
-    rows.append(("grok auth", uses_key or grok_login, "$XAI_API_KEY" if uses_key else str(grok_auth)))
+    rows.append(
+        (
+            "grok auth",
+            not grok_problem and (uses_key or grok_login),
+            grok_problem or ("$XAI_API_KEY" if uses_key else str(grok_auth)),
+        )
+    )
     if legacy_project():
         problem = _virtualenv_data_problem()
         rows.append(("data root", not problem, problem or str(legacy_data_root())))
@@ -2205,6 +2214,7 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
                 "preflight: --agent grok currently supports authoring tasks only (use --skip review or "
                 "--only fix,fix-ci,rebase,roadmap,...); native Grok review support awaits TauCetiReview#213."
             )
+        grok_process_env()  # Die now, before any claim, on a login the round could not use
     if uses_bubble and opts.work_model == "agy" and not opts.dry_run:
         if not bubble_supports_allow_domain():
             raise Die(

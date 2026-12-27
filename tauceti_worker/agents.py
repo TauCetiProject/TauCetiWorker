@@ -20,6 +20,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -580,12 +581,30 @@ GROK_ENV = {
 }
 
 
+def grok_login_problem(env: Mapping[str, str], auth: Path) -> str | None:
+    """Why the Grok login ``auth`` exists but cannot be used, or None: also when there is no login, or
+    API billing was asked for. A round must not fall back to ``XAI_API_KEY`` then: nobody chose to pay."""
+    if env.get("TAUCETI_GROK_BILLING") == "api":
+        return None
+    problem = env.get("TAUCETI_GROK_LOGIN_ERROR")  # isolate_home could not copy the operator's login
+    if not problem:
+        try:
+            with open(auth, "rb"):
+                return None
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as error:
+            problem = f"cannot read the Grok login {auth}: {error.strerror}"
+    return f"{problem}. Fix that and restart the worker, or set TAUCETI_GROK_BILLING=api to bill $XAI_API_KEY instead."
+
+
 def grok_process_env(env: dict[str, str] | None = None) -> dict[str, str]:
     """Environment for `grok` subprocesses: disable telemetry/compat loaders and keep isolated GROK_HOME.
 
     Strips ``XAI_API_KEY`` when a subscription ``auth.json`` is present in ``GROK_HOME``, preventing
     accidental pay-per-token API billing on subscription workers. Grok itself prefers a login to the
     key, so ``TAUCETI_GROK_BILLING=api`` moves ``GROK_HOME`` to a subdirectory without the login.
+    Raises Die for a login that exists but cannot be used (``grok_login_problem``).
     """
     out = _without_usage_credentials(dict(os.environ if env is None else env))
     out.pop("ANTHROPIC_API_KEY", None)
@@ -595,6 +614,8 @@ def grok_process_env(env: dict[str, str] | None = None) -> dict[str, str]:
     if grok_home:
         out["GROK_HOME"] = grok_home
     effective_grok_home = Path(out.get("GROK_HOME") or (Path(out.get("HOME") or os.path.expanduser("~")) / ".grok"))
+    if problem := grok_login_problem(out, effective_grok_home / "auth.json"):
+        raise Die(problem)
     if _safe_exists(effective_grok_home / "auth.json"):
         if out.get("TAUCETI_GROK_BILLING") == "api":
             api_home = effective_grok_home / "tauceti-api"
@@ -4590,12 +4611,20 @@ def isolate_home(wid: str) -> Path:
     iso_grok.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(iso_grok, 0o700)
     grok_auth_src, grok_auth_dst = real_grok / "auth.json", iso_grok / "auth.json"
-    if _safe_exists(grok_auth_src) and not grok_auth_dst.exists():
+    os.environ.pop("TAUCETI_GROK_LOGIN_ERROR", None)
+    if not grok_auth_dst.exists():
         try:
             shutil.copyfile(grok_auth_src, grok_auth_dst)
             os.chmod(grok_auth_dst, 0o600)
-        except OSError:
-            pass
+        except (FileNotFoundError, NotADirectoryError):
+            pass  # no login
+        except OSError as error:
+            # Only a Grok round needs it, so grok_process_env reports this, not every worker here.
+            with contextlib.suppress(OSError):
+                grok_auth_dst.unlink(missing_ok=True)  # a partial copy would pass for a login next time
+            os.environ["TAUCETI_GROK_LOGIN_ERROR"] = (
+                f"cannot copy the Grok login {grok_auth_src} to {grok_auth_dst}: {error.strerror or error}"
+            )
     os.environ["TAUCETI_GROK_HOME"] = str(iso_grok)
     os.environ["GROK_HOME"] = str(iso_grok)
     iso_kiro_home.mkdir(parents=True, exist_ok=True)

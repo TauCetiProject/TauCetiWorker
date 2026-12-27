@@ -4,11 +4,13 @@
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import io
 import json
 import os
 import stat
 import sys
 import tempfile
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -16,7 +18,7 @@ from unittest.mock import patch
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 import tauceti_worker as tc
-from tauceti_worker import agents, cli, loop, work_units
+from tauceti_worker import agents, cli, loop, shared_mathlib, work_units
 from tauceti_worker.transcript import AgentTranscriptRenderer
 
 fails = 0
@@ -136,6 +138,92 @@ with tempfile.TemporaryDirectory() as td:
         check("iso grok auth.json mode is 0600", stat.S_IMODE(iso_auth.stat().st_mode), 0o600)
         check("isolate_home does not copy personal grok config.toml", not (iso_root / ".grok" / "config.toml").exists())
         check("isolate_home exports GROK_HOME", os.environ.get("GROK_HOME"), str(iso_root / ".grok"))
+
+
+# A login that is there but cannot be copied stops Grok rounds, and only those, unless API billing was asked for.
+def isolated_launch(login, provider="grok", billing=None):
+    """(the launch env or the Die message, whether the worker has an auth.json, the source login's path)"""
+
+    def failing_copy(src, dst, **_kwargs):
+        if not Path(src).exists():
+            raise FileNotFoundError(2, "No such file or directory", str(src))
+        Path(dst).write_text("{partial")
+        raise PermissionError(13, "Permission denied", str(src))
+
+    with tempfile.TemporaryDirectory() as td:
+        real, iso = Path(td) / "real", Path(td) / "iso"
+        (real / ".grok").mkdir(parents=True)
+        if login:
+            (real / ".grok" / "auth.json").write_text('{"token":"grok-secret"}')
+        with (
+            patch.object(agents, "_worker_iso_home", return_value=iso),
+            patch.object(agents.shutil, "copyfile", failing_copy),
+            patch.dict(os.environ, {"HOME": str(real), "XAI_API_KEY": "xai-key"}, clear=False),
+        ):
+            for k in ("TAUCETI_DATA_HOME", "TAUCETI_GROK_HOME", "GROK_HOME", "TAUCETI_GROK_BILLING"):
+                os.environ.pop(k, None)
+            if billing:
+                os.environ["TAUCETI_GROK_BILLING"] = billing
+            agents.isolate_home("w-grok-test")
+            agents.isolate_home("w-grok-test")  # as a round child of the loop does
+            try:
+                result = tc.host_agent_argv("DO WORK", provider)[1]
+            except tc.Die as exc:
+                result = str(exc)
+            return result, (iso / ".grok" / "auth.json").exists(), str(real / ".grok" / "auth.json")
+
+
+got, copied, source = isolated_launch(login=True)
+check("an uncopyable grok login stops the launch", isinstance(got, str))
+check("the error names the file and the API choice", source in got and "TAUCETI_GROK_BILLING=api" in got)
+check("the error prints neither the login nor the key", "grok-secret" in got or "xai-key" in got, False)
+check("a partial copy of the login is removed", copied, False)
+got, _, _ = isolated_launch(login=False)
+check("a worker with only an API key uses it", got["XAI_API_KEY"], "xai-key")
+got, _, _ = isolated_launch(login=True, billing="api")
+check("TAUCETI_GROK_BILLING=api uses the key despite an uncopyable login", got["XAI_API_KEY"], "xai-key")
+got, _, _ = isolated_launch(login=True, provider="claude")
+check("an uncopyable grok login does not stop another agent", isinstance(got, dict))
+
+# Doctor and preflight agree with the launch. A directory in the login's place is unreadable even to root.
+with tempfile.TemporaryDirectory() as td:
+    auth = Path(td) / "auth.json"
+    auth.mkdir()
+    with patch.dict(os.environ, {"TAUCETI_GROK_HOME": td, "XAI_API_KEY": "xai-key"}, clear=False):
+        os.environ.pop("TAUCETI_GROK_BILLING", None)
+
+        def grok_row():
+            out = io.StringIO()
+            failed = SimpleNamespace(returncode=1)
+            with (
+                patch.object(cli, "_have", return_value=False),
+                patch.object(cli.subprocess, "run", return_value=failed),
+                patch.object(shared_mathlib, "pool_capability", return_value=(False, "")),
+                patch.object(cli, "_agy_keyring_token", return_value=None),
+                redirect_stdout(out),
+            ):
+                cli.cmd_host_doctor(SimpleNamespace(worker_id="w-grok-test"))
+            return next(line for line in out.getvalue().splitlines() if "grok auth" in line)
+
+        row = grok_row()
+        check(
+            "doctor reports an unreadable grok login", "MISSING" in row and f"cannot read the Grok login {auth}" in row
+        )
+        with (
+            patch.object(cli, "_have", return_value=True),
+            patch.object(cli, "workflow_scope_missing", return_value=False),
+        ):
+            try:
+                cli.preflight(
+                    SimpleNamespace(wid="w-grok-test"),
+                    tc.RoundOpts(only=["fix"], agent="grok", work_model="grok", sandbox_host=True, dry_run=False),
+                )
+                check("preflight stops on an unreadable grok login", False)
+            except tc.Die as exc:
+                check("preflight stops on an unreadable grok login", f"cannot read the Grok login {auth}" in str(exc))
+        auth.rmdir()
+        row = grok_row()
+        check("doctor reports the key when there is no grok login", "ok" in row and "$XAI_API_KEY" in row)
 
 # 5. Oversized prompt uses --prompt-file and cleans up
 with tempfile.TemporaryDirectory() as td:
