@@ -183,6 +183,8 @@ def _list(db, repo, machine, now, state):
     for page in range(max(1, reached - 1), MAX_PAGES + 1):
         current["page"] = max(page, reached)  # a failed overlap page never moves the checkpoint back
         rows = _read(repo, "/issues?" + urllib.parse.urlencode(dict(query, page=page)), stop)
+        if not isinstance(rows, list):  # only an empty list ends the listing
+            raise ValueError("malformed listing")
         if not rows:
             break
         for issue in rows:

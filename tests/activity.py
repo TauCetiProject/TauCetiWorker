@@ -884,6 +884,8 @@ class ActivityTests(unittest.TestCase):
                 rows = pages[page - 1] if page <= len(pages) else []
                 if isinstance(rows, Exception):
                     raise rows
+                if not isinstance(rows, list):
+                    return rows
                 return [
                     n
                     if isinstance(n, dict)
@@ -1028,6 +1030,19 @@ class ActivityTests(unittest.TestCase):
             self.assertFalse([p for p in fake.requests if p.startswith("/pulls/")])
             self.assertEqual(fake.rows("SELECT state,observed FROM prs"), [("OPEN", self.now + 2 * interval)])
             self.assertEqual(fake.rows("SELECT * FROM forgejo_retries"), [])
+
+    def test_a_forgejo_listing_page_that_is_not_a_list_does_not_end_the_pass(self):
+        for key, malformed in (("forgejo:x", None), ("forgejo:y", {})):
+            pages = [[2], malformed]
+            with self.subTest(malformed), self.forgejo(pages) as fake:
+                fake.key = key
+                fake.refresh(0)
+                self.assertEqual(len(fake.errors), 1)
+                self.assertNotIn("through", fake.state())
+                pages[1] = [1]
+                fake.refresh(1)
+                self.assertEqual(fake.state()["through"], self.now)
+                self.assertEqual(fake.rows(f"SELECT number FROM prs WHERE repo='{key}' ORDER BY number"), [(1,), (2,)])
 
     def test_a_forgejo_outage_does_not_queue_every_pr(self):
         numbers = list(range(1, 21))
