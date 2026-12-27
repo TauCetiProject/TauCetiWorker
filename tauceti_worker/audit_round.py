@@ -4,9 +4,10 @@ docs/audit-queue.md#audit-rounds has the steps, when a round is eligible and why
 entry. In short: refresh the roadmap clone, the lists snapshot, the content checkout and the credit
 store; count the audits left today; fetch the statements export; build the queue (audit_queue)
 from those inputs and the source's pull requests; take the first entry that can be audited now
-(`skip_reason`, then its lease); run the Progress repository's audit command (material, plan, facts,
-prompt), the model, `check` (one retry with the refusal) and `apply`; commit the record(s) on
-`assess/<R7>/<Area>`, push and open the pull request through the roadmap repository's publisher.
+(`skip_reason`, then `_reserve`: its area's lease and one of the account's audits of the day); run
+the Progress repository's audit command (material, plan, facts, prompt), the model, `check` (one
+retry with the refusal) and `apply`; commit the record(s) on `assess/<R7>/<Area>`, push and open the
+pull request through the roadmap repository's publisher.
 
     audit_due(cfg, counters)         the survey's cheap verdict, never raising
     do_audit(w, sv, c, opts, bubble) the round
@@ -16,7 +17,7 @@ prompt), the model, `check` (one retry with the refusal) and `apply`; commit the
     resume(w, roadmap, clone, ...)   publish an assessment an earlier round could not, with no model run
     GitHubRoadmap                    where assessment pull requests are opened
 
-The roadmap repository, its open assessments and the area leases are GitHub's for every worker, also
+The roadmap repository, its open assessments and the leases are GitHub's for every worker, also
 in a round bound to a Forgejo source: those steps run inside `_on_github`.
 """
 
@@ -55,6 +56,9 @@ RENEW_S = CLAIM_TTL_S / 3
 FORK_WAITS = (2, 4, 8, 16, 30)  # seconds between looks for a fork GitHub is still creating
 KEEP_ROUNDS = 10  # round directories kept for diagnosis
 CLAIM_PREFIX = "audit-area"
+SLOT_PREFIX = "audit-slot"  # <prefix>/<login>/<Area>: an audit of the account's day, under way or unpublished
+BUDGET_PREFIX = "audit-budget"  # <prefix>/<login>: held while a round counts the account's audits and takes one
+BUDGET_WAITS = (2, 4, 8, 16, 30)  # seconds between tries for it while another worker counts
 TOOL_ENV = "TAUCETI_AUDIT_TOOL"
 MATERIAL_SCRIPT = ".github/scripts/gen_goals.py"
 EVIDENCE_SCHEMA = "tauceti-audit-evidence/v1"
@@ -176,11 +180,13 @@ def local_branches(clone: Path) -> list[str]:
     return result.stdout.split() if result.returncode == 0 else []
 
 
-def records(clone: Path) -> list[dict]:
-    """Every assessment record of the clone's checked-out tree and of its local `assess/*` branches."""
+def records(clone: Path, without: str | None = None) -> list[dict]:
+    """Every assessment record of the clone's checked-out tree and of its local `assess/*` branches,
+    the branch `without` left out."""
     out = aq.read_assessments(clone)
     for branch in local_branches(clone):
-        out += aq.assessment_records_at(clone, branch)
+        if branch != without:
+            out += aq.assessment_records_at(clone, branch)
     return out
 
 
@@ -827,21 +833,22 @@ class GitHubRoadmap:
             return _github_me()
 
     def open_assessments(self) -> dict[str, dict]:
-        """`{area: {number, author, created, branch}}` for the open pull requests from a head branch
+        """`{area: {number, author, created, commit}}` for the open pull requests from a head branch
         `assess/*/<Area>`, whoever opened them and from whichever fork: one listing of the
         repository's open pull requests."""
         from .github import _parse_iso8601
 
         with _on_github():
-            rows = self._pulls("--state", "open", fields="number,headRefName,author,createdAt")
+            rows = self._pulls("--state", "open", fields="number,headRefName,headRefOid,author,createdAt")
         out = {}
         for row in rows:
             branch = str(row.get("headRefName") or "")
             if m := _ANY_ASSESSMENT.fullmatch(branch):
                 author = (row.get("author") or {}).get("login") or ""
                 created = _parse_iso8601(row.get("createdAt"))
+                commit = row.get("headRefOid")
                 out.setdefault(
-                    m.group(1), {"number": row["number"], "author": author, "created": created, "branch": branch}
+                    m.group(1), {"number": row["number"], "author": author, "created": created, "commit": commit}
                 )
         return out
 
@@ -944,10 +951,14 @@ class GitHubRoadmap:
 # --- the round -------------------------------------------------------------------------------------
 
 
-def _claim():
+def _claim(owner: str | None = None):
+    """A claim under a token of its own, or under `owner`, the token of an earlier round's claim."""
     from .work_units import _ProgressClaim
 
-    return _ProgressClaim()
+    claim = _ProgressClaim()
+    if owner:
+        claim.env["TAUCETI_WORKER_ID"] = owner
+    return claim
 
 
 def do_audit(w, sv, c, opts, bubble, *, roadmap=None) -> int | None:
@@ -984,13 +995,14 @@ def round_goals(lists: Path) -> list:
 
 
 def spent_elsewhere(opened: dict, clone: Path, login: str, now: float) -> int:
-    """Open assessment pull requests this account made in the last day on branches this clone lacks:
-    its other workers' audits, which no record on the roadmap's main counts yet."""
+    """Open assessment pull requests this account made in the last day at commits no branch of this
+    clone is at: its other workers' audits, which no record on the roadmap's main counts yet. Two
+    workers' branches for an area at one revision have the same name, so the name does not tell."""
     from .credits import same_account
 
-    held = set(local_branches(clone))
+    held = set(_git(clone, "for-each-ref", "--format=%(objectname)", "refs/heads/assess/").stdout.split())
     return sum(
-        same_account(row["author"], login) and (row["created"] or now) > now - aq.DAY_S and row["branch"] not in held
+        same_account(row["author"], login) and (row["created"] or now) > now - aq.DAY_S and row["commit"] not in held
         for row in opened.values()
     )
 
@@ -1080,12 +1092,11 @@ def _round(w, opts, roadmap) -> int | None:
         f" declaration validity: {validity}" + (f"; {aq.left_out_note(foreign)}" if foreign else "")
     )
     entry, claim = None, None
-    for candidate in candidates[:QUEUE_LIMIT]:
-        claim, why = _lease(ctx.area_of.get(candidate["key"], ""))
-        if why is None:
-            entry = candidate
-            break
-        skipped.append((candidate["key"], why))
+    if tried := candidates[:QUEUE_LIMIT]:
+        claim, refused = _reserve(w.cfg, roadmap, clone, login, [ctx.area_of.get(c["key"], "") for c in tried])
+        skipped += [(c["key"], why) for c, why in zip(tried, refused, strict=False)]
+        if claim is not None:
+            entry = tried[len(refused)]
     if skipped:
         log(f"audit: skipped {len(skipped)}: {_summary(skipped)}")
     if entry is None:
@@ -1102,30 +1113,151 @@ def _round(w, opts, roadmap) -> int | None:
             claim.release()
 
 
-def _lease(area: str):
-    """`(claim, None)` once this round holds `area`'s lease, else `(None, why not)`. Every section of
-    an area at one revision publishes on the same branch, so the lease is the area's, held from
-    the open pull request check to publication."""
-    if not _CLAIM_KEY.fullmatch(area):
-        return None, f"its roadmap {area!r} cannot be leased"
-    with _on_github():  # a claim keeps the environment it is made in
+class _Reservation:
+    """What a round holds from before its model run until its pull request is open: its area's lease,
+    and this account's audit slot for the area, which the account's other workers count as one of
+    its audits today. Every section of an area at one revision publishes on the same branch, so the
+    lease is the area's. An assessment that could not be published keeps the slot while it is
+    retried: `park` leaves it, and a later round takes it up again under the same `owner`."""
+
+    def __init__(self, login: str, area: str, owner: str | None = None):
+        self.area, self.parked = area, False
+        self.lease_key, self.slot_key = f"{CLAIM_PREFIX}/{area}", f"{SLOT_PREFIX}/{login.lower()}/{area}"
+        with _on_github():  # a claim keeps the environment it is made in
+            self.lease, self.slot = _claim(), _claim(owner)
+
+    @property
+    def held(self) -> bool:
+        return bool(self.lease.held and self.slot.held)
+
+    @property
+    def owner(self) -> str:
+        return self.slot.env["TAUCETI_WORKER_ID"]
+
+    def take(self) -> str | None:
+        """None once this round holds both leases, else why not, holding neither."""
+        rc = self.lease.acquire(self.lease_key)
+        if rc:
+            return f"another worker is auditing {self.area}" if rc == 1 else f"its lease is unavailable (claim rc={rc})"
+        rc = self.slot.acquire(self.slot_key)
+        if rc:
+            self.lease.release()
+            if rc == 1:
+                return f"this account's last audit of {self.area} is not published yet"
+            return f"its audit slot is unavailable (claim rc={rc})"
+        return None
+
+    def renew(self) -> bool:
+        return all([self.lease.renew(), self.slot.renew()])
+
+    def park(self) -> None:
+        """Leave the slot in place on release, for as long as an unpublished assessment is retried. When
+        that term cannot be written, the slot lapses with its present one and `resume` reserves anew."""
+        self.parked = True
+        self.slot.acquire(self.slot_key, PENDING_S)
+
+    def release(self) -> None:
+        self.lease.release()
+        if not self.parked:
+            self.slot.release()
+
+
+def _slots(login: str) -> dict[str, str | None]:
+    """`{area: owner}` for the audit slots `login`'s workers hold. A lease that cannot be read (it was
+    renewed or released since the listing) counts as held, by None."""
+    with _on_github():
         claim = _claim()
-    rc = claim.acquire(f"{CLAIM_PREFIX}/{area}")
-    if rc == 0:
-        return claim, None
-    claim.release()
-    return None, f"another worker is auditing {area}" if rc == 1 else f"its lease is unavailable (claim rc={rc})"
+    try:
+        listing = claim._run("list", "--full", f"{SLOT_PREFIX}/{login.lower()}", text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise NoProgress(f"audit: the audits {login} has under way cannot be read ({type(error).__name__})") from None
+    if listing.returncode:
+        raise NoProgress(f"audit: the audits {login} has under way cannot be read (claim rc={listing.returncode})")
+    out = {}
+    for line in listing.stdout.splitlines():
+        key, _, text = line.partition("\t")
+        try:
+            lease = json.loads(text)
+        except ValueError:
+            lease = None
+        lease = lease if isinstance(lease, dict) else {}
+        expires = lease.get("expires_at")
+        if type(expires) is not int or expires > time.time():
+            out[key.rpartition("/")[2]] = lease.get("owner")
+    return out
+
+
+def _reserve(cfg, roadmap, clone: Path, login: str, areas: list[str], resuming: dict | None = None):
+    """`(reservation, refusals)`: a `_Reservation` of the first of `areas` this round can have, or None,
+    and why it cannot have each one before that. NoProgress when `login` has no audit left today.
+
+    The audits counted are those recorded, those in open pull requests and those its other workers
+    have a slot for. The account's budget lease is held from the count until the slot is taken, so two
+    workers cannot both take the last one. An audit moves from its slot to a pull request to the
+    roadmap's main and is read in that order: one that moves meanwhile is seen twice, not missed.
+    `resuming` is the unpublished assessment being published, which is not counted against itself."""
+    with _on_github():
+        budget = _claim()
+    for wait in (*BUDGET_WAITS, 0):
+        rc = budget.acquire(f"{BUDGET_PREFIX}/{login.lower()}")
+        if rc != 1 or not wait:
+            break
+        time.sleep(wait)
+    if rc:
+        why = "another worker of the account is counting them" if rc == 1 else f"claim rc={rc}"
+        raise NoProgress(f"audit: the audits {login} has left cannot be counted ({why})")
+    try:
+        slots, opened, limit = _slots(login), roadmap.open_assessments(), audits_per_day()
+        with _on_github():
+            fetched = _git(clone, "fetch", "-q", "origin")
+        if fetched.returncode:
+            raise Die(f"audit: refreshing the roadmap clone {clone} failed")
+        saved = resuming or {}
+        recorded = [
+            *aq.assessment_records_at(clone, f"origin/{ROADMAP_BASE}"),
+            *records(clone, without=saved.get("branch")),
+        ]
+        now = time.time()
+        left = aq.audits_remaining(limit, recorded, login, now) - spent_elsewhere(opened, clone, login, now)
+        # A slot is taken only while its area has no open assessment, so one whose area has one is that
+        # pull request's; and the slot of this worker's own unpublished assessment is its local branch's.
+        waiting = {_read_json(path).get("owner") for path in _pending_dir(cfg).glob("*.json")}
+        under_way = [a for a, by in slots.items() if a not in opened and (by is None or by not in waiting)]
+        if left <= len(under_way):
+            raise NoProgress(
+                f"audit: no audits left today ({limit} a day for {login}"
+                + (f"; under way: {', '.join(sorted(under_way))})" if under_way else ")")
+            )
+        refused = []
+        for area in areas:
+            if not _CLAIM_KEY.fullmatch(area):
+                refused.append(f"its roadmap {area!r} cannot be leased")
+                continue
+            if area in opened and resuming is None:  # publishing finds it too, and drops the assessment
+                refused.append(f"an assessment pull request for {area} is open (#{opened[area]['number']})")
+                continue
+            claim = _Reservation(login, area, saved.get("owner"))
+            if why := claim.take():
+                refused.append(why)
+                continue
+            if not _held(budget):  # another worker may have counted since, without this slot
+                claim.release()
+                raise NoProgress(f"audit: the lease to count the audits {login} has left lapsed")
+            return claim, refused
+        return None, refused
+    finally:
+        budget.release()
 
 
 def _held(claim) -> bool:
-    """Whether `claim` still holds its lease, with a full term from now. A claim that has lost its
+    """Whether `claim` still holds what it took, with a full term from now. A claim that has lost its
     lease holds nothing, and renewing nothing succeeds."""
     return claim is None or (bool(claim.held) and claim.renew())
 
 
 @contextlib.contextmanager
 def _renewing(claim):
-    """Keep `claim`'s lease through a model run, which may outlast its term."""
+    """Keep what `claim` holds through a model run, which may outlast its term."""
     if claim is None:
         yield
         return
@@ -1156,20 +1288,31 @@ def _git(clone: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(clone), *args], capture_output=True, text=True)
 
 
-def _publish(cfg, roadmap, clone: Path, saved: dict, login: str) -> str:
+def _publish(cfg, roadmap, clone: Path, saved: dict, login: str, claim) -> str:
     """Publish the committed assessment `saved` describes, keeping it in `pending` until that has
     succeeded or another writer has the area, so a failed push or pull request costs no second model
-    run. The branch is checked out and the caller holds the area's lease."""
+    run; `claim`'s audit slot is kept as long. The branch is checked out and the caller holds `claim`."""
     kept = _pending_dir(cfg) / f"{_BRANCH.fullmatch(saved['branch']).group(2)}.json"
-    _write_json(kept, saved)
+    _write_json(kept, {**saved, "owner": claim.owner})
+    claim.park()
     try:
         url = roadmap.publish(clone, saved["branch"], saved["title"], saved["body"], login)
     except Contended:
         kept.unlink(missing_ok=True)
         _discard(clone, saved["branch"])
+        claim.parked = False
         raise
     kept.unlink(missing_ok=True)
+    claim.parked = False
     return url
+
+
+def _free_slot(saved: dict, area: str) -> None:
+    """Give back the audit slot of the dropped assessment `saved`, where it still has it."""
+    if isinstance(saved.get("owner"), str) and isinstance(saved.get("login"), str):
+        claim = _Reservation(saved["login"], area, saved["owner"])
+        claim.slot.acquire(claim.slot_key)
+        claim.release()
 
 
 def _unusable(saved: dict, clone: Path, login: str, now: float) -> str | None:
@@ -1206,15 +1349,16 @@ def resume(w, roadmap, clone: Path, login: str, now: float) -> bool:
         if why:
             log(f"audit: the unpublished assessment of {area} is dropped: {why}")
             path.unlink(missing_ok=True)
+            _free_slot(saved, area)
             continue
-        claim, busy = _lease(area)
+        claim, refused = _reserve(w.cfg, roadmap, clone, login, [area], resuming=saved)
         if claim is None:
-            log(f"audit: the unpublished assessment of {area} waits: {busy}")
+            log(f"audit: the unpublished assessment of {area} waits: {refused[0]}")
             continue
         try:
             if _git(clone, "checkout", "-q", "-f", saved["branch"]).returncode:
                 raise Die(f"audit: checking out {saved['branch']} failed")
-            url = _publish(w.cfg, roadmap, clone, saved, login)
+            url = _publish(w.cfg, roadmap, clone, saved, login, claim)
             log(f"audit: {saved['title']}: published from an earlier round → {url}")
             return True
         except Contended as lost:
@@ -1261,9 +1405,9 @@ def _round_dir(cfg, key: str) -> Path:
     return Path(tempfile.mkdtemp(prefix=f"{time.strftime('%Y%m%d-%H%M%S')}-{key}-", dir=rounds))
 
 
-def audit_entry(w, opts, roadmap, entry: dict, ctx: Context, clone: Path, *, sources, claim=None) -> int:
+def audit_entry(w, opts, roadmap, entry: dict, ctx: Context, clone: Path, *, sources, claim) -> int:
     """Audit one entry and open its pull request. GiveUp when the audit command refuses the entry;
-    Contended, with the local branch removed so it spends no audit, when `claim` (the area's lease)
+    Contended, with the local branch removed so it spends no audit, when `claim` (`_Reservation`)
     lapsed or another writer published first."""
     from .agents import run_agent_host
     from .work_units import _progress_tool_failed
@@ -1330,7 +1474,7 @@ def audit_entry(w, opts, roadmap, entry: dict, ctx: Context, clone: Path, *, sou
             log(f"audit: {key}: answer refused ({refusal}); asking once more")
             prompt += REFUSAL_NOTE.format(path=answer, reason=refusal)
         if not _held(claim):
-            raise Contended("this round's lease on the area lapsed")
+            raise Contended("this round's lease on the area or its audit slot lapsed")
         with _renewing(claim):
             rc = run_agent_host(writing, prompt, opts.work_model, w.cfg.logdir, quota_cfg=w.cfg)
         if rc != 0:
@@ -1381,9 +1525,9 @@ def audit_entry(w, opts, roadmap, entry: dict, ctx: Context, clone: Path, *, sou
     )
     if not _held(claim):
         _discard(clone, branch)
-        raise Contended("this round's lease on the area lapsed")
+        raise Contended("this round's lease on the area or its audit slot lapsed")
     saved = {"branch": branch, "commit": commit, "path": path, "title": title, "body": body, "login": ctx.login}
-    url = _publish(w.cfg, roadmap, clone, {**saved, "at": int(time.time())}, ctx.login)
+    url = _publish(w.cfg, roadmap, clone, {**saved, "at": int(time.time())}, ctx.login, claim)
     log(f"audit: {key}: {', '.join(verdicts) or 'recorded'} → {url or branch}")
     return 0
 

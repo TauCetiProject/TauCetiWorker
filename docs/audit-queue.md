@@ -172,6 +172,30 @@ once, read from the roadmap checkout and from any audit branch held locally
 (`audit_queue.assessment_records_at`). `audit_queue.audits_remaining` gives what
 is left.
 
+Several workers may audit as one account, so an audit round reserves one of the
+day's audits before it runs the model. It takes the account's budget lease
+(`audit-budget/<login>`, waiting up to a minute for another worker to finish),
+and while holding it counts, in this order:
+
+1. the audits the account's workers have under way: the unexpired
+   `audit-slot/<login>/<Area>` leases, one that cannot be read included;
+2. the account's open assessment pull requests of the last day, except those at
+   a commit of a local audit branch, whose records are counted next;
+3. the records on the roadmap's `main`, fetched again, and on the local audit
+   branches.
+
+An audit moves from its slot to a pull request to `main`, so one that moves
+during the count is seen twice rather than missed. A slot in a roadmap with an
+open assessment is that pull request's audit and is counted once. If an audit is
+left, the round takes the slot for the roadmap it is about to audit and then
+gives the budget lease back, so of two workers after the last audit one gets it
+and the other ends its round before any model run. The slot is renewed with the
+roadmap's lease and released with it once the pull request is open or the round
+ends without an assessment. A worker that dies holding either lease keeps it
+until it expires (25 minutes). Both are in the claim repository, like the
+roadmap's lease: workers of one account that use different claim repositories
+(`CLAIM_REPO`) see each other's audits only from the pull request on.
+
 ## Audit rounds
 
 An audit round takes one entry of the queue, has a model judge it with the
@@ -207,8 +231,9 @@ gates.
    here, with no model run, and that ends the round (see Unpublished
    assessments).
 2. Count the audits left; none left ends the round. This account's open
-   assessment pull requests of the last day on branches this clone lacks (its
-   other workers' audits) count too.
+   assessment pull requests of the last day at commits no local audit branch is
+   at (its other workers' audits) count too. This only ends a round early: step 6
+   counts again, with the audits under way, when it reserves one.
 3. Landings: the open and recently merged pull requests (`open_prs`,
    `merged_prs`), through `landing_facts`, of the round's source and of the
    worker's other one: a round bound to Forgejo reads GitHub's too, and one on
@@ -271,9 +296,11 @@ gates.
    assessment can cite left out of the marker evidence (...)`.
 6. Take the first entry that can be audited now. The exclusions below that
    need no further read run over the whole queue first, so entries that can
-   never be audited do not hold back the ones behind them; the lease is then
-   tried on at most the first 10 entries left. The round's log line counts the
-   entries passed over and names the first five with their reasons:
+   never be audited do not hold back the ones behind them. The round then
+   counts the account's audits and, if one is left, reserves it with the lease
+   of the first roadmap that is free among the first 10 entries left (see Daily
+   budget). The round's log line counts the entries passed over and names the
+   first five with their reasons:
    - it has no evidence to cite (a `malformed-chain` entry whose chains are
      unreadable and that has no readable evidence, or one with marks only);
    - it lists more than 20 pieces of evidence;
@@ -297,6 +324,8 @@ gates.
      account share it, whichever forge they work on). Every section of a roadmap at one revision publishes on the
      same branch, so the lease is the roadmap's, not the section's, and is
      held until publication ends;
+   - another worker of the account has an assessment of its roadmap that is not
+     published yet (see Unpublished assessments);
    - a round gave up on it within the last day (an hour when a marker it cites
      could not be read or is not on the documented history), at the same
      fingerprint and evidence;
@@ -328,8 +357,8 @@ gates.
 10. The model writes its answer to one file in a fresh directory: the
     progress-report round's model path (`run_agent_host`, the worker's agent
     and authoring profile, on the host). The prompt fences the untrusted text;
-    the round adds only where to write the answer. The roadmap's lease is
-    renewed throughout, and checked before each model run.
+    the round adds only where to write the answer. The roadmap's lease and the
+    audit slot are renewed throughout, and checked before each model run.
 11. `audit check`. A refused answer is sent back once with the refusal; a
     second refusal gives the entry up for a day, recorded with the reason.
     A refused answer writes no record, so it spends no audit.
@@ -337,7 +366,7 @@ gates.
     on `assess/<R7>/<Area>`, pushes the branch (to the roadmap repository when
     the account may push there, else to its fork, found by ancestry and made
     when there is none) and opens the pull request.
-    Just before pushing it renews the roadmap's lease, lists the open
+    Just before pushing it renews both leases, lists the open
     assessment pull requests again and reads the branch; the push is
     conditional on that reading (`--force-with-lease`, create-only when the
     branch is absent), so a branch left by a closed pull request is replaced
@@ -383,17 +412,21 @@ on `main`.
 The commit's branch, title and body are kept in `audit/pending/<Area>.json` in
 the worker's state from before the push until the pull request is open. When
 the push or the pull request fails, the round fails, and a later one takes the
-roadmap's lease and publishes the same commit. When a pull request with that
-head commit exists already, open or not, only the receipt is dropped. The
-assessment is dropped with its branch when it is more than a day old; when the worker's account changed; when the roadmap's
+roadmap's lease and publishes the same commit. Its audit slot, extended to a
+day just before the push, stays meanwhile, so the account's other workers still
+count it. The later round takes the slot up again under the owner kept beside
+the commit; where the slot has expired, it needs an audit left today like any
+other. When a pull request with that head commit exists already, open or not,
+only the receipt is dropped. The assessment is dropped with its branch when it
+is more than a day old; when the worker's account changed; when the roadmap's
 `ASSESSMENTS.md` changed on `main` since; and when another assessment pull
-request for the roadmap is open.
+request for the roadmap is open. Either way its slot is given back.
 
 ### Forges
 
 The content is read on GitHub and Forgejo alike: `open_prs`, `merged_prs`,
 `target_queue_landing`, `pr_view` and the content checkout. The roadmap
-repository, the assessments gate and the lease are on GitHub for every worker,
+repository, the assessments gate and the leases are on GitHub for every worker,
 so a round bound to a Forgejo source runs those steps (login, clone, listing,
 lease, commit, push, pull request) with the worker's own GitHub credentials
 (`worker_sources.shared_github_environment`), as roadmap authoring does its

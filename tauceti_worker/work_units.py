@@ -3487,12 +3487,13 @@ class _ProgressClaim:
     def _run(self, *args, **kwargs):
         return subprocess.run([CLAIM_SH, *args], capture_output=True, env=self.env, **kwargs)
 
-    def acquire(self, key: str) -> int:
-        """claim.sh's verdict, asked every time. A lease in `held` is renewed, never taken anew: one
-        that lapsed and is another worker's, or was that worker's and is released, is lost and dropped."""
+    def acquire(self, key: str, ttl: int | None = None) -> int:
+        """claim.sh's verdict, asked every time; the lease runs for `ttl` seconds (default CLAIM_TTL_S).
+        A lease in `held` is renewed, never taken anew: one that lapsed and is another worker's, or
+        was that worker's and is released, is lost and dropped."""
         if key == "progress" and key not in self.held and self.host_lock and not self.host_lock.take():
             return 1  # a sibling on this host is choosing
-        rc = self._run("renew" if key in self.held else "acquire", key, str(CLAIM_TTL_S)).returncode
+        rc = self._run("renew" if key in self.held else "acquire", key, str(ttl or CLAIM_TTL_S)).returncode
         if rc == 0 and key not in self.held:
             self.held.append(key)
         elif rc == 1 and key in self.held:

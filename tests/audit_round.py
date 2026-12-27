@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -61,7 +62,7 @@ print(json.dumps({"schema": "tauceti-section-material/v1", "key": sys.argv[2]}))
 
 # The audit command's boundary: each stage logs its argv and writes what the real one writes.
 TOOL = """
-import json, os, sys
+import hashlib, json, os, sys
 argv = sys.argv[1:]
 with open(os.environ["AUDIT_LOG"], "a") as log:
     log.write(json.dumps({"argv": sys.argv}) + "\\n")
@@ -85,7 +86,7 @@ elif stage == "plan":
         sys.stderr.write("audit plan: " + refuse + "\\n")
         sys.exit(1)
     entry = json.load(open(arg("--queue")))["entries"][0]
-    json.dump({"revision": os.environ["FAKE_REVISION"], "area": "Alg", "section": {"id": entry["key"]},
+    json.dump({"revision": os.environ["FAKE_REVISION"], "section": {"id": entry["key"]},
                "evidence": entry["evidence"]},
               open(arg("--out"), "w"))
 elif stage == "facts":
@@ -99,22 +100,24 @@ elif stage == "check":
     print("ok: confirms")
 elif stage == "apply":
     plan = json.load(open(arg("--plan")))
-    record = {"id": "f" * 64, "section": {"focus": "Alg", "id": plan["section"]["id"]}, "fp": "aaaaaaaaaaaa",
+    key = plan["section"]["id"]
+    area = key.split(".")[0]
+    record = {"id": hashlib.sha256(key.encode()).hexdigest(), "section": {"focus": area, "id": key}, "fp": "aaaaaaaaaaaa",
               "fp_rule": 1, "revision": plan["revision"], "evidence": plan["evidence"],
               "verdict": os.environ.get("FAKE_VERDICT", "confirms"),
               "auditor": arg("--auditor"), "at": os.environ["FAKE_AT"]}
-    path = os.path.join(arg("--roadmap-dir"), "TauCetiRoadmap", "Alg", "ASSESSMENTS.md")
+    path = os.path.join(arg("--roadmap-dir"), "TauCetiRoadmap", area, "ASSESSMENTS.md")
     with open(path, "a") as f:
         f.write("\\n<!--tauceti-assessment:v1 " + json.dumps(record, sort_keys=True, separators=(",", ":"))
                 + "-->\\n## x\\n\\nreason\\n")
     print("record ffffffffffff: confirms, independent true")
-    print("branch: assess/" + plan["revision"][:7] + "/Alg")
-    print("path: TauCetiRoadmap/Alg/ASSESSMENTS.md")
+    print("branch: assess/" + plan["revision"][:7] + "/" + area)
+    print("path: TauCetiRoadmap/" + area + "/ASSESSMENTS.md")
 """
 
 
 def marker_body(key, fp=FP):
-    data = json.dumps({"focus": "Alg", "id": key, "fp": fp, "fp_rule": 1}, separators=(",", ":"))
+    data = json.dumps({"focus": key.split(".")[0], "id": key, "fp": fp, "fp_rule": 1}, separators=(",", ":"))
     return f"Work.\n\n<!--tauceti-target:v1 {data}-->\n"
 
 
@@ -179,9 +182,9 @@ class ForgejoQueueSource(Source):
     )
 
 
-def pull(number, author="other", created=None, branch="assess/abc1234/Alg"):
+def pull(number, author="other", created=None, commit="c" * 40):
     """An open assessment pull request as `open_assessments` gives it."""
-    return {"number": number, "author": author, "created": created, "branch": branch}
+    return {"number": number, "author": author, "created": created, "commit": commit}
 
 
 class Roadmap:
@@ -215,27 +218,53 @@ class Roadmap:
         return "https://forge.invalid/roadmap/pull/1"
 
 
+class ListingRoadmap(Roadmap):
+    """A roadmap repository whose published assessments are open pull requests from then on."""
+
+    def publish(self, clone, branch, title, body, login):
+        url = super().publish(clone, branch, title, body, login)
+        commit = git("rev-parse", "HEAD", cwd=clone)
+        self.open_areas[branch.rpartition("/")[2]] = pull(len(self.published), login, time.time(), commit)
+        return url
+
+
 class Claim:
+    """A claim on one namespace: `live` maps each lease to its owner, another worker holds `busy`, and
+    no lease under the prefix `lapse` can be renewed."""
+
     busy: set = set()
-    live: set = set()
-    lapse = False
+    live: dict = {}
+    lapse = ""
 
-    def __init__(self):
-        self.held = []
+    def __init__(self, owner=None):
+        self.env, self.held = {"TAUCETI_WORKER_ID": owner or uuid.uuid4().hex}, []
 
-    def acquire(self, key):
-        if key in Claim.busy:
+    def acquire(self, key, ttl=None):
+        me = self.env["TAUCETI_WORKER_ID"]
+        if key in Claim.busy or Claim.live.setdefault(key, me) != me:
             return 1
-        self.held.append(key)
-        Claim.live.add(key)
+        if key not in self.held:
+            self.held.append(key)
         return 0
 
     def renew(self):
-        return not Claim.lapse
+        return not (Claim.lapse and any(key.startswith(Claim.lapse) for key in self.held))
 
-    def release(self, keep=None):
-        Claim.live -= set(self.held)
+    def release(self):
+        for key in self.held:
+            Claim.live.pop(key, None)
         self.held = []
+
+    def _run(self, *args, **_):
+        lines = [
+            f"{key}\t{json.dumps({'owner': owner, 'expires_at': int(time.time()) + 60})}\n"
+            for key, owner in Claim.live.items()
+            if key.startswith(args[2] + "/")
+        ]
+        return subprocess.CompletedProcess(args, 0, "".join(lines), "")
+
+
+REAL_CLAIM = ar._claim
 
 
 class Model:
@@ -327,7 +356,7 @@ class Round(unittest.TestCase):
                 patcher = patch.object(target, name, replacement)
                 patcher.start()
                 self.addCleanup(patcher.stop)
-        Claim.busy, Claim.live, Claim.lapse = set(), set(), False
+        Claim.busy, Claim.live, Claim.lapse = set(), {}, ""
         self.source = Source(
             merged_rows=[
                 {"number": 10, "state": "MERGED", "baseRefName": "main", "body": marker_body("Alg.1.1")},
@@ -531,9 +560,9 @@ class Round(unittest.TestCase):
 
     def test_an_area_another_worker_holds_or_an_open_pull_request_covers_is_passed_over(self):
         self.run_round(["GOOD"])
-        # The area's lease is held through publication and released after.
-        self.assertEqual(self.roadmap.leases, {"audit-area/Alg"})
-        self.assertEqual(Claim.live, set())
+        # The area's lease and the account's audit slot are held through publication and released after.
+        self.assertEqual(self.roadmap.leases, {"audit-area/Alg", "audit-slot/auditor/Alg"})
+        self.assertEqual(Claim.live, {})
         Claim.busy = {"audit-area/Alg"}
         with patch.object(ar, "log") as log, self.assertRaisesRegex(NoProgress, "nothing to audit among 2"):
             self.run_round(["GOOD"])
@@ -564,9 +593,9 @@ class Round(unittest.TestCase):
         self.assertTrue(skips.endswith("; and 5 more"), skips)
 
     def test_a_lost_publication_spends_nothing_and_gives_nothing_up(self):
-        for lost in ("lapse", "publisher"):
-            Claim.lapse = lost == "lapse"
-            self.roadmap.contended = "" if lost == "lapse" else "assess/1234567/Alg was written by another publisher"
+        for lost in ("audit-area/", "audit-slot/", "publisher"):
+            Claim.lapse = "" if lost == "publisher" else lost
+            self.roadmap.contended = "assess/1234567/Alg was written by another publisher" if not Claim.lapse else ""
             with self.assertRaisesRegex(NoProgress, "Alg.1.2 was not published"):
                 self.run_round(["GOOD"])
             clone = ar.clone_dir(self.worker.cfg)
@@ -575,7 +604,7 @@ class Round(unittest.TestCase):
             self.assertEqual(ar.given_up(self.worker.cfg), {}, lost)
             self.assertFalse(self.counters.get(AUDIT_ERROR_KEY), lost)
             self.assertEqual(self.roadmap.published, [], lost)
-            self.assertEqual(Claim.live, set(), lost)
+            self.assertEqual(Claim.live, {}, lost)
 
     def test_the_audit_commands_refusal_of_an_entry_gives_it_up_without_an_error(self):
         os.environ["FAKE_PLAN_REFUSE"] = "the queue entry is at fp 1:bbbbbbbbbbbb; rebuild it"
@@ -599,6 +628,7 @@ class Round(unittest.TestCase):
         self.assertEqual(self.counters[AUDIT_ERROR_KEY], 1)
         clone = ar.clone_dir(self.worker.cfg)
         self.assertEqual(ar.local_branches(clone), ["assess/1234567/Alg"])
+        self.assertEqual(set(Claim.live), {"audit-slot/auditor/Alg"})
         # The area is leased elsewhere: the assessment waits.
         self.roadmap.fail, Claim.busy = "", {"audit-area/Alg"}
         with self.assertRaisesRegex(NoProgress, "nothing to audit"):
@@ -609,8 +639,8 @@ class Round(unittest.TestCase):
         (made,) = self.roadmap.published
         self.assertEqual((made["branch"], made["head"]), ("assess/1234567/Alg", "assess/1234567/Alg"))
         self.assertEqual(made["changed"], "TauCetiRoadmap/Alg/ASSESSMENTS.md")
-        self.assertEqual(self.roadmap.leases, {"audit-area/Alg"})
-        self.assertEqual(list(ar._pending_dir(self.worker.cfg).iterdir()), [])
+        self.assertEqual(self.roadmap.leases, {"audit-area/Alg", "audit-slot/auditor/Alg"})
+        self.assertEqual((list(ar._pending_dir(self.worker.cfg).iterdir()), Claim.live), ([], {}))
 
     def test_an_unpublished_assessment_is_dropped_when_it_was_published_or_cannot_merge(self):
         clone, now = ar.clone_dir(self.worker.cfg), time.time()
@@ -627,6 +657,7 @@ class Round(unittest.TestCase):
         self.roadmap.pulls = {(saved["branch"], saved["commit"]): "https://forge.invalid/roadmap/pull/8"}
         self.assertFalse(ar.resume(self.worker, self.roadmap, clone, "auditor", now))
         self.assertEqual((self.roadmap.published, list(ar._pending_dir(self.worker.cfg).iterdir())), ([], []))
+        self.assertEqual(Claim.live, {})
         self.roadmap.pulls = {}
         for change in ("login", "age", "landed"):
             saved = fail()
@@ -644,16 +675,167 @@ class Round(unittest.TestCase):
             self.assertFalse(ar.resume(self.worker, self.roadmap, clone, login, at), change)
             self.assertEqual(self.roadmap.published, [], change)
             self.assertEqual(ar.local_branches(clone), [], change)
-            self.assertEqual(list(ar._pending_dir(self.worker.cfg).iterdir()), [], change)
+            self.assertEqual((list(ar._pending_dir(self.worker.cfg).iterdir()), Claim.live), ([], {}), change)
 
     def test_audits_of_this_accounts_other_workers_count_while_their_pull_requests_are_open(self):
         os.environ["TAUCETI_AUDITS_PER_DAY"] = "1"
         now = time.time()
-        self.roadmap.open_areas = {"Num": pull(9, "Auditor", now - 60, "assess/abc1234/Num")}
+        self.roadmap.open_areas = {"Num": pull(9, "Auditor", now - 60)}
         with self.assertRaisesRegex(NoProgress, "no audits left today"):
             self.run_round([])
-        for other in (pull(9, "someone", now, "assess/abc1234/Num"), pull(9, "auditor", now - 2 * aq.DAY_S)):
+        for other in (pull(9, "someone", now), pull(9, "auditor", now - 2 * aq.DAY_S)):
             self.assertEqual(ar.spent_elsewhere({"Num": other}, self.tmp, "auditor", now), 0)
+
+    def test_an_open_audit_on_a_branch_named_like_a_local_one_counts_unless_it_is_that_one(self):
+        self.roadmap = ListingRoadmap(str(self.remote))
+        self.run_round(["GOOD"])
+        clone, now = ar.clone_dir(self.worker.cfg), time.time()
+        self.assertEqual(ar.local_branches(clone), ["assess/1234567/Alg"])
+        self.assertEqual(ar.spent_elsewhere(self.roadmap.open_areas, clone, "auditor", now), 0)
+        # Another worker's audit of the area at the same revision, opened once this one had merged.
+        self.assertEqual(ar.spent_elsewhere({"Alg": pull(2, "auditor", now)}, clone, "auditor", now), 1)
+
+    def second_area(self):
+        """Add the roadmap Num, whose section Num.1.1 has a landed marker, to the goal."""
+        work = self.tmp / "second-area"
+        git("clone", "-q", str(self.remote), str(work))
+        with open(work / "goals" / "G-items.md", "a") as goal:
+            goal.write(f"\n## Num\n- [ ] `Num.1.1` — other (fp: {FP}; needs: none)\n")
+        (work / "TauCetiRoadmap" / "Num").mkdir()
+        (work / "TauCetiRoadmap" / "Num" / "README.md").write_text("# Num\n")
+        git("add", "-A", cwd=work)
+        git("commit", "-q", "-m", "second area", cwd=work)
+        git("push", "-q", "origin", "main", cwd=work)
+        body = marker_body("Num.1.1")
+        self.source.merged_rows.append({"number": 20, "state": "MERGED", "baseRefName": "main", "body": body})
+        self.source.views[20] = {
+            "mergedAt": "2026-12-01T00:00:00Z",
+            "mergeCommit": {"oid": "8" * 40},
+            "author": {"login": "writer"},
+            "title": "Num 1.1",
+            "body": body,
+        }
+
+    def another_worker(self):
+        """A worker of the same account with a state directory of its own."""
+        cfg = SimpleNamespace(**{**vars(self.worker.cfg), "state": self.tmp / "state-2", "wid": "w2"})
+        return SimpleNamespace(cfg=cfg, counters=Counters(), gh=self.source)
+
+    def race(self):
+        """Two workers of one account, each with its own state, run a round at once over the real
+        claim.sh. Both have counted the audits left before either reserves one, and a model run ends only
+        when the other round has ended or both are in one. What each round did, and the sections judged."""
+        self.second_area()
+        self.roadmap = ListingRoadmap(str(self.remote))
+        claims = self.tmp / "claims-repo.git"
+        git("init", "-q", "--bare", str(claims))
+        ledger = self.store.read()
+        counted, ended = threading.Barrier(2), threading.Event()
+        judged, outcomes, build = [], {}, aq.entries
+
+        def entries(chosen, inputs):
+            counted.wait(60)
+            return build(chosen, inputs)
+
+        def model(cwd, prompt, profile, logdir, **_):
+            judged.append(ar._read_json(Path(cwd).parent / "queue.json")["entries"][0]["key"])
+            deadline = time.time() + 60
+            while not ended.is_set() and len(judged) < 2 and time.time() < deadline:
+                time.sleep(0.01)
+            Path(re.search(r"to the file `([^`]+)`", prompt).group(1)).write_text("GOOD")
+            return 0
+
+        def run(name, worker):
+            try:
+                opts = SimpleNamespace(work_model="claude")
+                outcomes[name] = ar.do_audit(worker, None, None, opts, False, roadmap=self.roadmap)
+            except Exception as error:  # noqa: BLE001 - the outcome under test
+                outcomes[name] = error
+            finally:
+                ended.set()
+
+        environment = {
+            "CLAIM_REPO": "alice/tauceti-claims",
+            "CLAIM_GITDIR_BASE": str(self.tmp / "claims-scratch"),
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"url.file://{claims}.insteadOf",
+            "GIT_CONFIG_VALUE_0": "https://github.com/alice/tauceti-claims",
+        }
+        with (
+            patch.dict(os.environ, environment),
+            patch.object(ar, "_claim", REAL_CLAIM),
+            patch.object(ar, "BUDGET_WAITS", (0.2,) * 300),
+            patch.object(ar.aq, "entries", entries),
+            patch.object(agents, "run_agent_host", model),
+            patch.object(cr, "store_for", lambda state, source=None: SimpleNamespace(read=lambda: dict(ledger))),
+        ):
+            threads = [
+                threading.Thread(target=run, args=(name, worker))
+                for name, worker in (("first", self.worker), ("second", self.another_worker()))
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(120)
+        self.assertEqual(git("--git-dir", str(claims), "for-each-ref"), "")
+        return list(outcomes.values()), judged
+
+    def test_two_workers_in_different_areas_cannot_both_take_the_last_audit(self):
+        os.environ["TAUCETI_AUDITS_PER_DAY"] = "1"
+        outcomes, judged = self.race()
+        self.assertEqual((len(judged), len(self.roadmap.published)), (1, 1), outcomes)
+        (refused,) = [o for o in outcomes if o != 0]
+        self.assertIsInstance(refused, NoProgress)
+        self.assertRegex(str(refused), r"no audits left today \(1 a day for auditor; under way: Alg\)")
+
+    def test_two_workers_in_different_areas_audit_at_once_while_two_audits_are_left(self):
+        os.environ["TAUCETI_AUDITS_PER_DAY"] = "2"
+        outcomes, judged = self.race()
+        self.assertEqual((outcomes, sorted(judged)), ([0, 0], ["Alg.1.2", "Num.1.1"]))
+        self.assertEqual(len(self.roadmap.published), 2)
+
+    def test_an_unpublished_assessment_keeps_its_audit_from_the_accounts_other_workers(self):
+        self.second_area()
+        os.environ["TAUCETI_AUDITS_PER_DAY"] = "1"
+        self.roadmap = ListingRoadmap(str(self.remote))
+        self.roadmap.fail = "push failed"
+        with self.assertRaises(Die):
+            self.run_round(["GOOD"])
+        first, self.worker, self.roadmap.fail = self.worker, self.another_worker(), ""
+        with self.assertRaisesRegex(NoProgress, "no audits left today .*under way: Alg"):
+            self.run_round([])
+        # With an audit to spare, the area whose assessment is unpublished is passed over.
+        os.environ["TAUCETI_AUDITS_PER_DAY"] = "2"
+        with patch.object(ar, "log") as log:
+            self.run_round(["GOOD"])
+        self.assertIn("this account's last audit of Alg is not published", str(log.call_args_list))
+        # Its own worker publishes it: it is one of the two, and is not counted against itself.
+        self.worker = first
+        self.assertEqual(self.run_round([])[0], 0)
+        titles = [made["title"] for made in self.roadmap.published]
+        self.assertEqual(titles, ["Assess Num.1.1 at 1234567", "Assess Alg.1.2 at 1234567"])
+        self.assertEqual(Claim.live, {})
+
+    def test_audits_that_cannot_be_counted_start_no_model_run(self):
+        with (
+            patch.object(ar, "BUDGET_WAITS", (0,)),
+            self.assertRaisesRegex(NoProgress, "another worker of the account"),
+        ):
+            Claim.busy = {"audit-budget/auditor"}
+            self.run_round([])
+        Claim.busy, Claim.lapse = set(), "audit-budget/"
+        with self.assertRaisesRegex(NoProgress, "the lease to count the audits auditor has left lapsed"):
+            self.run_round([])
+        Claim.lapse = ""
+        failed = subprocess.CompletedProcess([], 128, "", "")
+        with patch.object(Claim, "_run", lambda *_, **__: failed), self.assertRaisesRegex(NoProgress, "claim rc=128"):
+            self.run_round([])
+        # A slot whose lease could not be read may be another worker's audit.
+        os.environ["TAUCETI_AUDITS_PER_DAY"] = "1"
+        unread = subprocess.CompletedProcess([], 0, "audit-slot/auditor/Num\t\n", "")
+        with patch.object(Claim, "_run", lambda *_, **__: unread), self.assertRaisesRegex(NoProgress, "under way: Num"):
+            self.run_round([])
+        self.assertEqual((Claim.live, self.roadmap.published), ({}, []))
 
     def test_a_lease_lost_during_a_model_run_ends_the_round_before_the_next(self):
         class Lost(Claim):
@@ -661,7 +843,7 @@ class Round(unittest.TestCase):
                 self.held = []
                 return True  # _ProgressClaim renews nothing successfully once its lease is dropped
 
-        with patch.object(ar, "_claim", Lost), self.assertRaisesRegex(NoProgress, "lease on the area lapsed"):
+        with patch.object(ar, "_claim", Lost), self.assertRaisesRegex(NoProgress, "its audit slot lapsed"):
             _, model = self.run_round(["BAD", "GOOD"])
             self.assertEqual(len(model.prompts), 1)
         self.assertEqual(self.roadmap.published, [])
@@ -756,13 +938,13 @@ class Round(unittest.TestCase):
 
         # It merges just after the listing, and another worker, with no local branch, runs then.
         def merge():
+            self.roadmap.on_listing = lambda: None
             git("push", "-q", "origin", f"{made['branch']}:main", cwd=clone)
             git("checkout", "-q", "-f", "--detach", cwd=clone)
             git("branch", "-q", "-D", made["branch"], cwd=clone)
 
         self.roadmap.open_areas, self.roadmap.on_listing = {}, merge
         self.run_round(["GOOD"])
-        self.roadmap.on_listing = lambda: None
         self.assertEqual(chosen(), "Alg.1.1")
         with patch.object(ar, "log") as log, self.assertRaisesRegex(NoProgress, "nothing to audit among 2"):
             self.run_round([])
@@ -873,9 +1055,9 @@ class Round(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 0, out, "")
 
         class Leased(Claim):
-            def __init__(self):
+            def __init__(self, owner=None):
                 ambient("lease")
-                super().__init__()
+                super().__init__(owner)
 
         def login():
             ambient("login")
@@ -1680,6 +1862,7 @@ class Publication(unittest.TestCase):
             {
                 "number": 3,
                 "headRefName": "assess/abc1234/Alg",
+                "headRefOid": "c" * 40,
                 "author": {"login": "other"},
                 "createdAt": "2026-12-20T00:00:00Z",
             },
@@ -1701,7 +1884,7 @@ class Publication(unittest.TestCase):
                     "--limit",
                     "1000",
                     "--json",
-                    "number,headRefName,author,createdAt",
+                    "number,headRefName,headRefOid,author,createdAt",
                 ]
             ],
         )
