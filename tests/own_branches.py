@@ -183,27 +183,57 @@ def forgejo(pattern):
     }
 
 
+def launch_dashboard_worker(pattern, config):
+    """Press the dashboard's `l` under `pattern`; return its notifications and the managers it started."""
+    from tauceti_worker import tui
+    from tauceti_worker import worker_manager as wm
+
+    shown, managers = [], []
+    app = tui._dashboard_app(SimpleNamespace(wid="test", state=config.parent), loader=lambda: None)
+    dashboard = SimpleNamespace(
+        sel=0,
+        model_dial="auto",
+        bubble=False,
+        workers_config=config,
+        notify=lambda text, *, title, **_k: shown.append((title, text)),
+        _refresh_workers=lambda: None,
+    )
+    with scope(pattern), patch.object(wm, "ensure_manager", managers.append):
+        type(app)._launch(dashboard, loop=True, only_selected=False)
+    return shown, managers
+
+
 def dashboard_worker(pattern):
     """The dashboard's `l` saves a persistent worker; the manager that launches it has no scope."""
-    from tauceti_worker import tui
     from tauceti_worker import worker_manager as wm
 
     with tempfile.TemporaryDirectory() as root:
         config = Path(root) / "workers.toml"
-        app = tui._dashboard_app(SimpleNamespace(wid="test", state=Path(root)), loader=lambda: None)
-        dashboard = SimpleNamespace(
-            sel=0,
-            model_dial="auto",
-            bubble=False,
-            workers_config=config,
-            notify=lambda *_a, **_k: None,
-            _refresh_workers=lambda: None,
-        )
-        with scope(pattern), patch.object(wm, "ensure_manager", lambda _config: None):
-            type(app)._launch(dashboard, loop=True, only_selected=False)
+        launch_dashboard_worker(pattern, config)
         (spec,) = wm.load_worker_specs(config)
     with scope(None):
         return [a for a in spec.work_argv() if a.startswith("--own-branches")]
+
+
+def refused_dashboard_worker(pattern, before):
+    """A dashboard launch that must fail: the notifications' titles, whether the error names the key, the
+    managers started, and what workers.toml holds afterwards (None: no such file)."""
+    with tempfile.TemporaryDirectory() as root:
+        config = Path(root) / "workers.toml"
+        if before is not None:
+            config.write_text(before)
+        shown, managers = launch_dashboard_worker(pattern, config)
+        after = config.read_text() if config.exists() else None
+    return {
+        "titles": [title for title, _ in shown],
+        "named": all("own_branches: not a regular expression" in text for _, text in shown),
+        "managers": len(managers),
+        "after": after,
+    }
+
+
+# Hand-written, so any rewrite by the manager's serializer would show.
+SAVED_WORKERS = 'version = 1\n\n[[workers]]  # kept by hand\nid = "worker1"\nown_branches = "-alpha$"\n'
 
 
 def copied_commands(pattern, receiving):
@@ -290,6 +320,14 @@ def main():
         ("dashboard worker, unset: no flag", dashboard_worker(None), []),
         ("dashboard worker, set: the dashboard's pattern", dashboard_worker("-alpha$"), ["--own-branches=-alpha$"]),
         ("dashboard worker, set empty: explicitly every branch", dashboard_worker(""), ["--own-branches="]),
+        *(
+            (
+                f"dashboard worker, malformed pattern: refused, {name}",
+                refused_dashboard_worker("[", before),
+                {"titles": ["worker configuration error"], "named": True, "managers": 0, "after": before},
+            )
+            for name, before in (("workers.toml kept", SAVED_WORKERS), ("no workers.toml created", None))
+        ),
         ("copied commands, unset: the receiving shell decides", copied_commands(None, "-beta$"), ["-beta$"] * 2),
         ("copied commands, set: the dashboard's pattern", copied_commands("-alpha$", None), ["-alpha$"] * 2),
         ("copied commands, set empty: explicitly every branch", copied_commands("", "-beta$"), [""] * 2),
