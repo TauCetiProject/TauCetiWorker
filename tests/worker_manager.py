@@ -247,9 +247,9 @@ try:
     assert imported[0].only == ("rebase", "review")
     assert imported[0].ignore_quota is True
     assert imported[0].auto_refresh is True
-    # The full quality pass is the default; the old --full-quality imports as that default.
-    assert imported[0].full_quality is True and imported[1].full_quality is True
-    assert imported[1] == wm.WorkerSpec(id="worker3", all_roadmaps=True)
+    # No flag inherits the environment; an explicit --full-quality stays explicit.
+    assert imported[0].full_quality is None and imported[1].full_quality is True
+    assert imported[1] == wm.WorkerSpec(id="worker3", all_roadmaps=True, full_quality=True)
     assert imported[2].full_quality is False and imported[3].full_quality is False
     assert imported[0].all_roadmaps is None and imported[1].all_roadmaps is True
 
@@ -311,23 +311,41 @@ try:
     # The quality pass is full by default; full_quality = false (--not-full-quality) runs only Q1, Q2 and
     # Q5. Like --self-tested it only changes prompts, so a change waits for a round boundary.
     assert parsed.full_quality is False
-    assert wm.WorkerSpec(id="plain").full_quality is True
-    for raw, full in (({}, True), ({"full_quality": True}, True), ({"full_quality": False}, False)):
+    assert wm.WorkerSpec(id="plain").full_quality is None
+    for raw, expected in (({}, None), ({"full_quality": True}, True), ({"full_quality": False}, False)):
         spec = wm.WorkerSpec.from_dict({"id": "q", **raw}, 0)
-        assert spec.full_quality is full, raw
-        # Serialisation omits the default, as before, and round-trips.
-        assert spec.as_dict() == (
-            {"id": "q", "enabled": True} if full else {"id": "q", "enabled": True, "full_quality": False}
-        )
+        assert spec.full_quality is expected, raw
+        # Serialisation keeps an explicit choice and omits an absent one, and round-trips.
+        assert spec.as_dict() == {"id": "q", "enabled": True, **raw}
         assert wm.WorkerSpec.from_dict(spec.as_dict(), 0) == spec
-        # Only the opt-out reaches the command line; the default adds no flag.
+        # An explicit choice reaches the command line, so it wins over an inherited
+        # $TAUCETI_FULL_QUALITY; an absent one adds no flag and inherits it.
         argv = spec.work_argv()
-        assert ("--not-full-quality" in argv) is not full and "--full-quality" not in argv, argv
-        assert build_parser().parse_args(argv[3:]).full_quality is (None if full else False)
-    # An existing full_quality = true entry means what an absent one does: same fingerprint, same worker.
-    assert wm.WorkerSpec.from_dict({"id": "q", "full_quality": True}, 0).fingerprint() == (
+        assert ("--full-quality" in argv) is (expected is True), argv
+        assert ("--not-full-quality" in argv) is (expected is False), argv
+        assert build_parser().parse_args(argv[3:]).full_quality is expected
+    # Upgrading the manager changes no existing definition's fingerprint: an entry with
+    # full_quality = true serialises as it did before the default flipped (so a worker stopped under
+    # restart = "never" or "on-failure" stays stopped), and so does an entry without the field.
+    assert wm.WorkerSpec.from_dict({"id": "q", "full_quality": True}, 0).as_dict() == {
+        "id": "q",
+        "enabled": True,
+        "full_quality": True,
+    }
+    assert wm.WorkerSpec.from_dict({"id": "q"}, 0).as_dict() == {"id": "q", "enabled": True}
+    assert wm.WorkerSpec.from_dict({"id": "q", "full_quality": True}, 0).fingerprint() != (
         wm.WorkerSpec.from_dict({"id": "q"}, 0).fingerprint()
     )
+    # An explicit true overrides an inherited TAUCETI_FULL_QUALITY=0 through the work CLI.
+    with patch.dict(os.environ, {"TAUCETI_FULL_QUALITY": "0"}):
+        from tauceti_worker import cli as _cli
+
+        _cli.apply_full_quality(build_parser().parse_args(wm.WorkerSpec(id="q", full_quality=True).work_argv()[3:]))
+        assert os.environ["TAUCETI_FULL_QUALITY"] == "1"
+    # A definition without the field adds no flag, so the inherited value stands.
+    with patch.dict(os.environ, {"TAUCETI_FULL_QUALITY": "0"}):
+        _cli.apply_full_quality(build_parser().parse_args(wm.WorkerSpec(id="q").work_argv()[3:]))
+        assert os.environ["TAUCETI_FULL_QUALITY"] == "0"
     try:
         wm.WorkerSpec.from_dict({"id": "typo", "full_quality": "false"}, 0)
     except wm.WorkersError as error:
@@ -337,7 +355,7 @@ try:
     assert wm._defer_read_policy_reload(
         wm.WorkerSpec(id="attest", full_quality=False), {"applied_spec": before, "state": "running"}
     )
-    # A runner whose definition an older manager applied with full_quality = true still defers.
+    # Removing an explicit full_quality = true from a running worker's definition also defers.
     assert wm._defer_read_policy_reload(
         wm.WorkerSpec(id="attest"), {"applied_spec": {**before, "full_quality": True}, "state": "running"}
     )
@@ -346,22 +364,22 @@ try:
     assert build_parser().parse_args(["work", "--not-full-quality"]).full_quality is False
     assert build_parser().parse_args(["work", "--not-full-quality", "--full-quality"]).full_quality is True
     assert build_parser().parse_args(["work", "--full-quality", "--not-full-quality"]).full_quality is False
-    # `workers add`: full by default, --not-full-quality writes full_quality = false, --full-quality is accepted.
-    assert build_parser().parse_args(["workers", "add"]).full_quality is True
+    # `workers add`: neither flag leaves the field unset; each flag writes its explicit value.
+    assert build_parser().parse_args(["workers", "add"]).full_quality is None
     assert build_parser().parse_args(["workers", "add", "--full-quality"]).full_quality is True
     assert build_parser().parse_args(["workers", "add", "--not-full-quality"]).full_quality is False
-    # Existing files keep loading: no field and full_quality = true both mean the full pass. Rewriting
-    # the file keeps only the opt-out.
+    # Existing files keep loading, and rewriting the file keeps each explicit value and adds none.
     quality_config = root / "quality-workers.toml"
     quality_config.write_text(
         'version = 1\n\n[[workers]]\nid = "absent"\n\n[[workers]]\nid = "on"\nfull_quality = true\n\n'
         '[[workers]]\nid = "off"\nfull_quality = false\n'
     )
     loaded = wm.load_worker_specs(quality_config)
-    assert [spec.full_quality for spec in loaded] == [True, True, False]
+    assert [spec.full_quality for spec in loaded] == [None, True, False]
     wm._write_worker_specs(quality_config, loaded)
-    assert "full_quality = false" in quality_config.read_text()
-    assert "full_quality = true" not in quality_config.read_text()
+    assert quality_config.read_text().count("full_quality = false") == 1
+    assert quality_config.read_text().count("full_quality = true") == 1
+    assert quality_config.read_text().count("full_quality") == 2
     assert wm.load_worker_specs(quality_config) == loaded
     # --all-roadmaps: rounds that choose their own area choose among every roadmap, not only the core ones.
     assert parsed.all_roadmaps is True

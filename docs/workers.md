@@ -380,7 +380,7 @@ other top-level key is an error, as is any unrecognized field inside a
 | `roadmap_extra_identities` | string list | `[]` | Extra GitHub logins whose claimed intentions count as this worker's own |
 | `extra_roadmap_prompt` | string | unset | Operator guidance rendered into the roadmap prompt, steering target choice within the designated roadmap. Not blank, at most 4096 characters; other phases ignore it |
 | `respect_claims` | bool | `true` | Whether to avoid intentions others have claimed |
-| `full_quality` | bool | `true` | Whether agents run every quality-pass check of the PR template. `false` launches the worker with `--not-full-quality`: only Q1, Q2 and Q5 run, and each other line reads `declined — not run`. `true`, the default, adds no flag, so a `TAUCETI_FULL_QUALITY=0` in the manager's environment or in `env` still applies; `tauceti workers` writes the field only when it is `false` |
+| `full_quality` | bool | unset | Whether agents run every quality-pass check of the PR template. `true`: all five, even when the manager's environment or `env` sets `TAUCETI_FULL_QUALITY=0` (the worker is launched with `--full-quality`). `false`: only Q1, Q2 and Q5 run, and each other line reads `declined — not run` (`--not-full-quality`). Unset: as that environment says, which means all five when it is unset too. `tauceti workers` keeps an explicit value as written |
 | `reactions` | bool | `true` | Whether a contest re-review is claimed with a 👀 on GitHub as well as in the shared GitHub state directory; `false` keeps the claim only in that directory (`--no-reactions`); no effect on a Forgejo source, which coordinates with Git leases |
 | `source` | string | unset | Supplementary repository directory or URL. Requires `roadmap` in `only` and a non-empty `roadmap_only` |
 | `author_model` | string | unset | Exact authoring model. Requires an `agent` other than `auto` |
@@ -926,7 +926,7 @@ entry with `enabled = true`.
 | `--anthropic-api-key-file PATH` | `anthropic_api_key_file` |
 | `--ignore-quota` | `ignore_quota`; use with an explicit subscription agent |
 | `--auto-refresh` | `auto_refresh` |
-| `--not-full-quality` | `full_quality = false`; `--full-quality`, the default, writes nothing |
+| `--full-quality`, `--not-full-quality` | `full_quality` (`true`, `false`); neither leaves it unset |
 | `--roadmap-only AREA` | `roadmap_only` |
 | `--roadmap-skip AREAS` | `roadmap_skip`, as a comma-separated list |
 | `--all-roadmaps`, `--no-all-roadmaps` | `all_roadmaps` (`true`, `false`); neither leaves it unset |
