@@ -190,13 +190,18 @@ def _list(db, repo, machine, now, state):
             owner = db.execute("SELECT worker FROM forgejo_prs WHERE repo=? AND number=?", (key, number)).fetchone()
             if owner and owner[0] is None:
                 continue
-            queued = "SELECT 1 FROM forgejo_retries WHERE repo=? AND number=?"
-            if not owner and db.execute(queued, (key, number)).fetchone():
+            queued = db.execute("SELECT 1 FROM forgejo_retries WHERE repo=? AND number=?", (key, number)).fetchone()
+            if owner:
+                try:
+                    _observe(db, key, number, _observation(issue), now)
+                    db.execute("DELETE FROM forgejo_retries WHERE repo=? AND number=?", (key, number))
+                except UNREADABLE:  # this row is malformed, which says nothing about Forgejo's PR reads
+                    if not queued:  # listing it again must not postpone its retry
+                        _defer(db, key, number, now)
+                continue
+            if queued:
                 continue  # _retry reads its current state when it is due
             try:
-                if owner:
-                    _observe(db, key, number, _observation(issue), now)
-                    continue
                 _record(db, repo, machine, number, now, stop, issue)
                 failures = 0
             except UNREADABLE as error:
@@ -210,11 +215,13 @@ def _list(db, repo, machine, now, state):
     # The next pass starts from when this one began, not when it ended.
     started = state.pop("pass")["started"]
     state["through"] = started
-    # A complete listing shows every other PR unchanged up to when the pass began.
+    # A complete listing shows every other PR unchanged up to when the pass began, except those whose
+    # latest state is still unread.
     db.execute(
         "UPDATE prs SET observed=MAX(COALESCE(observed,0),?),checked=MAX(COALESCE(checked,0),?) "
-        "WHERE repo=? AND landed IS NULL AND state IS NOT 'CLOSED'",
-        (started, started, key),
+        "WHERE repo=? AND landed IS NULL AND state IS NOT 'CLOSED' "
+        "AND number NOT IN (SELECT number FROM forgejo_retries WHERE repo=?)",
+        (started, started, key, key),
     )
 
 
@@ -270,9 +277,8 @@ def refresh(db, machine, now, errors, env):
         except UNREADABLE:
             errors.append("Forgejo PR observations unavailable; retaining last-known data")
             current["failed"] = current["since"] is not None
-            _save(db, key, state)
-            return
     _save(db, key, state)
+    # Due retries run even after a failed listing: a page that stays broken must not hold them up.
     _retry(db, repo, machine, now)
 
 

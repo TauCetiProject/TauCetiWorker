@@ -973,6 +973,62 @@ class ActivityTests(unittest.TestCase):
             )
             self.assertEqual(fake.rows("SELECT * FROM forgejo_retries"), [])
 
+    def test_a_broken_forgejo_listing_page_does_not_hold_up_due_retries(self):
+        pulls = {1: OSError("500")}
+        with self.forgejo([[1], OSError("500")], pulls) as fake:
+            interval = fake.module.INTERVAL
+            fake.refresh(0)
+            self.assertEqual(fake.rows("SELECT number,attempts FROM forgejo_retries"), [(1, 1)])
+            pulls.clear()
+            self.assertEqual(len(fake.refresh(interval)), 2)  # page 2 still fails
+            self.assertEqual(len(fake.errors), 1)
+            self.assertEqual(fake.state()["pass"]["page"], 2)
+            self.assertEqual(fake.rows("SELECT number,state FROM prs"), [(1, "OPEN")])
+            self.assertEqual(fake.rows("SELECT * FROM forgejo_retries"), [])
+
+    def test_a_known_forgejo_pr_with_an_unreadable_listing_row_keeps_its_retry(self):
+        # More such rows than OUTAGE: they are malformed data, not an outage.
+        numbers = [1, 2, 3, 4]
+        pages, pulls = [numbers], {}
+
+        def listed(merged_at):
+            pull = dict(merged=True, merged_at=merged_at)
+            return [dict(number=n, state="closed", title="t", closed_at=None, pull_request=pull) for n in numbers]
+
+        with self.forgejo(pages, pulls) as fake:
+            interval = fake.module.INTERVAL
+            fake.refresh(0)
+            pages[0] = listed("garbage")
+            pulls.update({n: OSError("500") for n in numbers})
+            fake.refresh(interval)
+            self.assertEqual(fake.errors, [])
+            self.assertEqual(fake.state()["through"], self.now + interval)
+            # An observation that failed does not make the stored state look fresh.
+            self.assertEqual(fake.rows("SELECT DISTINCT state,observed,checked FROM prs"), [("OPEN", *[self.now] * 2)])
+            queued = "SELECT DISTINCT attempts,due FROM forgejo_retries"
+            self.assertEqual(fake.rows(queued), [(1, self.now + 2 * interval)])
+            merged = dict(state="closed", merged=True, merged_at="2026-12-02T00:00:00Z")
+            pulls.update(dict.fromkeys(numbers, merged))
+            fake.refresh(2 * interval)  # listed again, still malformed: the retry is due all the same
+            self.assertEqual(
+                fake.rows("SELECT DISTINCT state,observed FROM prs"), [("MERGED", self.now + 2 * interval)]
+            )
+            self.assertEqual(fake.rows(queued), [])
+
+    def test_a_readable_forgejo_listing_row_ends_a_known_prs_retries(self):
+        pages = [[1]]
+        with self.forgejo(pages, {}) as fake:
+            interval = fake.module.INTERVAL
+            fake.refresh(0)
+            pages[0] = [dict(number=1)]  # no state
+            fake.refresh(interval)
+            self.assertEqual(fake.rows("SELECT number,attempts FROM forgejo_retries"), [(1, 1)])
+            pages[0] = [1]
+            fake.refresh(2 * interval)
+            self.assertFalse([p for p in fake.requests if p.startswith("/pulls/")])
+            self.assertEqual(fake.rows("SELECT state,observed FROM prs"), [("OPEN", self.now + 2 * interval)])
+            self.assertEqual(fake.rows("SELECT * FROM forgejo_retries"), [])
+
     def test_a_forgejo_outage_does_not_queue_every_pr(self):
         numbers = list(range(1, 21))
         pulls = {n: OSError("down") for n in numbers}
