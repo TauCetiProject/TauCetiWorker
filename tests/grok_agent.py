@@ -261,6 +261,39 @@ check(
     "grok stopped with stopReason 'hook_stopped': blocked by policy",
 )
 
+
+# The same events through run_agent_proc, from a real subprocess that prints them and exits with a status.
+def run_events(events, status):
+    child = f"import sys; print({chr(10).join(json.dumps(e) for e in events)!r}); sys.exit({status})"
+    with tempfile.TemporaryDirectory() as td:
+        rc = agents.run_agent_proc(
+            [sys.executable, "-c", child], env=dict(os.environ), logdir=Path(td), label="agent-grok", provider="grok"
+        )
+    return rc, agents.take_last_agent_run(), agents.take_last_agent_infra_failure()
+
+
+TEXT = {"type": "text", "data": "pushed the fix"}
+for stop, status, want in (
+    ("end_turn", 0, 0),
+    ("cancelled", 0, 1),
+    ("refusal", 0, 1),
+    ("max_tokens", 0, 1),
+    ("cancelled", 143, 143),  # grok's own nonzero status is kept
+):
+    rc, run, _ = run_events([TEXT, {"type": "end", "stopReason": stop}], status)
+    check(f"grok stopReason {stop} with exit {status}: returned and recorded status", (rc, run["rc"]), (want, want))
+
+rc, run, _ = run_events([TEXT, {"type": "max_turns_reached"}, {"type": "end", "stopReason": "cancelled"}], 1)
+check("grok max turns stays a failure", (rc, run["rc"]), (1, 1))
+
+ERROR_503 = {"type": "error", "message": "API error (status 503 Service Unavailable): x"}
+for label, thought, want in (
+    ("a thought then a 503 is an attempt, not an outage", "checking the build", (True, None)),
+    ("a whitespace-only thought then a 503 is an outage", " \n", (False, "provider returned 503")),
+):
+    _, run, infra = run_events([{"type": "thought", "data": thought}, ERROR_503], 1)
+    check(f"grok {label}", (run["saw_work"], infra), want)
+
 # 7. Preflight rejects --bubble and review mode for --agent grok
 cfg_stub = SimpleNamespace(
     wid="w-test",

@@ -732,6 +732,8 @@ class AgentTranscriptRenderer:
             prefix = self._flush_grok_text()
             if isinstance(text, str) and text:
                 self._grok_thought.append(text)
+                if text.strip():
+                    self.saw_work = True
             return prefix
         if kind == "text":
             self.active = True

@@ -1846,6 +1846,9 @@ def run_agent_proc(
                     # The group is reaped. Also on an exceptional exit, so a killed round is
                     # still abandoned; past the cap this raises RoundAbandoned.
                     storage.conclude(proc.returncode)
+        # Grok can exit 0 after a turn that was cancelled or refused; only its `end` event says so.
+        if provider == "grok" and rc == 0 and renderer.terminal_failure_final:
+            rc = 1
         from .overlap_support import atomic
 
         telemetry = {
