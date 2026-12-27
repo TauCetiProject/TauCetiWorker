@@ -65,7 +65,11 @@ from .survey_facts import in_scope, roadmap_focuses, target_focuses
 # ============================================================================
 
 
-class RebaseBudgetUnavailable(ValueError):
+class AttemptsUnavailable(ValueError):
+    """An attempt counter exists but no count could be read from it."""
+
+
+class RebaseBudgetUnavailable(AttemptsUnavailable):
     """Existing retry evidence could not be read safely."""
 
 
@@ -119,7 +123,8 @@ def completed_attempts(counters, name: str, *, charged: bool = False) -> int:
 
 def charge_attempts(counters, limits: dict[str, int | None]) -> bool:
     """Charge one attempt to each counter; False, with nothing charged, if another worker sharing the
-    counters spent one of the limits since the survey. `None` is no limit."""
+    counters spent one of the limits since the survey. `None` is no limit. Raises AttemptsUnavailable,
+    with nothing charged, when a count cannot be read."""
     charge = getattr(counters, "charge", None)
     if charge:
         return charge(limits)
@@ -135,7 +140,8 @@ class Counters:
     which every worker naming it reads and charges. There `write` applies the caller's change, the
     difference from this process's last `read`, under the directory's lock, and lowers a counter by no
     more than this process has added to it: a refund hands back the caller's own charge and leaves
-    what peers charged meanwhile.
+    what peers charged meanwhile. A counter there that exists but cannot be read raises
+    AttemptsUnavailable and is never replaced; only a missing one is 0.
     """
 
     def __init__(self, cfg: Config):
@@ -173,16 +179,24 @@ class Counters:
         return value
 
     def _read(self, name: str) -> int:
+        store = self._store(name)
+        # Taken for 0, an unreadable count would reopen a budget the workers have spent, and the next
+        # charge would replace it. Among a worker's own counters only the rebase budget is this strict.
+        unavailable = None
+        if name.startswith("rebase-pr-"):
+            unavailable, what = RebaseBudgetUnavailable, "rebase counter"
+        elif store is not self.state:
+            unavailable, what = AttemptsUnavailable, f"shared attempt counter {name}"
         try:
-            txt = (self._store(name) / name).read_text().strip()
+            txt = (store / name).read_text().strip()
         except FileNotFoundError:
             return 0
         except (OSError, UnicodeError):
-            if name.startswith("rebase-pr-"):
-                raise RebaseBudgetUnavailable("rebase counter is unreadable") from None
+            if unavailable:
+                raise unavailable(f"{what} is unreadable") from None
             return 0
-        if (not txt.isascii() or not txt.isdigit()) and name.startswith("rebase-pr-"):
-            raise RebaseBudgetUnavailable("rebase counter is malformed")
+        if unavailable and not (txt.isascii() and txt.isdigit()):
+            raise unavailable(f"{what} is malformed")
         return int(txt) if txt.isdigit() else 0
 
     def write(self, name: str, value: int) -> None:
@@ -214,29 +228,40 @@ class Counters:
 
     def restore(self, saved: dict[str, tuple[int, int]]) -> None:
         """Hand back what this process charged since `checkpoint`; a private counter returns to at most
-        its checkpoint value, and a shared one keeps whatever peers charged or refunded meanwhile."""
+        its checkpoint value, and a shared one keeps whatever peers charged or refunded meanwhile. One
+        that cannot be read stays charged: the caller is unwinding a pause that must still be raised."""
         for name, (value, added) in saved.items():
-            if self._store(name) is self.state:
-                self.write(name, min(value, self.read(name)))
-                continue
-            with self._locked():
-                stored = self._apply(name, self._read(name), min(0, added - self._added.get(name, 0)))
-            self._seen[name] = stored
+            try:
+                if self._store(name) is self.state:
+                    self.write(name, min(value, self.read(name)))
+                    continue
+                with self._locked():
+                    stored = self._apply(name, self._read(name), min(0, added - self._added.get(name, 0)))
+                self._seen[name] = stored
+            except AttemptsUnavailable as error:
+                log(f"  {error}; nothing is refunded to it")
 
     def settle(self, saved: dict[str, tuple[int, int]]) -> None:
         """Record what this process still has charged since `checkpoint` as completed attempts."""
         for name, (_value, added) in saved.items():
             if self._store(name) is self.state or (finished := self._added.get(name, 0) - added) <= 0:
                 continue
-            with self._locked():
-                self._atomic_write(COMPLETED_PREFIX + name, str(self._read(COMPLETED_PREFIX + name) + finished))
+            try:
+                with self._locked():
+                    self._atomic_write(COMPLETED_PREFIX + name, str(self._read(COMPLETED_PREFIX + name) + finished))
+            except AttemptsUnavailable as error:
+                log(f"  {error}; the finished attempt is not recorded there")
 
     def completed(self, name: str, *, charged: bool = False) -> int:
         """In the shared directory, the attempts whose stage has settled; otherwise the counter itself,
-        less the caller's own unfinished attempt when it has `charged` one."""
-        if self._store(name) is self.state:
-            return max(0, self.read(name) - charged)
-        return self._read(COMPLETED_PREFIX + name)
+        less the caller's own unfinished attempt when it has `charged` one. A count that cannot be read
+        is 0: it closes no pull request and makes no attempt the last."""
+        try:
+            if self._store(name) is self.state:
+                return max(0, self.read(name) - charged)
+            return self._read(COMPLETED_PREFIX + name)
+        except AttemptsUnavailable:
+            return 0
 
     def _make_shared(self) -> None:
         self._shared_root.mkdir(parents=True, exist_ok=True)
@@ -285,7 +310,8 @@ class Counters:
 
     def charge(self, limits: dict[str, int | None]) -> bool:
         """Count one attempt on every counter in `limits`. In the shared directory the counters are
-        checked against their limits and charged under one lock, and none is charged when one is spent."""
+        checked against their limits and charged under one lock, and none is charged when one is spent
+        or cannot be read (AttemptsUnavailable)."""
         shared = {name: limit for name, limit in limits.items() if self._store(name) is not self.state}
         if shared:
             with self._locked():
@@ -443,6 +469,11 @@ def _review_error_state(counters, p, attempts: int, now: float) -> str:
     if attempts >= MAX_REVIEW_ERRORS:
         return "capped"
     return "backoff" if review_error_retry_at(counters, p.number, attempts) > now else "ready"
+
+
+def _suppress_uncounted(kind, c, error) -> None:
+    """Hold back a candidate whose attempts cannot be counted: its budget may be spent."""
+    kind.suppressed.append(replace(c, reason=f"{c.reason}; {error}", budget=0))
 
 
 def _file_review_candidate(sv, counters, p, c) -> None:
@@ -1630,10 +1661,14 @@ def classify_survey(
                         p.number,
                         p.head_oid,
                         "author action requested; cached history incomplete, investigate on PR",
-                        attempts=counters.read(f"fix-{p.number}-{p.head_oid[:12]}"),
                         budget=MAX_FIX_ATTEMPTS,
                         partial_history=True,
                     )
+                    try:
+                        c.attempts = counters.read(f"fix-{p.number}-{p.head_oid[:12]}")
+                    except AttemptsUnavailable as error:
+                        _suppress_uncounted(sv.needs_fix, c, error)
+                        continue
                     completed = completed_attempts(counters, f"fix-{p.number}-{p.head_oid[:12]}")
                     c.final_resolution = completed >= c.budget - 1 and sv.owns(p) and not p.automatic_bump
                     # With every attempt reserved, only closure is left, and only on completed attempts.
@@ -1648,7 +1683,13 @@ def classify_survey(
                 sv.fix_waiting.append((p.number, "review index not refreshed this survey"))
                 continue
             blocking = rs.ledger_blocking(p.number, p.head_oid)
-            per_head = counters.read(f"fix-{p.number}-{p.head_oid[:12]}")
+            try:
+                per_head = counters.read(f"fix-{p.number}-{p.head_oid[:12]}")
+            except AttemptsUnavailable as error:
+                sv.fix_waiting.append((p.number, str(error)))
+                if blocking:
+                    _suppress_uncounted(sv.needs_fix, Candidate(p.number, p.head_oid, "blocking review at head"), error)
+                continue
             pending_contest = False
             if blocking and str(meta.data.get("head_sha") or "") == p.head_oid:
                 reply = rs.newest_contest_reply(p.number)
@@ -1703,8 +1744,12 @@ def classify_survey(
         if not p.needs_ci_repair or p.head_ref.startswith((BUMP_HEAD_PREFIX, LINT_REPAIR_HEAD_PREFIX)):
             continue
         c = Candidate(p.number, p.head_oid, "build failed at head")
-        per_head = counters.read(f"ci-{p.number}-{p.head_oid[:12]}")
-        per_pr = counters.read(f"ci-pr-{p.number}")
+        try:
+            per_head = counters.read(f"ci-{p.number}-{p.head_oid[:12]}")
+            per_pr = counters.read(f"ci-pr-{p.number}")
+        except AttemptsUnavailable as error:
+            _suppress_uncounted(sv.red_ci, c, error)
+            continue
         c.attempts, c.budget = per_head, MAX_CI_ATTEMPTS
         if per_head >= MAX_CI_ATTEMPTS or per_pr >= MAX_CI_PR_ATTEMPTS:
             sv.red_ci.suppressed.append(c)
@@ -1746,8 +1791,12 @@ def classify_survey(
             bump_integration_failure=integration,
             bump_pending=pending,
         )
-        per_head = counters.read(f"bump-{p.number}-{p.head_oid[:12]}")
-        per_pr = counters.read(f"bump-pr-{p.number}")
+        try:
+            per_head = counters.read(f"bump-{p.number}-{p.head_oid[:12]}")
+            per_pr = counters.read(f"bump-pr-{p.number}")
+        except AttemptsUnavailable as error:
+            _suppress_uncounted(sv.bump, c, error)
+            continue
         c.attempts, c.budget = per_head, MAX_BUMP_ATTEMPTS
         # One round per pending head; once CI fails, the ordinary red-build retries apply.
         if (pending and per_head) or (
@@ -1765,8 +1814,12 @@ def classify_survey(
         if not (p.head_ref.startswith(LINT_REPAIR_HEAD_PREFIX) and p.build_failed):
             continue
         c = Candidate(p.number, p.head_oid, "lint-repair, build red")
-        per_head = counters.read(f"lint-repair-{p.number}-{p.head_oid[:12]}")
-        per_pr = counters.read(f"lint-repair-pr-{p.number}")
+        try:
+            per_head = counters.read(f"lint-repair-{p.number}-{p.head_oid[:12]}")
+            per_pr = counters.read(f"lint-repair-pr-{p.number}")
+        except AttemptsUnavailable as error:
+            _suppress_uncounted(sv.lint_repair, c, error)
+            continue
         # Report whichever budget is the binding one, so a lifetime-capped PR does not read as 0/3.
         if per_pr >= MAX_LINT_REPAIR_PR_ATTEMPTS:
             c.attempts, c.budget = per_pr, MAX_LINT_REPAIR_PR_ATTEMPTS

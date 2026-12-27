@@ -415,6 +415,12 @@ refund hands back only what the refunding process charged, so it leaves a peer's
 attempt counted. A worker closes its spent pull request only on attempts whose stage has ended;
 one whose worker was stopped or died mid-stage stays charged but never counts as ended, so that
 head is not closed automatically.
+
+Only a missing counter file counts as zero. While a file exists but cannot be read, or holds no
+number, workers start no attempt on that budget, refund nothing to it and leave the file as it is;
+the log names the pull request and the counter. Repair the file, or delete it to start that budget
+again. An unreadable count of ended attempts (`done-*`) only keeps the pull request from being closed.
+
 Counter files take the directory's read and write bits. Workers running as different users
 share a budget through a directory their common group can write, with the setgid bit so new
 files carry that group and without the sticky bit so one user can replace another's file:

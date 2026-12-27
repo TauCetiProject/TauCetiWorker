@@ -131,6 +131,7 @@ from .round import Claims, RoundContext
 from .runtime_status import report_failure, report_runtime, runtime_snapshot
 from .survey import (
     TARGET_MARKER_RE,
+    AttemptsUnavailable,
     Candidate,
     Counters,
     PRInfo,
@@ -1657,7 +1658,11 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
             through = meta.data.get("replies_through")
             through = through if isinstance(through, int) else 0
             pending_contest = bool(reply and reply["id"] > through)
-        attempts = w.counters.read(f"fix-{c.pr}-{c.head[:12]}")
+        try:
+            attempts = w.counters.read(f"fix-{c.pr}-{c.head[:12]}")
+        except AttemptsUnavailable as error:
+            log(f"  fix #{c.pr}: {error} — skipping")
+            return False
         disp, why = fix_disposition(
             meta,
             c.head,
@@ -1726,9 +1731,13 @@ def _run_github_stage(stage, fn, w, sv, c, opts, bubble):
         "lint-repair": (f"lint-repair-{pr}-{head}", f"lint-repair-pr-{pr}"),
         "progress": (PROGRESS_ERROR_KEY,),
     }.get(stage, ())
-    before = checkpoint_counters(w.counters, keys)
     admission_keys = (*keys, "progress-attempt-ts") if stage == "progress" else keys
-    admission_before = checkpoint_counters(w.counters, admission_keys)
+    try:
+        before = checkpoint_counters(w.counters, keys)
+        admission_before = checkpoint_counters(w.counters, admission_keys)
+    except AttemptsUnavailable as error:
+        log(f"  {stage} #{pr}: {error}; skipping")
+        return None
     foreign_receipt = (
         w.cfg.state / f"rebase-foreign-launch-{pr}.json"
         if stage == "rebase" and getattr(c, "foreign_repair_base", "")
@@ -2521,6 +2530,16 @@ def _sync_review_outbox(w: Worker, pr: int) -> int:
     return p.returncode
 
 
+def _refund(w, charged: tuple[str, ...]) -> None:
+    """Hand back one attempt on each counter. One that cannot be read stays charged, and the caller goes
+    on with the decline or pause it is refunding for."""
+    for key in charged:
+        try:
+            w.counters.write(key, max(0, w.counters.read(key) - 1))
+        except AttemptsUnavailable as error:
+            log(f"  {error}; nothing is refunded to it")
+
+
 def _refund_infra_failure(w, c, label: str, charged: tuple[str, ...]) -> None:
     """A provider outage must not spend a PR's attempt budget. Hand back every counter this round
     charged, then raise NoProgress so the loop's escalating back-off retries later.
@@ -2549,14 +2568,17 @@ def _refund_infra_failure(w, c, label: str, charged: tuple[str, ...]) -> None:
     if failure := blocked_failure():
         # Typed waits are restored centrally, including secondary launch paths.
         if not isinstance(failure, AdmissionUnavailable):
-            for key in charged:
-                w.counters.write(key, max(0, w.counters.read(key) - 1))
+            _refund(w, charged)
         raise failure
     reason = take_last_agent_infra_failure()
     if not reason:
         return
     account_limit = reason in {"provider subscription limit reached", "provider credit balance exhausted"}
-    refunds = w.counters.read(f"infra-{label}-{c.pr}") if account_limit else w.counters.incr(f"infra-{label}-{c.pr}")
+    try:
+        refunds = 0 if account_limit else w.counters.incr(f"infra-{label}-{c.pr}")
+    except AttemptsUnavailable as error:
+        warn_red(f"  {label} #{c.pr}: {reason}, but {error}, so the refund cannot be counted — charging the attempt.")
+        return
     if refunds > MAX_INFRA_REFUNDS and not account_limit:
         warn_red(
             f"  {label} #{c.pr}: {reason}, but this head has already been refunded "
@@ -2564,8 +2586,7 @@ def _refund_infra_failure(w, c, label: str, charged: tuple[str, ...]) -> None:
             f"will resolve on its own; if not, the failure is being misread as transient."
         )
         return
-    for key in charged:
-        w.counters.write(key, max(0, w.counters.read(key) - 1))
+    _refund(w, charged)
     detail = "provider-limit refusal" if account_limit else f"refund {refunds}/{MAX_INFRA_REFUNDS}"
     log(
         f"  {label} #{c.pr}: {reason} — the agent never ran, so this attempt is not charged "
@@ -2628,8 +2649,7 @@ def _do_fixlike(
         return None
     explicit = pr in (getattr(opts, "prs", ()) or ())
     if not explicit and queue_owned(getattr(p, "labels", ())):
-        for key in charged:
-            w.counters.write(key, max(0, w.counters.read(key) - 1))
+        _refund(w, charged)
         log(f"{label} #{pr}: merge queue owns this PR; skipping ordinary maintenance")
         return None
     foreign = getattr(c, "foreign_repair_base", "")
@@ -2638,8 +2658,7 @@ def _do_fixlike(
 
         base = authorize(w.gh, pr, head, p.head_ref, f"{p.head_owner}/{p.head_repo}")
         if label != "rebase" or not base or (base != foreign and not reselect_before_launch()):
-            for key in charged:
-                w.counters.write(key, max(0, w.counters.read(key) - 1))
+            _refund(w, charged)
             log(f"  {label} #{pr}: explicit fork repair scope is no longer valid — skipping")
             return None
     from .config import GitHubUnavailable, SourceUnavailable
@@ -2647,21 +2666,18 @@ def _do_fixlike(
     try:
         acquired = w.claims.begin_branch_work(pr, head, p.head_ref, p.head_owner, p.head_repo)
     except (SourceUnavailable, GitHubUnavailable):
-        for key in charged:
-            w.counters.write(key, max(0, w.counters.read(key) - 1))
+        _refund(w, charged)
         raise
     if not acquired:
         # Losing a claim never launched an attempt. Concurrent workers can
         # still pick the same candidate after independently shuffling.
-        for key in charged:
-            w.counters.write(key, max(0, w.counters.read(key) - 1))
+        _refund(w, charged)
         return None  # claimed elsewhere → caller tries the next candidate
     held = getattr(w.claims, "held", None)
     if foreign and (not held or held[0] != f"branch/{pr}"):
         # The optional foreign canary requires a real claim; an API outage must
         # not launch duplicate paid tasks. Normal owned-PR claim behavior is unchanged.
-        for key in charged:
-            w.counters.write(key, max(0, w.counters.read(key) - 1))
+        _refund(w, charged)
         return None
     if label == "fix" and (
         getattr(c, "final_resolution", False)
@@ -2680,8 +2696,7 @@ def _do_fixlike(
         if held and w.claims.held == held:
             w.claims.stop_heartbeat()
             w.claims.release()
-        for key in charged:
-            w.counters.write(key, max(0, w.counters.read(key) - 1))
+        _refund(w, charged)
         return None
 
     current_labels = getattr(p, "labels", ())
@@ -2721,8 +2736,7 @@ def _do_fixlike(
     if label == "bump" and getattr(c, "bump_integration_failure", False):
         batch = w.gh.bump_repair_requested(pr, head)
         if not batch:
-            for key in charged:
-                w.counters.write(key, max(0, w.counters.read(key) - 1))
+            _refund(w, charged)
             return None
     # Prefer the selected PR's live labels; incomplete optional reads retain survey policy.
     policy = scope_policy(current_labels, p.head_ref, bump=label == "bump" or getattr(p, "automatic_bump", False))
@@ -2929,8 +2943,7 @@ def _do_fixlike(
         except BuildCacheUnavailable:
             # Unlike a transcript-derived provider failure, we know the agent never started.
             # A persistent cache outage must not exhaust the bounded provider-refund allowance.
-            for key in charged:
-                w.counters.write(key, max(0, w.counters.read(key) - 1))
+            _refund(w, charged)
             raise
         finally:
             # git-safe-push records each push of this session under its scope; whatever it pushed
@@ -3201,9 +3214,13 @@ def _close_owned_pr(w, sv, c, *, explicit, detail, comment, stage="fix", still_d
 
 
 def _charge(w, c, stage: str, limits: dict[str, int | None]) -> bool:
-    if charge_attempts(w.counters, limits):
-        return True
-    log(f"  {stage} #{c.pr}: another worker spent this attempt budget since the survey; skipping")
+    try:
+        if charge_attempts(w.counters, limits):
+            return True
+        why = "another worker spent this attempt budget since the survey"
+    except AttemptsUnavailable as error:
+        why = str(error)
+    log(f"  {stage} #{c.pr}: {why}; skipping")
     return False
 
 

@@ -4,6 +4,8 @@
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import contextlib
+import errno
 import importlib
 import os
 import stat
@@ -705,6 +707,151 @@ class SharedAttemptsTests(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in self.shared.iterdir()), ["github"])
         for directory in (self.shared / "github", self.shared / "github" / "fork", fork):
             self.assertEqual(directory.stat().st_mode, self.shared.stat().st_mode)
+
+    def unreadable(self, name, *, after=0):
+        """Every read of the counter `name` past the first `after` fails with an I/O error."""
+        real, reads = Path.read_text, []
+
+        def read_text(path, *args, **kwargs):
+            if path.name == name:
+                reads.append(path)
+                if len(reads) > after:
+                    raise OSError(errno.EIO, "input/output error")
+            return real(path, *args, **kwargs)
+
+        return patch.object(Path, "read_text", read_text)
+
+    def test_an_unreadable_counter_defers_the_attempt(self):
+        per_head, per_pr = "ci-7-" + HEAD[:12], "ci-pr-7"
+        limits = {per_head: survey_mod.MAX_CI_ATTEMPTS, per_pr: survey_mod.MAX_CI_PR_ATTEMPTS}
+        spent = str(survey_mod.MAX_CI_PR_ATTEMPTS).encode()
+        candidate = SimpleNamespace(pr=7, head=HEAD)
+        sv = SimpleNamespace(open_prs=[])
+        self.shared.mkdir()
+
+        def files():
+            return {path.name: path.read_bytes() for path in self.shared.iterdir()}
+
+        # A new head of a PR whose lifetime budget is spent; the second read under the lock fails, or
+        # finds something that is no count.
+        for content in (spent, b"", b"five", b"\xff", "\u00b2".encode()):
+            (self.shared / per_pr).write_bytes(content)
+            failure = self.unreadable(per_pr) if content == spent else contextlib.nullcontext()
+            worker = SimpleNamespace(counters=self.counters("first"), cfg=None)
+            with failure, patch.object(work_units, "_do_fixlike", return_value=0) as launched:
+                with self.assertRaises(survey_mod.AttemptsUnavailable):
+                    worker.counters.charge(limits)
+                self.assertIsNone(work_units.do_fix_ci(worker, sv, candidate, None, False))
+                self.assertIsNone(
+                    work_units._run_github_stage("fix-ci", work_units.do_fix_ci, worker, sv, candidate, None, False)
+                )
+                with self.assertRaises(survey_mod.AttemptsUnavailable):
+                    worker.counters.incr(per_pr)
+            launched.assert_not_called()
+            self.assertEqual(files(), {per_pr: content})
+
+        # A missing counter is still an unspent budget.
+        (self.shared / per_pr).unlink()
+        self.assertTrue(self.counters("first").charge(limits))
+        self.assertEqual(files(), {per_head: b"1", per_pr: b"1"})
+
+        # A worker's own counters read as before.
+        private = self.counters("private", shared=False)
+        (self.root / "private").mkdir()
+        (self.root / "private" / per_pr).write_text("five")
+        self.assertTrue(private.charge(limits))
+        self.assertEqual(private.read(per_pr), 1)
+
+    def test_a_survey_holds_back_a_pr_whose_attempts_cannot_be_counted(self):
+        self.shared.mkdir()
+        meta = SimpleNamespace(data={"head_sha": HEAD, "states": {"rubric": "blocking"}}, provenance="fresh")
+        rs = SimpleNamespace(
+            gh_meta=lambda *_args, **_kwargs: meta,
+            ledger_blocking=lambda *_args: True,
+            newest_contest_reply=lambda *_args, **_kwargs: None,
+        )
+        red = replace(healthy(), build_success=False, build_failed=True)
+        partial = {"compact": [{"pr": {"number": 7}, "review": {}}], "cached_only": True}
+        for stage, name, pr, facts in (
+            ("fix", FIX, replace(healthy(), labels=("awaiting-author",)), {}),
+            ("fix", FIX, replace(healthy(), labels=("awaiting-author",)), partial),
+            ("fix-ci", "ci-7-" + HEAD[:12], red, {}),
+            ("fix-ci", "ci-pr-7", red, {}),
+            ("bump", "bump-pr-7", replace(red, head_ref=survey_mod.BUMP_HEAD_PREFIX + "x"), {}),
+            ("lint-repair", "lint-repair-pr-7", replace(red, head_ref=survey_mod.LINT_REPAIR_HEAD_PREFIX + "x"), {}),
+        ):
+            with self.subTest(counter=name, partial=bool(facts)):
+
+                def classify(pr=pr, stage=stage, facts=facts):
+                    sv = survey_mod.Survey(worker_id="test", me_login="me", open_prs=[pr])
+                    survey_mod.classify_survey(
+                        None, None, rs, self.counters("surveyor"), sv, enabled={stage}, pending=set(), **facts
+                    )
+                    return sv.kind(stage)
+
+                self.assertEqual([c.pr for c in classify().actionable], [7])
+                (self.shared / name).write_text("garbage")
+                kind = classify()
+                self.assertEqual((kind.actionable, [c.pr for c in kind.suppressed]), ([], [7]))
+                self.assertIn(f"{name} is malformed", kind.suppressed[0].reason)
+                (self.shared / name).unlink()
+
+    def test_a_refund_leaves_an_unreadable_counter_charged(self):
+        keys = ("ci-7-" + HEAD[:12], "ci-pr-7")
+        candidate = SimpleNamespace(pr=7, head=HEAD, foreign_repair_base="")
+        pr = SimpleNamespace(number=7, head_ref="feature", head_owner="me", head_repo="TauCeti")
+        sv = SimpleNamespace(open_prs=[pr])
+        counters = self.counters("first")
+
+        # Losing the claim still only declines the candidate, and refunds the counter that can be read.
+        self.assertTrue(counters.charge(dict.fromkeys(keys)))
+        claims = SimpleNamespace(begin_branch_work=lambda *_args: False)
+        worker = SimpleNamespace(counters=counters, claims=claims, cfg=None)
+        with self.unreadable(keys[0]):
+            self.assertIsNone(
+                work_units._do_fixlike(
+                    worker, sv, candidate, None, False, prompt_file="fix-ci.md", label="fix-ci", charged=keys
+                )
+            )
+        self.assertEqual([counters.read(key) for key in keys], [1, 0])
+
+        # A GitHub pause is still raised as one.
+        def interrupted(*_args):
+            self.assertTrue(counters.charge(dict.fromkeys(keys)))
+            raise GitHubUnavailable("paused")
+
+        with (
+            # The stage's two checkpoints and its charge read the counter; the refund cannot.
+            self.unreadable(keys[0], after=3),
+            patch.dict(os.environ, {"TAUCETI_GITHUB_SHARED_DIR": str(self.root / "github")}),
+            self.assertRaises(GitHubUnavailable),
+        ):
+            work_units._run_github_stage("fix-ci", interrupted, worker, None, candidate, None, False)
+        self.assertEqual([counters.read(key) for key in keys], [2, 0])
+
+        # A refund allowance that cannot be counted grants no refund.
+        (self.shared / "infra-fix-ci-7").write_text("garbage")
+        agents._LAST_AGENT_FAILURE = "provider returned 529"
+        self.assertIsNone(work_units._refund_infra_failure(worker, candidate, "fix-ci", keys))
+        self.assertEqual([counters.read(key) for key in keys], [2, 0])
+        self.assertEqual((self.shared / "infra-fix-ci-7").read_text(), "garbage")
+
+    def test_an_unreadable_completed_count_is_kept_and_closes_nothing(self):
+        first = self.counters("first")
+        candidate = SimpleNamespace(pr=7, head=HEAD, foreign_repair_base="")
+        for _ in range(survey_mod.MAX_FIX_ATTEMPTS - 1):
+            self.run_fix_stage(first, candidate)
+        done = self.shared / (survey_mod.COMPLETED_PREFIX + FIX)
+        with self.unreadable(done.name):
+            self.assertEqual(self.run_fix_stage(first, candidate), 0)
+            self.assertEqual(survey_mod.completed_attempts(first, FIX), 0)
+            claims = SimpleNamespace(begin_branch_work=Mock(return_value=True))
+            closer = SimpleNamespace(counters=first, claims=claims)
+            sv = SimpleNamespace(open_prs=[], owns=lambda _pr: True)
+            self.assertIsNone(work_units._close_spent_pr(closer, sv, candidate))
+            claims.begin_branch_work.assert_not_called()
+        self.assertEqual(done.read_text(), str(survey_mod.MAX_FIX_ATTEMPTS - 1))
+        self.assertEqual(first.read(FIX), survey_mod.MAX_FIX_ATTEMPTS)
 
     def test_the_outage_refund_allowance_is_shared(self):
         first, second = self.counters("first"), self.counters("second")
