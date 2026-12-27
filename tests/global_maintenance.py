@@ -769,7 +769,8 @@ class GlobalMaintenance(unittest.TestCase):
 
     def test_a_branch_scope_keeps_reviews_but_limits_automatic_closure_to_matching_branches(self):
         survey_mod = importlib.import_module("tauceti_worker.survey")
-        from tauceti_worker.constants import MAX_REVIEW_ERRORS
+        from tauceti_worker import peer_claims
+        from tauceti_worker.constants import MAX_FIX_ROUNDS_WITHOUT_APPROVAL, MAX_REVIEW_ERRORS
 
         shared = tempfile.TemporaryDirectory()
         self.addCleanup(shared.cleanup)
@@ -794,6 +795,8 @@ class GlobalMaintenance(unittest.TestCase):
                         self.counter_values["review-err-10"] = MAX_REVIEW_ERRORS
                         self.counter_values.pop(survey_mod.review_cap_close_key(10), None)
                         self.w.rs.ledger_clean_head = lambda pr: ""
+                        for n in range(MAX_FIX_ROUNDS_WITHOUT_APPROVAL):
+                            peer_claims.note_fixed_head(work._claim_scope(self.w), 10, f"{n:040x}")
 
                         def closed(argv, live=live, **kwargs):
                             live["state"] = "CLOSED"
