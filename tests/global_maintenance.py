@@ -1319,6 +1319,12 @@ class GlobalMaintenance(unittest.TestCase):
             # No evidence either way: the head is left open this time, not declined for good.
             "history unreadable": ("unreadable", False),
             "history without a completed row": ([{"state": "pending", "description": ""}], False),
+            # A re-run that started between the newest-status read and the history read is still running.
+            "a re-run just started": ([{"state": "pending", "description": "re-running"}, newest], False),
+            "a re-run just started after an infrastructure failure": (
+                [{"state": "pending", "description": "re-running"}, newest, {"state": "failure", "description": infra}],
+                True,
+            ),
         }
         for name, (history, declined) in cases.items():
             with self.subTest(name):

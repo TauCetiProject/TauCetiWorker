@@ -3441,7 +3441,8 @@ def _same_ci_failure(w, c) -> bool:
 
     Every completed `build` row posted on that head must carry that verdict, not only the newest: a
     run that failed for infrastructure, or with another verdict, before a retry reproduced it is not
-    the same failure surviving the attempt.
+    the same failure surviving the attempt. The newest row of that history must itself be such a
+    failure: a re-run that started after the first status read shows there as pending.
 
     A different failure, including one CI describes as infrastructure or as a build that never ran,
     is not evidence that the PR cannot be repaired: the head is declined for closure for good, and the
@@ -3450,17 +3451,18 @@ def _same_ci_failure(w, c) -> bool:
     row = _ci_failure_row(w, c.head)
     found = ci_failure_signature(row.get("state"), row.get("description"))
     if expected and found == expected:
-        history = _ci_failure_history(w, c.head)
-        completed = [run for run in history or () if str(run.get("state", "")).lower() != "pending"]
+        history = _ci_failure_history(w, c.head) or []
+        completed = [run for run in history if str(run.get("state", "")).lower() != "pending"]
         other = next(
             (run for run in completed if ci_failure_signature(run.get("state"), run.get("description")) != expected),
             None,
         )
-        if other is None and completed:
+        if other is None and completed and history[0] is completed[0]:
             return True
         if other is None:
-            # Unreadable, or not yet showing the newest status: no evidence either way.
-            log(f"fix-ci #{c.pr}: build status history of {c.head[:12]} unreadable; leaving the PR open")
+            # Unreadable, or a re-run started since the read above: no evidence either way.
+            why = "newest build is still running" if history else "build status history is unreadable"
+            log(f"fix-ci #{c.pr}: {c.head[:12]}'s {why}; leaving the PR open")
             return False
         log(
             f"fix-ci #{c.pr}: an earlier build on {c.head[:12]} ended {other.get('state')!r} with "
