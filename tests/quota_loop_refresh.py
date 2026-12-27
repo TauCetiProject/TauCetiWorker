@@ -602,14 +602,17 @@ cx._codex_credentials_store = lambda: None
 cx._codex_creds = lambda: {"tokens": {"access_token": "token", "account_id": "acct"}}
 cx_fetches = []
 saved_http, saved_mirror = tc.quota._http_get_json, tc.quota.mirror_creds
+saved_current = tc.quota.codex_mirror_current
 try:
     tc.quota.mirror_creds = lambda _cfg: None
-    cx.cfg = None
+    tc.quota.codex_mirror_current = lambda _home, **_k: True  # independent of the runner's own CODEX_HOME
+    cx.cfg = SimpleNamespace(home=cx.cache_dir)
     tc.quota._http_get_json = lambda *_a, **_k: cx_fetches.append("fetch") or (429, {}, 1200)
     cx_first = cx.codex(refresh=True)
     cx_second = cx.codex(refresh=True)
 finally:
     tc.quota._http_get_json, tc.quota.mirror_creds = saved_http, saved_mirror
+    tc.quota.codex_mirror_current = saved_current
 codex_cooldown_ok = (
     cx_fetches == ["fetch"]
     and cx_first.rate_limited

@@ -121,7 +121,7 @@ from .github import GitHub, GitHubError, can_push, claims_repo, ensure_fork, gh_
 from .github_state import enabled as github_state_enabled
 from .intentions import avoid_list
 from .paths import CLAIM_SH, HERE
-from .quota import Quota, mirror_creds
+from .quota import Quota, mirror_creds, require_codex_mirror
 from .review_diagnostics import (
     clear_review_failure,
     public_review_failure,
@@ -2062,6 +2062,8 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
                 f"the worker's PATH and the loop resumes on its own."
             )
             raise NoProgress(f"{stage}: `{binname}` not on PATH — agent '{opts.work_model}' can't run on the host")
+    # An isolated Codex copy must still match the login it was copied from (see require_codex_mirror).
+    require_codex_mirror(opts.work_model, getattr(w, "cfg", None))
     # Re-check --account here, immediately before the first thing that can spend: the entitlement probe
     # below already talks to the provider under this credential. run_round re-mirrors the operator's
     # credentials at the top of every round, so a rotation since preflight is visible by now.
@@ -2343,6 +2345,7 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
             if review_app.routes(repository, pr):
                 app_env = review_app.engine_overrides()
                 log(f"  review #{pr}: publishing as {app_env[review_app.LOGIN_ENV]}")
+            require_codex_mirror(reviewers, w.cfg)  # local; before taking a forge lease for nothing
             forge = _native_forge()
             ticket, why = forge_lease_backoff.admit(forge) if forge else (None, "")
             if why:

@@ -1736,7 +1736,7 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
     if problem := claude_usage_configuration_problem(Config.resolve(wid), check_identity=False):
         raise Die(problem)
     if wid != "default" or getattr(args, "isolate_home", False):
-        isolate_home(wid)
+        isolate_home(wid, agent=agent)
     cfg = Config.resolve(wid)
     if problem := claude_usage_configuration_problem(cfg, check_identity=False):
         raise Die(problem)

@@ -1236,6 +1236,18 @@ Bubble rounds copy that shared Claude credential into a private transient
 directory without modifying the Keychain. See [the sandbox notes](sandbox.md)
 for that handoff.
 
+The Codex copy is taken once, from the `$CODEX_HOME` (default `~/.codex`) the
+worker id first started with, and afterwards follows that directory's refreshes
+and account switches. A later start of the same id from a different `$CODEX_HOME`
+under the same OS account stops, for `--agent auto` and `--agent codex`, rather
+than run on the earlier login; other agents start as before. Start with the
+original `$CODEX_HOME`, use a new id, or delete `auth.json` and
+`.tauceti-creds-source` from the worker's private `.codex` directory to re-seed
+it, which keeps the worker's other data. While the source directory has no usable
+login (after `codex logout`, say), the worker keeps its copy but does not choose,
+certify with `--account`, or launch Codex on it; signing in there again resumes
+it. Agents already running are not interrupted.
+
 What an isolated worker inherits is the credential, not your configuration. Its
 `.claude` directory gets a `settings.json` of its own, no `CLAUDE.md`, and only
 the one `pi` skill the worker itself dispatches through, so a round behaves the
