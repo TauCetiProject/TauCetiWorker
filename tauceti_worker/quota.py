@@ -2473,11 +2473,19 @@ class Quota:
         return self._fingerprint(self._codex_account_id(auth) or tok.get("access_token"))
 
     def claude_account_fingerprint(self) -> str | None:
-        """Stable, non-secret cache identity for the Claude account currently used by this worker."""
-        oauth, _ = self._claude_creds()
-        if not oauth:
+        """Non-secret cache identity for the Claude login this worker's agents spend under, or None when
+        no login can be read or the round bills the API. A login that names no account is identified by its
+        access token, so renewing the token also drops the cache entry; the file's path would survive a
+        change of account. $CLAUDE_CODE_OAUTH_TOKEN is included because host agents prefer it to the file."""
+        from .claude_api import api_mode
+
+        oauth, _ = self._claude_agent_creds()
+        if api_mode() or not oauth:
             return None
-        return self._fingerprint(self._claude_account_key(oauth) or oauth.get("accessToken"))
+        account = self._claude_account_key(oauth)
+        if not account.startswith("account:"):
+            account = oauth.get("accessToken")
+        return self._fingerprint(account, os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip())
 
     def codex(self, *, refresh: bool = False, renew: bool = False) -> Provider:
         """Read the Codex usage endpoint and report whether codex may run. `renew` is the same per-caller
@@ -2784,6 +2792,10 @@ class Quota:
         usage = claude_usage_credentials()
         if usage is not None:
             return _as_dict(_as_dict(_read_json_file(usage)).get("claudeAiOauth")) or None, False
+        return self._claude_agent_creds()
+
+    def _claude_agent_creds(self) -> tuple[dict | None, bool]:
+        """The login the agents launch with, whatever usage login the pacer reads; see _claude_creds."""
         if sys.platform == "darwin":
             kc = _claude_keychain_creds()
             if kc and kc.get("claudeAiOauth"):

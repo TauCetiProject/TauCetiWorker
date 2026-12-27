@@ -5,6 +5,7 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -225,6 +226,35 @@ with tempfile.TemporaryDirectory() as td:
     credentials = cfg.home / ".claude" / ".credentials.json"
     credentials.write_text(json.dumps({"claudeAiOauth": {"accessToken": "tok-2", "accountUuid": "acct-claude-2"}}))
     check("another account tries Opus 5.6", next_model(), OPUS_56)
+
+    # An API-billed round spends under its key, so this host's login says nothing about its models.
+    credentials.write_text(json.dumps({"claudeAiOauth": {"accessToken": "secret-tok", "accountUuid": "acct-claude-1"}}))
+    with patch.dict(os.environ, {"TAUCETI_CLAUDE_BILLING": "api"}):
+        check("an API-billed round ignores the login's choice", next_model(), OPUS_56)
+        cache.unlink()
+        reject()
+        check("an API-billed refusal is not recorded for the login", cache.exists(), False)
+    check("the login still tries Opus 5.6", next_model(), OPUS_56)
+
+    # A login that names no account: only the token tells it from another one in the same file.
+    credentials.write_text(json.dumps({"claudeAiOauth": {"accessToken": "tok-a", "refreshToken": "ref-a"}}))
+    reject()
+    check("a login that names no account is cached", next_model(), SONNET_56)
+    check("the cache holds no token", "tok-a" in cache.read_text(), False)
+    with patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": "setup-tok"}):
+        check("an agent token from another account tries Opus 5.6", next_model(), OPUS_56)
+    credentials.write_text(json.dumps({"claudeAiOauth": {"accessToken": "tok-b", "refreshToken": "ref-b"}}))
+    check("another login that names no account tries Opus 5.6", next_model(), OPUS_56)
+
+    # A separate usage login only measures quota: the agents' own login decides.
+    usage = Path(td) / "usage.json"
+    usage.write_text(json.dumps({"claudeAiOauth": {"accessToken": "usage-tok"}}))
+    with patch.dict(os.environ, {"TAUCETI_CLAUDE_USAGE_CREDENTIALS": str(usage)}):
+        reject()
+        check("with a usage login the choice is cached", next_model(), SONNET_56)
+        credentials.write_text(json.dumps({"claudeAiOauth": {"accessToken": "tok-c", "refreshToken": "ref-c"}}))
+        check("with a usage login another agent login tries Opus 5.6", next_model(), OPUS_56)
+
     credentials.unlink()
     cache.unlink()
     reject()
