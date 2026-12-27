@@ -381,6 +381,33 @@ class Sources(Fixture):
         memory.write_text("{")
         self.assertEqual(self.states(Forge(older=[pull()]), memory=memory)[0], "done")
 
+    def test_a_kept_landing_whose_pull_request_is_reopened_is_a_landing_no_more(self):
+        closed = pull(state="CLOSED")
+        opened, inflight = ("open", "", ["Alg.1"]), ("inflight", "", [])
+        self.assess(("confirms", ["10"], R3))
+        for rows, expected in (
+            ({"opened": [pull(state="OPEN", partial=True)]}, inflight),
+            ({"opened": [pull(state="OPEN")]}, inflight),
+            # Its description names another item now.
+            ({"opened": [pull(state="OPEN", slug="Elsewhere.1")]}, opened),
+            # The landed listing, or the item's own search, is from before it was reopened.
+            ({"opened": [pull(state="OPEN", partial=True)], "recent": [closed]}, inflight),
+            ({"opened": [pull(state="OPEN", partial=True)], "older": [closed]}, inflight),
+        ):
+            for listed in (goal(), V2):
+                with self.subTest(rows=rows, v2=listed == V2):
+                    memory = self.tmp / gs.LANDINGS_FILE
+                    memory.unlink(missing_ok=True)
+                    landed = Forge([closed], proves=[10])
+                    self.assertEqual(self.states(landed, listed=listed, memory=memory), ("done", "", ["Alg.2"]))
+                    self.assertEqual(len(json.loads(memory.read_text())["rows"]), 1)
+                    reopened = Forge(**rows, proves=[10])
+                    self.assertEqual(self.states(reopened, listed=listed, memory=memory), expected)
+                    self.assertEqual(json.loads(memory.read_text())["rows"], [])
+        # A merge cannot be undone, so a merged row is the later one.
+        merged = Forge([pull()], opened=[pull(state="OPEN")])
+        self.assertEqual(self.states(merged, memory=memory), ("done", "", ["Alg.2"]))
+
     def test_an_old_landing_is_searched_for_where_it_could_unlock_something(self):
         memory = self.tmp / gs.LANDINGS_FILE
         forge = Forge(older=[pull(fp=None)])

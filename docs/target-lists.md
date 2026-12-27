@@ -296,7 +296,9 @@ prerequisite of an open item, the least recently searched first and none twice a
 In a `v2` file a landing alone unlocks nothing, so that last group is not searched.
 Verified landings are kept in `goal-landings.json` in the worker's state directory;
 one not seen for seven days is searched for again and dropped if it is not found, and
-each counts only in a round that reads the repository that showed it.
+each counts only in a round that reads the repository that showed it. One whose pull
+request is listed as open again is dropped at once, and that pull request counts as any
+other open one does.
 
 ## Selection
 

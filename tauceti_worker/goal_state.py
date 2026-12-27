@@ -261,6 +261,7 @@ class View:
             self.inputs.revisions, self.landings = found.positions, found.landings
         self.memory = LandingMemory(memory, self.now)
         self.facts: dict[Source, dict] = {}
+        self.open: set[Source] = set()  # pull requests this round's open listings show
         self.unproven: set[Source] = set()  # landings this round found no queue proof for
         self.unsettled: set[Key] = set()  # sections whose landing's queue proof could not be read
         self.sources: list = []
@@ -286,7 +287,8 @@ class View:
         for row in rows:
             row = {**row, "state": row.get("state") or "MERGED", "body": row.get("body") or ""}
             pull = (name, row.get("number"))
-            if row["state"] == "OPEN":
+            # A closed row for a pull request listed as open may be from before it was reopened.
+            if row["state"] == "OPEN" or (row["state"] == "CLOSED" and pull in self.open):
                 continue
             if not self._bears(name, row):  # its description may have been edited since it was kept
                 self.memory.rows.pop(pull, None)
@@ -320,7 +322,10 @@ class View:
                 raise SourceUnavailable("open pull requests are unavailable for the target list")
             opened = []
             for row in rows:
-                body = row.get("body") or ""
+                pull, body = (name, row["number"]), row.get("body") or ""
+                self.open.add(pull)
+                self.memory.rows.pop(pull, None)  # reopened since, whatever its markers say now
+                self.facts.pop(pull, None)
                 if any(key in self.items for key, _ in _markers(body)):
                     opened.append({**row, "state": "OPEN", "body": body, "verified": False, "source": name})
             recent = source.merged_prs(f"{MERGED_SEARCH} base:{content_base()} sort:updated-desc", limit=MERGED_LIMIT)
