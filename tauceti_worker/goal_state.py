@@ -281,9 +281,8 @@ class View:
             for key, marker in _markers(row.get("body") or "")
         )
 
-    def _add_landed(self, rows: Iterable[dict], source) -> list[dict]:
+    def _add_landed(self, rows: Iterable[dict], source) -> None:
         name = _source_name(source)
-        found = []
         for row in rows:
             row = {**row, "state": row.get("state") or "MERGED", "body": row.get("body") or ""}
             pull = (name, row.get("number"))
@@ -302,12 +301,10 @@ class View:
                     fact = {**fact, "source": name}
                     self.memory.keep(fact)
                     self.facts[pull] = fact
-                    found.append(fact)
                 else:
                     self.unproven.add(pull)
                     if _unreadable(source):
                         self.unsettled |= {k for k, m in _markers(row["body"]) if m.get("partial") is not True}
-        return found
 
     def observe(self, sources: Iterable) -> None:
         """The open pull requests of each source, its recent landings, the landings earlier rounds
@@ -388,13 +385,13 @@ class View:
         }
 
     def _search(self, item: TargetItem) -> None:
+        """Search each source for the item's own landings, and past a listing that may be cut short
+        even when it shows one: that landing may be rejected, and an older one confirmed."""
         for source in self.sources:
             query = _item_search(item)
-            found = self._add_landed(source.merged_prs(query, limit=30), source)
+            self._add_landed(source.merged_prs(query, limit=30), source)
             beyond = getattr(source, "merged_beyond_listing", None)
-            if beyond is not None and not any(
-                (item.area, item.slug) == k for f in found for k, _ in _markers(f["body"])
-            ):
+            if beyond is not None:
                 self._add_landed(beyond(query, limit=30), source)
         names = [_source_name(source) for source in self.sources if not _unreadable(source)]
         self.memory.record_search(item, names)

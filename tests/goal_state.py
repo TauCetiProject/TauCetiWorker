@@ -402,16 +402,22 @@ class Sources(Fixture):
         self.assertIn("is inflight by marker:10", view.settle(view.targets().find("Alg.1")))
         self.assertEqual(forge.reads, ["open", "recent", "search Alg.1"])
 
-    def github(self, *failing, rows=(), proves=()):
-        """The GitHub history of a round that discovers only Forgejo, whose named reads fail."""
+    def github(self, *failing, rows=(), older=(), proves=()):
+        """The GitHub history of a round that discovers only Forgejo, whose named reads fail: `rows` is
+        its listing, `older` what only an item's own search reaches."""
 
         def reads(name, value):
             return Mock(side_effect=GitHubError("HTTP 401") if name in failing else lambda *a, **k: value(*a))
 
+        def marked(*, limit, search=""):
+            if "listing" in failing or (search and "search" in failing):
+                raise GitHubError("HTTP 401")
+            return list(older if search else rows)
+
         return t.GitHubMarkerReads(
             SimpleNamespace(
                 repo="TauCetiProject/TauCeti",
-                target_marker_prs=reads("listing", lambda: list(rows)),
+                target_marker_prs=marked,
                 target_queue_landed=reads("proof", lambda number, _branch: number in proves),
                 target_queue_landing=reads("proof", lambda n, _branch: {"revision": R2} if n in proves else None),
             )
@@ -461,6 +467,35 @@ class Sources(Fixture):
                     # What the round would make of the landing if GitHub showed it.
                     seen = self.states(native, self.github(rows=[pull()]), listed=listed)
                     self.assertEqual(seen[2] == ["Alg.1"], expected == opened)
+
+    def test_a_rejected_landing_in_a_full_listing_does_not_hide_the_older_confirmed_one(self):
+        native = Forge(url="https://forge.invalid/org/lib")
+        self.landed = {(GITHUB, 10): R1, (GITHUB, 20): R2}
+        self.assess(("rejects", ["20"], R3), ("confirms", ["10"], R3))
+        full = [pull(20), *(pull(500 + n, slug=f"Other.{n}") for n in range(t.MERGED_LIMIT - 1))]
+        done = ("done", "", ["Alg.2"])
+
+        def found():
+            return self.github(rows=full, older=[pull(20), pull(10)])
+
+        for listed in (goal(), V2):
+            with self.subTest(v2=listed == V2):
+                memory, now = self.tmp / f"{len(listed)}.json", gs.time.time()
+                self.assertEqual(self.states(native, found(), listed=listed, memory=memory, now=now), done)
+                # A week later the search that finds it again is that same one.
+                week = now + gs.REVALIDATE_S
+                self.assertEqual(self.states(native, found(), listed=listed, memory=memory, now=week), done)
+                # The landings of an item nothing needs are searched for when it is about to be assigned.
+                alone = "".join(line for line in listed.splitlines(True) if "`Alg.2`" not in line)
+                view = self.view(native, found(), listed=alone)
+                item = view.targets().find("Alg.1")
+                self.assertEqual((item.status, item.note), ("open", "reopened"))
+                self.assertIn("is done by", view.settle(item))
+                # When that search fails the landing is unseen; when it finds nothing the section is open.
+                broken = self.github("search", rows=full)
+                self.assertEqual(self.states(native, broken, listed=listed), ("inflight", "unseen", []))
+                absent = self.github(rows=full, older=[pull(20)])
+                self.assertEqual(self.states(native, absent, listed=listed), ("open", "reopened", ["Alg.1"]))
 
     def test_a_queue_landing_whose_proof_cannot_be_read_is_not_offered(self):
         native = Forge(url="https://forge.invalid/org/lib")
