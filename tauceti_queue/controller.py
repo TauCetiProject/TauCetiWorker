@@ -200,6 +200,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # admission waits for `build`. A `self-tested` head is admitted without one. Off by default.
     "forgejo_admission_requires_build": False,
     "insertion_age_window": 16,
+    # Opt in to resolving direct main conflicts through the ordinary batch rebase protocol.
+    "repair_insertion_conflicts": False,
     "open_batch_limit": 2,
     # Freeze oldest unsealed batches at this size until two active batches are sealed in total.
     # Zero disables successor sealing. Head creation never waits for this threshold.
@@ -5361,6 +5363,14 @@ class Controller:
             target: dict[str, Any] | None = None
             eligible: list[dict[str, Any]] = []
             for batch in batches:
+                # An insertion repair starts on the PR's fork point. Don't append other inputs
+                # to that old tree, even before a worker claims the task or after a restart.
+                if (
+                    batch["version"] == 1
+                    and batch["base"] != self._canonical
+                    and self.store.row("inputs", {"batch_id": batch["id"], "last_probe": "insertion-repair"})
+                ):
+                    continue
                 if any(c["operation"] in BATCH_TASK_OPERATIONS for c in self._active_claims(batch["id"])):
                     # A `prepare` task, or the batch's rebase onto `main`, holds this batch: insertion goes
                     # on to the next open batch (created on the canonical commit when the limit allows).
@@ -5472,6 +5482,44 @@ class Controller:
             self._clear_admission_state(batch["id"])
         self._cancel_superseded_runs(batch["id"], now, reason=f"batch removed ({reason})")
 
+    def _can_repair_insertion(self, row, batch) -> bool:
+        return (
+            self.setting("repair_insertion_conflicts")
+            and self.setting("repair_concurrency") > 0
+            and batch["version"] == 0
+            and batch["tip"] == batch["base"] == self._canonical
+            and batch["lane"] != LANE_CONTROL
+            and batch["urgent"] != URGENT_EMERGENCY
+            and row["urgent"] != URGENT_EMERGENCY
+            and not row["no_repair"]
+            and not self._control_input(row)
+            and not isinstance(row["number"], SourceNumber)
+            and not self.native_source
+            and not self._members(batch["id"])
+        )
+
+    def _insertion_repair(self, member, canonical, chain_id, grants):
+        """Give the worker a real one-commit chain, never a tree with conflict markers.
+
+        Squashing on the unique merge base preserves the approved tree. Require its replay to
+        reproduce the conflict so the task identifies the exact commit the worker will see.
+        The caller owns the temporary ref throughout and rechecks eligibility under the lock.
+        """
+        bases = chain.git(self.clone, "merge-base", "--all", canonical, member.head_sha).splitlines()
+        if len(bases) != 1:
+            return None
+        base = bases[0]
+        seed = chain.build(self.clone, base, [member], chain_id=chain_id)
+        if seed.status != chain.CLEAN or seed.commits[0].empty:
+            return None
+        gaps, unavailable, supported = self._replay_preflight(base, base, seed, grants)
+        if gaps or unavailable or not supported:
+            return None
+        replay = chain.replay(self.clone, base, seed.tip, canonical, chain_id=chain_id)
+        if replay.status != chain.CONFLICT:
+            return None
+        return seed, replay
+
     def _probe(self, row: dict[str, Any], batch: dict[str, Any], now: float) -> bool:
         """Reserve the input, claim the open batch, replay the squash onto its tip; commit or roll back.
 
@@ -5509,19 +5557,23 @@ class Controller:
         held: str | None = None
         grants = self._batch_grants(batch, row)
         canonical = self._canonical
+        allow_repair = self._can_repair_insertion(row, batch)
+        repair = None
         inherited: set[tuple[str, str]] = set()
         try:
             with self._lock.unlocked():
                 if not self._fetch_head(row["number"], row["head_sha"]):
                     raise chain.ChainError(f"accepted head {row['head_sha']} is not available")
                 result = chain.build(self.clone, batch["tip"], [member], chain_id=chain_id)
+                if allow_repair and result.status == chain.CONFLICT:
+                    repair = self._insertion_repair(member, canonical, chain_id, grants)
                 gaps, scan_unavailable, scope_supported = self._replay_preflight(
                     batch["base"], batch["tip"], result, grants
                 )
                 if gaps:
                     inherited = self._inherited_gaps(canonical, row["head_sha"], gaps, tip=result.tip) or set()
                 check = getattr(self.admission, "insertion_check", None)
-                if result.status == chain.CLEAN and callable(check):
+                if (result.status == chain.CLEAN or repair is not None) and callable(check):
                     held = check(row["number"], row["head_sha"])
                     held = held if isinstance(held, str) else None  # a reason, or nothing to hold
         except chain.ChainError as error:
@@ -5584,6 +5636,7 @@ class Controller:
             or current["state"] != BATCH_OPEN
             or current["sealed"]
             or prepared
+            or (repair is not None and self._canonical != canonical)
         ):
             # The batch moved while the probe ran without the lock (an adoption, a removal), or a
             # `prepare` task claimed it: the input waits for the next pass.
@@ -5593,6 +5646,11 @@ class Controller:
                 )
                 self._release_claim(claim, "batch-moved", now)
             return False
+        if repair is not None:
+            if self._can_repair_insertion(row, current):
+                result = repair[0]
+            else:
+                repair = None  # opted out or disabled during the probe; ordinary conflict handling
         if result.status != chain.CLEAN:
             conflict = result.conflict
             paths = list(conflict.conflict_paths) if conflict else []
@@ -5839,13 +5897,34 @@ class Controller:
             urgent = (
                 batch["urgent"] if batch["urgent"] == URGENT_EMERGENCY else max(batch["urgent"], min(row["urgent"], 1))
             )
-            self.store.update("batches", {"id": batch["id"]}, version=version, tip=result.tip, urgent=urgent)
+            base = result.base if repair else batch["base"]
+            self.store.update("batches", {"id": batch["id"]}, version=version, base=base, tip=result.tip, urgent=urgent)
             self._record_tip(batch["id"], version, result.tip, now)
             self.store.update(
-                "inputs", {"id": row["id"]}, state=INPUT_INSERTED, batch_id=batch["id"], last_probe="inserted"
+                "inputs",
+                {"id": row["id"]},
+                state=INPUT_INSERTED,
+                batch_id=batch["id"],
+                last_probe="insertion-repair" if repair else "inserted",
             )
             self._retain(self.batch_ref(batch["id"], version), result.tip)
             self._release_claim(claim, "inserted", now)
+            if repair is not None:
+                assert canonical is not None
+                seeded = self.store.row("batches", {"id": batch["id"]})
+                assert seeded is not None
+                task_id = self._create_task(
+                    seeded, TASK_REBASE_CONFLICT, canonical, self._conflict_diagnostics(repair[1], canonical), now
+                )
+                self.store.journal(
+                    now,
+                    "insertion-repair",
+                    batch["id"],
+                    number=row["number"],
+                    base=base,
+                    onto=canonical,
+                    task_id=task_id,
+                )
             if self.setting("publication_enabled") and self.setting("membership_label"):
                 self._enqueue(
                     "labels",

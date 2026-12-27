@@ -205,6 +205,16 @@ them. The urgent lane still inserts into the first unsealed batch; it cannot ext
 A sealed successor does not consume unsealed capacity. Its membership remains closed after its
 preparation finishes, including after a controller restart or disabling new successor sealing.
 
+With `repair_insertion_conflicts` enabled, a direct conflict on an empty ordinary batch
+can go to a repair worker. The controller squashes the approved GitHub head on its unique
+merge base with current main and checks that replaying that one commit reproduces the conflict.
+An opt-out, control input, emergency, zero repair concurrency, unsupported scope, unavailable
+import scan or new import gap on the source chain keeps the ordinary refusal path.
+The controller rechecks admission and records the member and a `rebase_conflict` task atomically.
+The batch accepts no further inputs on that initial tree. The usual worker limits, adoption
+checks and staging CI apply. Disabling the setting stops new offers and leaves accepted work
+with the queue. The `insertion-repair` journal entry links the PR, batch, target and task.
+
 Missing-source insertion probes wait only for sources absent from the probed batch's base and tip
 that another active batch introduces or the current canonical tree supplies. An older open batch
 can therefore wait to refresh its base after a module lands. A head merely inheriting a module is
@@ -1091,6 +1101,7 @@ and reported in status:
 | setting | initial | meaning |
 | --- | --- | --- |
 | `insertion_age_window` | 16 | size of the age window the draw is taken from |
+| `repair_insertion_conflicts` | false | offer direct conflicts on an empty ordinary batch to a rebase worker |
 | `open_batch_limit` | 2 | unsealed batches at most; the sealed successor does not consume this capacity |
 | `sealed_successor_min_members` | 100 | seal oldest unsealed batches at this size until two active batches are sealed in total, including the head; 0 disables new successor sealing |
 | `repair_concurrency` | 1 | maximum live task claims in total; background tasks hold at most one fewer, so 1 allows no background claims |

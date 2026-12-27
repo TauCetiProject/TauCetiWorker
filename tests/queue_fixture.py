@@ -2286,6 +2286,119 @@ class HeadOperations(QueueFixture):
         self.assertEqual(markers, [f"<!--tauceti-rebase:v1 {self.controller.inputs()[0]['head_sha']}-->"])
 
 
+class InsertionRepair(QueueFixture):
+    def setUp(self):
+        super().setUp()
+        self.controller.set_setting("repair_insertion_conflicts", True, "t")
+        self.base = self.repo.main_sha()
+        self.main = self.repo.advance_main({"Shared.lean": "line one\nmain\nline three\n"})
+
+    def conflict(self, **kwargs):
+        return self.approve(101, {"Shared.lean": "line one\npr\nline three\n"}, start=self.base, **kwargs)
+
+    def test_worker_resolves_approved_head_and_only_the_rebased_tree_runs_ci(self):
+        accepted = self.conflict()
+        self.tick(2)
+        head = self.head()
+        [member] = self.members(head)
+        self.assertEqual((head["base"], member["accepted_head"]), (self.base, accepted))
+        self.assertEqual(chain.tree_of(self.repo.clone, head["tip"]), chain.tree_of(self.repo.clone, accepted))
+        self.assertFalse(self.github.dispatches)
+        self.assertNotIn("needs-rebase", self.github.labels[101])
+        self.assertEqual(self.controller.store.count("journal", {"kind": "insertion-repair"}), 1)
+
+        def resolve(task):
+            self.assertEqual((task.kind, task.onto), ("rebase_conflict", self.main))
+            self.assertEqual(task.diagnostics[0]["commit"], head["tip"])
+            self.assertEqual(task.diagnostics[0]["paths"], ["Shared.lean"])
+            return {
+                f"{PROJECT}#101": Resolution(
+                    {"Shared.lean": "line one\nmain and pr\nline three\n"}, explanation="Kept both changes."
+                )
+            }
+
+        result = self.agent(script=resolve).run(self.controller)
+        self.assertTrue(result.accepted, result)
+        self.tick()
+        self.assertEqual(self.head()["base"], self.main)
+        self.assertEqual(len(self.github.dispatches), 1)
+        self.assertEqual(self.repo.main_sha(), self.main)
+        self.run_ci()
+        self.tick(2)
+        self.assertEqual(self.repo.file_at("main", "Shared.lean"), "line one\nmain and pr\nline three\n")
+        self.assertEqual(self.github.prs[101]["head_sha"], accepted)
+
+    def test_opt_out_keeps_the_author_rebase_request(self):
+        self.conflict(labels=["dont-repair-in-queue"])
+        self.tick(2)
+        self.assertEqual(self.controller.inputs()[0]["reason"], "conflicts-with-main")
+        self.assertIn("needs-rebase", self.github.labels[101])
+        self.assertEqual(self.controller.store.count("tasks"), 0)
+
+    def test_disabled_during_probe_does_not_transfer_ownership(self):
+        self.conflict()
+        repair = self.controller._insertion_repair
+
+        def disable(*args):
+            self.controller.set_setting("repair_insertion_conflicts", False, "t")
+            return repair(*args)
+
+        with patch.object(self.controller, "_insertion_repair", disable):
+            self.tick()
+        self.assertEqual(self.controller.inputs()[0]["reason"], "conflicts-with-main")
+        self.assertIsNone(self.head())
+
+    def test_admission_recheck_still_holds_a_conflicting_head(self):
+        self.conflict()
+        admission = self.controller.admission = types.SimpleNamespace(
+            policy=types.SimpleNamespace(revision="test"),
+            state=types.SimpleNamespace(summary=lambda: {}),
+            is_current=lambda number, head: True,
+            insertion_check=lambda number, head: "head changed",
+            withdraw=unittest.mock.Mock(),
+        )
+        self.tick()
+        self.assertEqual(self.controller.inputs()[0]["last_probe"], "admission-recheck")
+        self.assertEqual(self.controller.store.count("tasks"), 0)
+        admission.withdraw.assert_not_called()
+
+    def test_bad_import_on_the_approved_tree_does_not_create_a_repair(self):
+        self.approve(
+            101, {"Shared.lean": "conflict\n", "TauCeti/Uses.lean": "import TauCeti.Missing\n"}, start=self.base
+        )
+        self.tick()
+        self.assertEqual(self.controller.inputs()[0]["reason"], "conflicts-with-main")
+        self.assertEqual(self.controller.store.count("tasks"), 0)
+
+    def test_a_withdrawal_during_the_probe_wins(self):
+        self.conflict()
+        repair = self.controller._insertion_repair
+
+        def withdraw(*args):
+            self.controller.unapprove(PROJECT, 101, "reviewer")
+            return repair(*args)
+
+        with patch.object(self.controller, "_insertion_repair", withdraw):
+            self.tick()
+        self.assertIsNone(self.head())
+        self.assertEqual(self.controller.store.count("tasks"), 0)
+        self.assertEqual(self.controller.store.count("members"), 0)
+
+    def test_later_insertions_go_around_the_unclaimed_repair(self):
+        self.controller.set_setting("pre_rebase_enabled", False, "t")
+        self.approve(100, {"Head.lean": "h\n"})
+        self.tick()
+        self.conflict()
+        self.tick()
+        repair = self.open_batch()
+        self.assertEqual(repair["base"], self.base)
+        self.approve(102, {"Next.lean": "n\n"})
+        self.tick()
+        self.assertEqual([m["number"] for m in self.members(repair)], [101])
+        next_batch = self.controller.store.row("batches", {"id": self.controller.inputs()[2]["batch_id"]})
+        self.assertEqual(next_batch["base"], self.main)
+
+
 class MissingSource(QueueFixture):
     """Scenario 25: an insertion that strands an importer is refused from the import headers."""
 
