@@ -416,11 +416,12 @@ killing it; disabling or removing a worker stops it at once.
 ### Identity halt
 
 Each selected source with a configured identity is asked which account its
-credential belongs to before the loop starts and once at the start of every
-round, one request each time: GitHub's `GET /user` for a worker with
-`github_account`, and the Forgejo source's `GET /api/v1/user` for a worker with
-`--forgejo` and `TAUCETI_FORGEJO_USER_ID` in its environment. `workers.toml`
-has no source selection yet, so a managed worker is checked on GitHub only.
+credential belongs to before the loop starts and at the start of every round.
+A worker with `github_account` sends GitHub `GET /user`; round starts with the
+same credential on one host share an answer for five minutes. A worker with
+`--forgejo` and `TAUCETI_FORGEJO_USER_ID` in its environment sends the Forgejo
+source `GET /api/v1/user` each time. `workers.toml` has no source selection
+yet, so a managed worker is checked on GitHub only.
 Two answers stop the worker until a person intervenes:
 
 | Reason | GitHub's answer | Forgejo's answer |

@@ -185,6 +185,7 @@ EX_HALTED = 84  # Forge identity refused (wrong account, or a suspended or locke
 EX_AUTH_WAIT = 85  # Forge rejected the credential (401, or an ambiguous Forgejo 403); recheck with backoff
 AUTH_WAIT_BASE = 60  # first recheck of a rejected credential, doubling per unanswered recheck
 AUTH_WAIT_MAX = 900  # a fixed credential is picked up within this many seconds
+IDENTITY_RECHECK_TTL = 300  # seconds one GitHub account check answers every round start on the host
 REVIEW_HEAD_CHANGED_EXIT = 82  # Review command refused a superseded selection before inference
 REVIEW_PREPARATION_WAIT_EXIT = 83  # Transport/host preparation failed before any paid review
 REVIEW_PUBLICATION_SUPERSEDED_EXIT = 87  # Saved paid review superseded by a newer publication
