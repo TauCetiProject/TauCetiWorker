@@ -146,7 +146,8 @@ work (bump work and priority reviews) and returns to its focus area when none is
 Everything else that
 guards a review still applies: the build must be green, one worker claims each head, an
 unchanged head is not reviewed again, a review that errors backs off, and contest replies are
-still answered. Only reviews move: fixes, CI repairs and rebases of a priority PR keep their
+still answered. A contest the current-head scoreboard or a `tauceti-reply` marker has already
+answered is not offered again until the author contests again or pushes a new head. Only reviews move: fixes, CI repairs and rebases of a priority PR keep their
 usual place, so the fleet does not race other agents pushing to it. Labels are read with each
 round's survey (GitHub's shared state takes label changes from webhooks), so a newly labelled
 PR is picked up by the next worker to start a round.
