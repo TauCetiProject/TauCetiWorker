@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tauceti_worker import cli, loop
 from tauceti_worker import progress_publication as publication
 from tauceti_worker import work_units as wu
+from tauceti_worker.agents import host_agent_argv, resolve_authoring_profile
 from tauceti_worker.config import Die, DocumentationUnavailable
 from tauceti_worker.constants import EX_DOCUMENTATION_WAIT, EX_NOPROGRESS, PROGRESS_ERROR_KEY
 from tauceti_worker.survey import progress_due
@@ -62,6 +63,7 @@ class GenerationRetryTests(unittest.TestCase):
         )
         self.calls, self.caches, self.timeouts = [], [], []
         self.facts, self.seen = FACTS, None
+        self.profile = resolve_authoring_profile("claude")
 
         def fetched(argv):
             self.assertEqual(argv, ["git", "-C", str(self.roadmap), "fetch", "-q", "origin"])
@@ -540,7 +542,9 @@ class GenerationRetryTests(unittest.TestCase):
         self, failures=0, fail_stage="facts", code=76, timeout_stage=None, write_bodies=True, checkout_ok=True
     ):
         remaining = failures
-        options = SimpleNamespace(agent_name="fixture", work_model="fixture")
+        options = SimpleNamespace(
+            agent_name="fixture", work_model=self.profile.provider, authoring_profile=self.profile
+        )
 
         def execute(args, **kwargs):
             nonlocal remaining
@@ -570,6 +574,7 @@ class GenerationRetryTests(unittest.TestCase):
 
         def writer(*_args, **_kwargs):
             self.calls.append("writer")
+            self.launched = _args[2]
             self.assertEqual(json.loads((self.work / "plan.json").read_text())["to_sha"], NEW)
             self.assertEqual(json.loads((self.work / "facts.json").read_text())["docs_sha"], NEW)
             writer_dir = Path(_args[0])
@@ -633,6 +638,13 @@ class GenerationRetryTests(unittest.TestCase):
             self.assertEqual(bool(archives), not same)
             if archives:
                 self.assertEqual(archives[-1].read_text(), "prior prose")
+
+    def test_the_writer_launches_the_selected_grok_model_and_effort(self):
+        self.profile = resolve_authoring_profile("grok", cli_model="grok-4.6", cli_effort="low")
+        self.assertEqual(self.drive_inner(), 0)
+        argv, _env = host_agent_argv("prompt", self.launched)
+        self.assertEqual(argv[argv.index("-m") + 1], "grok-4.6")
+        self.assertEqual(argv[argv.index("--reasoning-effort") + 1], "low")
 
     def test_tool_timeout_keeps_stage_and_both_partial_streams(self):
         with self.assertRaises(Die) as raised:

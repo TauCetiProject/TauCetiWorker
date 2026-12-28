@@ -1517,8 +1517,9 @@ def _progressed_direct(w: Worker, c: Candidate, pre: dict | None) -> bool | None
     return False
 
 
-def _host_agent_binary(stage: str, model: str) -> str | None:
+def _host_agent_binary(stage: str, model: AuthoringProfile | str) -> str | None:
     """The executable a HOST `stage` must resolve on PATH to run `model` (None ⇒ nothing to gate).
+    An authoring stage passes its resolved profile, so that no overridden default is validated instead.
 
     A review round shells the review engine, which gates on a literal `codex`/`claude`/`pi` via its own
     shutil.which (TauCetiReview runner/cli.py) and ignores TAUCETI_CLAUDE_CMD / PI_RUN. Every other model
@@ -2049,7 +2050,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
             if needs_codex_probe
             else "kiro-cli"
             if needs_kiro_probe
-            else _host_agent_binary(stage, opts.work_model)
+            else _host_agent_binary(stage, profile or opts.work_model)
         )
         if binname and shutil.which(binname) is None:
             warn_red(
@@ -4161,7 +4162,7 @@ def _do_progress_inner(w, opts, claim=None) -> int | None:
     )
     w.counters.write("progress-mechanical-retry-at", 0)
     w.counters.write("progress-attempt-ts", int(time.time()))
-    rc = run_agent_host(writing, prompt, opts.work_model, w.cfg.logdir, quota_cfg=w.cfg)
+    rc = run_agent_host(writing, prompt, _effective_authoring_profile(opts), w.cfg.logdir, quota_cfg=w.cfg)
     if rc != 0:
         from .claude_api import blocked_failure
 

@@ -12,9 +12,11 @@ raises before any stage work. Exit 0 = every case agrees; 1 = a mismatch.
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
@@ -67,9 +69,9 @@ CAND = tc.Candidate(726, "deadbeef", "test")
 WORKER = SimpleNamespace(counters=SimpleNamespace(read=lambda key: 0, write=lambda *args: None))
 
 
-def opts(work_model="codex", sandbox_host=True):
+def opts(work_model="codex", sandbox_host=True, **extra):
     return tc.RoundOpts(
-        only=["review"], agent=work_model, work_model=work_model, sandbox_host=sandbox_host, dry_run=False
+        only=["review"], agent=work_model, work_model=work_model, sandbox_host=sandbox_host, dry_run=False, **extra
     )
 
 
@@ -168,6 +170,19 @@ try:
         raised = True
     check("fix deepseek missing pi -> NoProgress", raised, True)
     check("fix deepseek missing pi -> stage NOT run", runs["n"], 0)
+
+    # 5) the gate uses the round's resolved profile: a bad default that --author-model overrides is not read.
+    reset()
+    profile = tc.resolve_authoring_profile("grok", cli_model="grok-4.6", cli_effort="low")
+    raised, msg = False, ""
+    try:
+        with patch.dict(os.environ, {"TAUCETI_AUTHORING_GROK_MODEL": "x-ai/grok-4.7"}):
+            wu.dispatch("fix", None, None, CAND, opts(work_model="grok", authoring_profile=profile))
+    except tc.NoProgress as e:
+        raised, msg = True, str(e)
+    check(
+        "fix grok with an overridden bad default -> reaches the PATH gate", raised and "`grok` not on PATH" in msg, True
+    )
 finally:
     for k, v in _saved.items():
         setattr(wu, k, v)
