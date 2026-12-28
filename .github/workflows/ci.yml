@@ -35,12 +35,7 @@ jobs:
           docs_only=false
           if [ "${{ github.event_name }}" = pull_request ]; then
             git fetch --quiet --depth=1 origin "$BASE_SHA"
-            changed="$(git diff --name-only "$BASE_SHA" HEAD)"
-            printf 'changed files:\n%s\n' "$changed"
-            if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -vE '^docs/|\.md$' | grep -q . \
-               && ! printf '%s\n' "$changed" | grep -qE '^(prompts|tests)/'; then
-              docs_only=true
-            fi
+            docs_only="$(bash scripts/docs-only.sh "$BASE_SHA")"
           fi
           echo "docs_only=$docs_only"
           echo "docs_only=$docs_only" >>"$GITHUB_OUTPUT"
