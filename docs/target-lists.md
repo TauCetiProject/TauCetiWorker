@@ -312,7 +312,10 @@ taken whether or not their roadmap is core.
 
 For each candidate in turn the worker first searches each forge's closed pull
 requests for that slug's marker (on Forgejo, the keyword search), and passes over an item that a merged pull request of
-any age completed, logging the pull request so the file can be ticked. It then
+any age completed, logging the pull request so the file can be ticked. On a list
+[with fingerprints](#sections-with-fingerprints) that search can also show that a
+pull request, its description edited, no longer completes another item it names;
+a candidate that needs that item is passed over too. The worker then
 acquires `author/<Area>/<slug>` in its
 [claim namespace](reference.md#the-claim-namespace) and keeps the lease renewed
 until the round ends. Author claims stay in that GitHub namespace when the pull
@@ -344,9 +347,9 @@ review are unaffected by the list.
 
 With `--roadmap-targets-fallback`, `TAUCETI_ROADMAP_TARGETS_FALLBACK=1`, or
 `roadmap_targets_fallback = true` in `workers.toml`, a round the list offers
-nothing (the cases above: no eligible item, or every one tried is claimed or has
-landed) authors as a worker without a list would: an area of its own choosing
-(Fleet roadmap focus still does not apply),
+nothing (the cases above: no eligible item, or every one tried is claimed, has
+landed or needs an item no longer done) authors as a worker without a list would: an
+area of its own choosing (Fleet roadmap focus still does not apply),
 no assigned item and no author claim. Its pull request carries the ordinary
 agent-chosen marker, which counts toward an item only if it names that item's
 area and slug, as from any other worker. The round is admitted by the same rules

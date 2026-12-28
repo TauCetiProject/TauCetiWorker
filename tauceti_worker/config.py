@@ -592,9 +592,10 @@ class NoEligibleTarget(NoProgress):
 
 
 class TargetsPassedOver(NoProgress):
-    """Every candidate a target-list round tried within its bounded scan is claimed by another worker
-    or has landed. Not NoEligibleTarget: the list may still hold items past the tries, and a landing
-    can unlock dependents the scan never saw. Its message names where the next round's scan starts."""
+    """Every candidate a target-list round tried within its bounded scan is claimed by another worker,
+    has landed or needs an item no longer done. Not NoEligibleTarget: the list may still hold items past
+    the tries, and a landing can unlock dependents the scan never saw. Its message names where the
+    next round's scan starts."""
 
 
 class ReviewSourceUnavailable(NoProgress):

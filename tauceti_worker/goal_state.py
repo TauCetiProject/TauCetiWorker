@@ -543,7 +543,8 @@ class View:
 
     def settle(self, item: TargetItem) -> str | None:
         """Why `item` is not to be taken once its own pull requests, of any age, are searched; None
-        when it is open."""
+        when it is open and what it needs is still done. A pull request found there may no longer
+        complete another item it names, so what the item needs is judged again."""
         listed = self.items[(item.area, item.slug)]
         self._search(listed)
         self._refresh()
@@ -551,6 +552,9 @@ class View:
         found, basis = self._judge(listed)
         if found.status != "open":
             return f"is {found.status} by {', '.join(basis) or 'a pull request'}"
+        for slug in listed.needs:
+            if (dep := self.listed.find(slug)) is None or self._judge(dep)[0].status != "done":
+                return f"needs {slug}, which is not done"
         for source in self.sources:
             if (number := open_pr(listed, source)) is not None:
                 return f"is open in {_source_name(source)}#{number}"

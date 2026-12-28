@@ -23,7 +23,7 @@ from tauceti_worker import audit_queue as aq
 from tauceti_worker import credits as cr
 from tauceti_worker import goal_state as gs
 from tauceti_worker import targets as t
-from tauceti_worker.config import Die, NoEligibleTarget, NoProgress
+from tauceti_worker.config import Die, NoEligibleTarget, NoProgress, TargetsPassedOver
 from tauceti_worker.github import GitHubError
 
 work = importlib.import_module("tauceti_worker.work_units")
@@ -63,7 +63,8 @@ def pull(number=10, state="MERGED", **marker):
 
 
 class Forge:
-    """A forge source: `recent` is its listing of landings, `older` what only a search reaches."""
+    """A forge source: `recent` is its listing of landings, `older` what only a search reaches, or how a
+    search shows a listed one whose description was edited since."""
 
     def __init__(self, recent=(), older=(), opened=(), proves=(), url=None):
         self.recent, self.older, self.opened, self.proves = list(recent), list(older), list(opened), set(proves)
@@ -81,7 +82,8 @@ class Forge:
             return t.MergedPRs(self.recent)
         phrases = t.search_phrases(search)
         self.reads.append("search " + t.search_id(phrases))
-        return [r for r in (*self.recent, *self.older) if t.body_matches(r["body"], phrases)]
+        found = {r["number"]: r for r in (*self.recent, *self.older)}
+        return [r for r in found.values() if t.body_matches(r["body"], phrases)]
 
     def target_queue_landed(self, number, _branch):
         self.reads.append(f"proof {number}")
@@ -637,6 +639,35 @@ class Round(Fixture):
         prompt = self.author()
         self.assertIn("needs: none; landed for an earlier text of the section)", prompt)
         self.assertIn("landed for `Alg.1` as an earlier text of the roadmap stated it", prompt)
+
+    def test_an_item_is_passed_over_when_its_own_search_reopens_what_it_needs(self):
+        def both(partial):
+            return {**pull(), "body": body(partial=partial) + body("Alg.2", FP2, partial=True)}
+
+        self.assess(("confirms", ["10"], R3))
+        third = f"- [ ] `Alg.3` — third (fp: {'3' * 12}; needs: Alg.1)\n"
+        fourth = f"- [ ] `Alg.4` — fourth (fp: {'4' * 12}; needs: none)\n"
+        for listed in (goal(), V2):
+            # The listing is from before #10's marker for Alg.1 was corrected, Alg.2's search from after.
+            for items, forge, taken in (
+                (listed + third + fourth, Forge([both(False)], older=[both(True)]), "Alg.4"),
+                (listed + third, Forge([both(False)], older=[both(True)]), None),
+                (listed + third, Forge([both(True)]), "Alg.1"),
+                (listed + third, Forge([both(False)]), "Alg.2"),
+            ):
+                with self.subTest(v2=listed == V2, taken=taken):
+                    (self.roadmap / "goals" / "G-items.md").write_text(items)
+                    self.w.gh = forge
+                    self.claims.begin_target_work.reset_mock()
+                    if taken is None:
+                        with self.assertRaisesRegex(TargetsPassedOver, "none of the 2 .* needs an item no longer done"):
+                            self.author()
+                        self.claims.begin_target_work.assert_not_called()
+                    else:
+                        self.author()
+                        self.claims.begin_target_work.assert_called_once_with("Alg", taken)
+                    rows = json.loads((self.tmp / gs.LANDINGS_FILE).read_text())["rows"]
+                    self.assertEqual(len(rows), 1 if taken == "Alg.2" else 0)
 
     def test_a_forgejo_only_worker_authors_without_github(self):
         self.w.gh = Forge([pull()], url="https://forge.invalid/org/lib")

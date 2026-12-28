@@ -4489,8 +4489,9 @@ def assign_target(
 ) -> tuple[Targets, TargetItem]:
     """Choose and claim this round's item of the operator's target list (docs/target-lists.md).
     Returns the list under its live statuses and the item. NoEligibleTarget when the list has no item
-    this round may take; TargetsPassedOver when every candidate it tried is claimed or has landed;
-    plain NoProgress when pull requests or credits cannot be read; Die when the file cannot be.
+    this round may take; TargetsPassedOver when every candidate it tried is claimed, has landed or
+    needs an item no longer done; plain NoProgress when pull requests or credits cannot be read; Die when
+    the file cannot be.
     `within` restricts the list to an umbrella's areas, which `only` then names (targets.candidates).
     `listed` is the list already read from `path`. A list whose items carry fingerprints takes their
     state from the records about them (goal_view), read from the state directory's roadmap checkout,
@@ -4572,8 +4573,8 @@ def assign_target(
     _leave_scan(w.cfg.state, path, following)
     raise TargetsPassedOver(
         f"roadmap: none of the {min(len(offered), MAX_TARGET_TRIES)} eligible target(s) of {path.name} tried this "
-        f"round can be taken ({len(offered)} eligible; each is claimed by another worker or has landed"
-        + (f"; the next round starts at {following.area}/{following.slug})" if following else ")")
+        f"round can be taken ({len(offered)} eligible; each is claimed by another worker, has landed or needs an "
+        "item no longer done" + (f"; the next round starts at {following.area}/{following.slug})" if following else ")")
     )
 
 
