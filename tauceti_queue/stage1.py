@@ -426,6 +426,7 @@ class Operator:
             or current.get("commit", {}).get("sha") != frozen.request.workflow_revision
         ):
             raise ValueError("protected execution caller changed before workflow handoff")
+        self.ledger.restore_membership(frozen)
         self.source.retain_candidate(frozen)
         self._current(attempt_id)
         with self.store.transaction():

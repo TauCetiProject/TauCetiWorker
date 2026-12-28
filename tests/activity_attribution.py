@@ -651,7 +651,9 @@ class AttributionTests(unittest.TestCase):
         selected = next(fields for kind, fields in captured if kind == "round_selected")
         self.assertEqual(selected["pr"], 42)
         self.assertEqual(selected["review_archive"], str(attr.archive_root()))
-        self.assertEqual([kind for kind, _ in captured], ["round_started", "round_selected", "round_finished"])
+        self.assertEqual(
+            [kind for kind, _ in captured], ["round_started", "round_selected", "round_finished", "phase_report"]
+        )
 
     def test_archive_retains_only_observed_production_passes_and_tracks_updates(self):
         self.example()

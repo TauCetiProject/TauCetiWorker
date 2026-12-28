@@ -493,11 +493,90 @@ class SignatureTests(Fixture):
         self.pin(self.cwd, new_rev)
         self.assertNotEqual(key, self.key()[0])
 
+    def test_wrapper_install_path_does_not_split_the_key(self):
+        # Each fleet runtime (one per worker commit) installs the wrapper at its own path; chungus2
+        # held nine copies of one Mathlib, one per release (23 Dec).
+        keys = set()
+        for runtime in ("a" * 40, "b" * 40):
+            here = self.root / "worker-runtimes" / runtime
+            with patch.object(s, "HERE", here):
+                self.env.update(LAKE_OVERRIDE_LEAN="true", LEAN=str(here / "scripts/tauceti-lean"))
+                key, spec = self.key()
+            self.assertEqual(spec["options"]["LEAN"], s.LEAN_WRAPPER)
+            keys.add(key)
+        self.assertEqual(len(keys), 1)
+        # Another executable of the same name, or a bare name resolved through PATH, is hashed.
+        for other in ("/opt/other/tauceti-lean", "tauceti-lean"):
+            self.env["LEAN"] = other
+            key, spec = self.key()
+            self.assertNotIn(key, keys)
+            self.assertRegex(spec["options"]["LEAN"], "^[0-9a-f]{64}$")
+
     def test_lean_failure_is_unavailable(self):
         _, closure = self.attach()
         with patch.object(s, "run_process", return_value=subprocess.CompletedProcess([], 1, "", "no elan")):
             with self.assertRaisesRegex(s.Unavailable, "no elan"):
                 s.signature(self.cwd, self.env, closure)
+
+
+class PreparationTimeoutTests(Fixture):
+    """A Lean probe timeout under the real view() reaches activity as no progress (tauchonki, 15 Dec)."""
+
+    def outcome(self, probe, logdir):
+        from tauceti_worker import activity, agents
+
+        fixture_run = s.run_process.side_effect
+
+        def run(command, *args, **kwargs):
+            if command[:3] == ["lake", "env", "lean"]:
+                return probe(command)
+            return fixture_run(command, *args, **kwargs)
+
+        r = activity.Round("worker")
+        r.select("fix")
+        error = None
+        with (
+            patch.object(s, "capability", return_value=(True, "works")),
+            patch.object(s, "run_process", side_effect=run),
+        ):
+            try:
+                with agents._host_build_cache_context(
+                    self.cwd, self.env, logdir, lambda: s.view(self.cwd, self.env, logdir, self.extract)
+                ):
+                    self.fail("round started without shared Mathlib")
+            except agents.BuildCacheUnavailable as raised:
+                error = raised
+        self.assertIsNotNone(error)
+        r.finish(error)
+        with contextlib.closing(activity._connect()) as db, db:
+            activity._consume(db, [])
+            return error, db.execute("SELECT outcome FROM rounds WHERE id=?", (r.id,)).fetchone()[0]
+
+    def test_a_lean_probe_timeout_is_no_progress_and_a_refusal_stays_failed(self):
+        def timeout(command):
+            raise subprocess.TimeoutExpired(command, 120, output=b"", stderr=b"lake stalled")
+
+        error, outcome = self.outcome(timeout, self.root / "logs")
+        self.assertEqual(outcome, "no-progress")
+        self.assertTrue(error.timed_out)
+        detail = error.log_file.read_text()
+        self.assertIn("'lake', 'env', 'lean', '--version'", detail)
+        self.assertIn("lake stalled", detail)
+
+        # The log cannot be written (its directory is a file): still a no-progress deferral.
+        blocked = self.root / "not-a-directory"
+        blocked.write_text("")
+        error, outcome = self.outcome(timeout, blocked)
+        self.assertEqual(outcome, "no-progress")
+        self.assertIsNone(error.log_file)
+
+        # A genuine refusal: the toolchain probe exits nonzero.
+        def refused(command):
+            return subprocess.CompletedProcess(command, 1, "", "no elan")
+
+        error, outcome = self.outcome(refused, self.root / "logs")
+        self.assertEqual(outcome, "failed")
+        self.assertFalse(error.timed_out)
 
 
 class PublishTests(Fixture):
@@ -568,6 +647,42 @@ class PublishTests(Fixture):
             self.assertEqual(s.collect(self.pool), [])
             self.assertTrue(entry.exists())
         self.assertEqual(s.collect(self.pool), [str(entry)])
+
+    def test_wrapper_keyed_publication_reclaims_copies_keyed_by_wrapper_path(self):
+        self.env["LAKE_OVERRIDE_LEAN"] = "true"
+        legacy = []
+        for path in ("/runtime/a/scripts/tauceti-lean", "/runtime/b/scripts/tauceti-lean"):
+            self.env["LEAN"] = path
+            legacy.append(self.published()[0])
+        self.env["LEAN_CC"] = "clang-17"  # another build: never superseded
+        other = self.published()[0]
+        del self.env["LEAN_CC"]
+        self.env.pop("LEAN")
+        unset = self.published()[0]  # no LEAN at all: never superseded
+        # Without a wrapper-keyed entry, recent copies are kept: no copy replaces another.
+        self.assertEqual(s.collect(self.pool), [])
+        self.env["LEAN"] = str(s.HERE / "scripts/tauceti-lean")
+        with s.key_lock(self.P, legacy[1], exclusive=False):
+            current, _spec, _entry, hit, *_ = self.published()
+            self.assertFalse(hit)
+        entries = self.P / "entries"
+        # Publication removed the unleased copy; the leased one goes once its reader is done.
+        self.assertFalse((entries / legacy[0]).exists())
+        self.assertTrue((entries / legacy[1]).exists())
+        self.assertEqual(s.collect(self.pool), [str(entries / legacy[1])])
+        self.assertEqual(sorted(e.name for e in entries.iterdir()), sorted([current, other, unset]))
+        self.assertEqual(s.collect(self.pool), [])
+        self.assertEqual(self.downloads, 5)
+
+    def test_a_failed_wrapper_keyed_publication_keeps_existing_copies(self):
+        self.env.update(LAKE_OVERRIDE_LEAN="true", LEAN="/runtime/a/scripts/tauceti-lean")
+        legacy = self.published()[0]
+        self.env["LEAN"] = str(s.HERE / "scripts/tauceti-lean")
+        graph, closure = self.attach()
+        key, spec = s.signature(self.cwd, self.env, closure)
+        with s.key_lock(self.P, key), self.assertRaises(s.Unavailable):
+            s.publish(self.P, key, spec, graph, closure, self.env, self.root / "logs", lambda *a: 1)
+        self.assertTrue((self.P / "entries" / legacy).exists())
 
     def test_unbuilt_sources_age_out_but_never_under_a_reader(self):
         self.attach()
@@ -1646,6 +1761,20 @@ class VersionCapTests(unittest.TestCase):
         holder.wait()
         s.collect(self.pool, max_age=10**9)
         self.assertFalse(trash.exists())
+
+    def test_cap_eviction_tolerates_an_entry_collection_removed_first(self):
+        self.entry("k-old", "1" * 40, age=900)
+        self.entry("k-current", "2" * 40, age=10)
+        real = s._retire
+
+        def collected_first(base, name, path):
+            if name == "k-old":
+                s.remove_tree(path)  # collection (under ``gc``, not ``versions``) got there first
+            return real(base, name, path)
+
+        with patch.object(s, "_retire", side_effect=collected_first):
+            s.enforce_version_cap(self.P, "3" * 40, {"2" * 40}, {})
+        self.assertFalse((self.P / "entries" / "k-old").exists())
 
     def test_cap_evicts_the_oldest_allowed_version_when_all_are_allowed(self):
         older = self.entry("k-a", "1" * 40, age=900)

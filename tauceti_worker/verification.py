@@ -24,6 +24,7 @@ import time
 import uuid
 from pathlib import Path, PurePosixPath
 
+from . import verification_lazy as lazy
 from .config import Die
 from .constants import LEAN_ROOT
 from .paths import HERE, legacy_data_root
@@ -54,6 +55,9 @@ WATCH_MAX_S = 60.0
 WATCH_DUTY = 20
 # How often a running phase's log is copied to stderr and its exit and deadline are checked.
 POLL_S = 0.25
+# Preparing a newer base's outputs before the build (refresh_round_cache) takes minutes on a
+# loaded host; with less time than this left before the deadline, the build starts at once.
+REFRESH_MIN_S = 15 * 60
 
 
 def own_deadline(environ=None, now=None):
@@ -366,10 +370,13 @@ class Verification:
         reuse=True,
         policy="ordinary",
         lint_modules=None,
+        lazy_build=False,
     ):
         self.root, self.state = root.resolve(), state.resolve()
         self.base_arg, self.policy = base, policy
         self.lint_modules = lint_modules
+        self.lazy_build = lazy_build
+        self.lazy = None  # The build phase's plan and, once it has run, its jobs (see prepare_lazy_build)
         self.requested = list(STAGES) if stage == "all" else [stage]
         self.reuse = reuse
         self.deadline = own_deadline()  # From the start of the verification, as the shell counts.
@@ -434,7 +441,7 @@ class Verification:
         ):
             raise Incomplete("dependency, toolchain or verifier mutated during verification")
 
-    def command(self, phase, argv, *, env=None, capture=False):
+    def command(self, phase, argv, *, env=None, capture=False, idle=None):
         from .verification_resources import defaults
 
         env = defaults(dict(os.environ if env is None else env))
@@ -449,6 +456,7 @@ class Verification:
         command_stack = contextlib.ExitStack()
         stdout_path = log.with_suffix(".stdout")
         offset = 0
+        last_output = time.monotonic()
         try:
             with log.open("wb") as output, stdout_path.open("wb") as captured:
                 process = command_stack.enter_context(
@@ -468,12 +476,20 @@ class Verification:
                             "build the modules you changed directly (`lake build Module`).",
                             reason="deadline",
                         )
+                    if idle is not None and time.monotonic() - last_output > idle:
+                        raise Incomplete(
+                            f"{phase}: no output for {idle:g} s; a download that Lake never abandons looks like this. "
+                            "Artifacts already fetched are kept: rerun the verify to continue, or build the "
+                            "modules you changed directly (`lake build Module`).",
+                            reason="stalled",
+                        )
                     if not capture:
                         with log.open("rb") as progress:
                             progress.seek(offset)
                             data = progress.read()
                             offset += len(data)
                             if data:
+                                last_output = time.monotonic()
                                 decoded = data.decode(errors="replace")
                                 print(decoded, file=sys.stderr, end="", flush=True)
                                 from .verification_resources import RESOURCE_ERROR, record_wait
@@ -617,7 +633,7 @@ class Verification:
         for name in LOCAL_CHECKERS:
             verifier[name] = hash_file(HERE / "scripts" / name)
         sources = inventory(self.root, self.base)
-        return dict(
+        result = dict(
             sources=sources,
             root=str(self.root),
             dependencies=dependencies,
@@ -633,6 +649,18 @@ class Verification:
             tools=self.tools_inputs(),
             lint_modules=file_record(Path(self.lint_modules)) if self.lint_modules else None,
         )
+        if self.lazy_build:
+            # Only a lazy request adds the key, so the fingerprints of ordinary verification are unchanged.
+            # The plan this run needs (the whole library when the audit cannot be scoped) is bound with
+            # the modules it builds, so a build that covered fewer is never reused for it.
+            plan = self.lazy_plan()
+            result["lazy_build"] = dict(
+                service=lazy.SERVICE,
+                max_revs=lazy.max_revs(),
+                mode=plan.mode,
+                targets=digest(plan.targets) if plan.mode == "lazy" else None,
+            )
+        return result
 
     def phase_commands(self, phase, modules):
         env = dict(os.environ)
@@ -641,6 +669,9 @@ class Verification:
         env.pop("LINT_ONLY_MODULES", None)
         selected = self.receipt["scope"]
         if phase == "build":
+            if self.lazy and self.lazy["plan"].mode == "lazy":
+                targets = self.lazy["plan"].targets
+                return [(lazy.build_argv(targets), env)] if targets else []
             return [(["lake", "build", "--iofail"], env)]
         if phase == "axioms":
             if selected["mode"] == "unknown":
@@ -735,7 +766,132 @@ class Verification:
             lint_list.write_text("".join(m + "\n" for m in sorted(selected_modules)))
             common = ["--base", self.base, "--policy", self.policy, "--modules", str(lint_list)]
             return [(shared + [part] + common, env) for part in ("sources", "style", "environment")]
+        if phase == "module-system" and (plan := self.lazy_plan()) and plan.mode == "lazy":
+            common.append("--scoped")  # the audit of the changed modules: the others' outputs are not restored
         return [(shared + [phase] + common, env)]
+
+    def lazy_plan(self):
+        """The lazy build's plan, made once (None unless one was requested).
+
+        It is made when the inputs are fingerprinted, before any phase can be reused. Only the build
+        phase fetches, but the module-system phase must know the plan too: it audits
+        just the changed modules after a lazy build, and a reused build still leaves the other
+        modules' outputs unrestored. The lazy build needs Tools that can scope that audit; without
+        them the plan is the whole-library build, whose outputs the audit finds.
+        """
+        if not self.lazy_build:
+            return None
+        if self.lazy is None:
+            extra = Path(self.lint_modules).read_text().split() if self.lint_modules else []
+            plan = lazy.plan(self.root, self.receipt["scope"], extra=extra)
+            if plan.mode == "lazy" and "module-system" in self.requested and not module_system_scopes(dict(os.environ)):
+                plan = lazy.Plan(
+                    "full", "the installed TauCetiTools cannot scope the module-system audit", plan.changed
+                )
+            self.lazy = dict(plan=plan)
+        return self.lazy["plan"]
+
+    def lazy_fetching(self):
+        """Whether Lake may download artifacts during this verification's build."""
+        return bool(self.lazy and self.lazy["plan"].fetch)
+
+    def lazy_targets(self):
+        """The modules a lazy build of this verification builds, or None when it builds the whole library."""
+        if self.lazy and self.lazy["plan"].mode == "lazy" and self.lazy["plan"].targets:
+            return self.lazy["plan"].targets
+        return None
+
+    def prepare_lazy_build(self, record):
+        """Plan the build phase and fetch the cache map it needs; Lake downloads artifacts as the build asks.
+
+        A map that cannot be fetched is incomplete verification, never a failed one and never a silent
+        compile of the library from scratch: rerun without the lazy build to do that on purpose.
+        """
+        plan = self.lazy_plan()
+        record["lazy"] = plan.summary()
+        counts = plan.summary()
+        self.progress(
+            f"build: {plan.mode} build ({plan.reason}): {counts['changed']} changed modules, "
+            f"{counts['importers']} importers" + ("" if plan.fetch else "; no cache map to fetch")
+        )
+        self.save()
+        if not plan.fetch:
+            return
+        revs = lazy.max_revs()
+        argv = lazy.fetch_argv(revs)
+        waits = lazy.challenge_backoff()
+        failures = challenged = 0
+        while True:
+            try:
+                text = self.command("build-map", argv, env=dict(os.environ))
+                break
+            except subprocess.CalledProcessError as error:
+                why = lazy.classify_fetch(error.output or "")
+                if why == "miss":
+                    raise Incomplete(
+                        f"no published TauCeti outputs within {revs} revisions of HEAD; merge main, raise "
+                        "LAKE_CACHE_MAX_REVS, or verify without the lazy build to compile from scratch",
+                        reason="cache-miss",
+                    ) from error
+                if why == "service":
+                    raise Incomplete(
+                        f"Lake has no cache service named {lazy.SERVICE!r}; define it in LAKE_CONFIG or "
+                        '~/.lake/config.toml (docs/verification.md, "Lazy build")',
+                        reason="cache-service",
+                    ) from error
+                if why == "challenge":
+                    if challenged >= len(waits):
+                        raise Incomplete(
+                            'Cloudflare kept challenging the cache lookup (HTTP 403 "Just a moment...")',
+                            reason="cache-fetch",
+                        ) from error
+                    pause = waits[challenged]
+                    challenged += 1
+                    self.progress(f"build-map: Cloudflare challenge; waiting {pause:g} s before retrying")
+                else:
+                    failures += 1
+                    pause = lazy.TRANSFER_PAUSE_S
+                    if failures >= 3:
+                        raise Incomplete(
+                            "the cache map could not be fetched after 3 attempts; see the build-map logs",
+                            reason="cache-fetch",
+                        ) from error
+                if self.deadline is not None and time.monotonic() + pause >= self.deadline:
+                    raise Incomplete(
+                        "cache map fetch would pass the verification deadline", reason="deadline"
+                    ) from error
+                time.sleep(pause)
+        record["lazy"]["cache_revision"] = lazy.cache_revision(text)
+        self.save()
+
+    def refresh_round_cache(self, record):
+        """Prepare the round's TauCeti outputs again when the checkout has moved to a newer base
+        (module-level `refresh_round_cache`), recording the outcome in the build phase's record."""
+        found = refresh_round_cache(
+            self.root,
+            self.state,
+            [(self.receipt.get("scope") or {}).get("merge_base")],
+            None if self.deadline is None else self.deadline - time.monotonic(),
+            self.directory / "cache",
+            self.progress,
+        )
+        if found is not None:
+            record["cache_refresh"] = found
+            self.save()
+
+    def note_lazy_build(self, record):
+        """Record which modules the lazy build compiled and fetched, from the log of its last command."""
+        entry = self.receipt["commands"][-1] if self.receipt["commands"] else None
+        if not entry or entry.get("phase") != "build" or not Path(entry["log"]).is_file():
+            return
+        jobs = lazy.build_jobs(Path(entry["log"]).read_text(errors="replace"), self.lazy_targets())
+        record["lazy"].update(jobs)
+        if jobs.get("built_outside_count"):
+            self.progress(
+                f"build: Lake compiled {jobs['built_outside_count']} modules outside the build set "
+                "(the published revision predates the merge base, or an artifact download failed)"
+            )
+        self.save()
 
     def check_tools(self):
         from . import verification_tools
@@ -762,6 +918,14 @@ class Verification:
             for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 previous[sig] = signal.signal(sig, interrupted)
             raw = self.base_arg or os.environ.get("TAUCETI_VERIFY_BASE") or local_main(self.root)
+            if not self.base_arg:
+                from .verification_resources import rebased_base
+
+                # A rebase past the worker's pin is scoped against the new merge base, not the
+                # round's start: otherwise the diff holds everything main landed in between.
+                if newer := rebased_base(self.root, raw):
+                    self.progress(f"base: {newer[:12]}, the checkout's merge base after a rebase past {raw[:12]}")
+                    raw = newer
             self.base = git(self.root, "rev-parse", "--verify", f"{raw}^{{commit}}").decode().strip()
             self.receipt["scope"] = scope(self.root, self.base, self.policy)
             self.progress(f"scope: {self.receipt['scope']['mode']}: {self.receipt['scope']['reason']}")
@@ -845,11 +1009,18 @@ class Verification:
                 )
                 self.receipt["phases"][phase] = record
                 self.save()
+                if phase == "build" and self.lazy_build:
+                    self.prepare_lazy_build(record)
+                if phase == "build" and not self.lazy_fetching():
+                    self.refresh_round_cache(record)
+                if phase == "module-system" and (plan := self.lazy_plan()) and plan.mode == "lazy":
+                    record["scoped"] = True
+                downloading = phase == "build" and self.lazy_fetching()  # only the build lets Lake download
                 for argv, env in self.phase_commands(phase, modules):
                     if early_sources and phase == "lint" and "sources" in argv:
                         continue
                     try:
-                        self.command(phase, argv, env=env)
+                        self.command(phase, argv, env=env, idle=lazy.idle_limit() if downloading else None)
                     except subprocess.CalledProcessError as error:
                         if phase == "shim-expiry":
                             self.check_tools()  # A removed runtime dependency is not a source defect.
@@ -860,6 +1031,9 @@ class Verification:
                                 reason="tool-missing" if error.returncode == 75 else "invalid-input",
                             ) from error
                         raise
+                    finally:
+                        if downloading:
+                            self.note_lazy_build(record)
                 self.validate_inputs(inputs)
                 record.update(status="success", ended_at=time.time(), validated_fingerprint=fingerprint)
                 self.index_success()
@@ -949,6 +1123,101 @@ class Verification:
         return None
 
 
+def refresh_round_cache(root: Path, state: Path, bases, seconds_left, logdir: Path, progress) -> dict | None:
+    """Prepare the round's TauCeti outputs again when the checkout has moved to a newer base.
+
+    The worker installs the published outputs for the round's HEAD and main as they were when it
+    started (`agents.PR_CACHE_PREPARED`). An agent that then rebases onto a main that has moved
+    on builds against outputs from the old base, and Lake recompiles every module main changed
+    in between: thousands, for a large landing, past the verification deadline. So when a merge
+    base (one of ``bases``, or HEAD's with the live base branch) is neither prepared commit nor an
+    ancestor of one, this runs the worker's own preparation again (`agents.prepare_host_build_caches`:
+    the host's maps and archives, Lake's fetch only for what is missing). Both `tauceti-verify` and
+    `tauceti-local-checks verify` call this, and they share the marker under ``state``, so a round
+    prepares each newer base once. This is only a speed-up: if it cannot run, the build runs as
+    before. Returns the outcome (`merge_base` with `seconds` or `error`), or None when nothing ran.
+    """
+    from . import agents
+
+    prepared = os.environ.get(agents.PR_CACHE_PREPARED, "").split()
+    if os.environ.get(agents.PR_CACHE_INSTALLED) != "1" or not prepared:
+        return None
+    # The worker pins TAUCETI_VERIFY_BASE to main as the round started, so the scope's merge base
+    # stays there after a rebase: the base branch's live ref names where the checkout now is.
+    live = merge_base(root, "HEAD", "origin/" + os.environ.get("TAUCETI_BASE_BRANCH", "main"))
+    bases = list(dict.fromkeys(b for b in (*bases, live) if b))
+    marker = state / "round-cache-refresh.json"
+    cache = os.environ.get("LAKE_CACHE_DIR", "")
+    known = read_json(marker)
+    covered = list(prepared)
+    if known.get("cache") == cache and known.get("prepared") == prepared:
+        covered += [c for c in known.get("covered", []) if isinstance(c, str)]
+    newer = [b for b in bases if not any(is_ancestor(root, b, commit) for commit in covered)]
+    if not newer:
+        return None
+    if seconds_left is not None and seconds_left < REFRESH_MIN_S:
+        return None
+    merge = newer[0]
+    progress(
+        f"build: merge base {merge[:12]} is newer than the round's prepared outputs "
+        f"({', '.join(c[:12] for c in prepared)}); preparing the host's outputs for it"
+    )
+    from .build_cache_wait import ENABLE
+    from .runtime_status import STATUS_ENV
+
+    env = dict(os.environ)
+    env.pop(ENABLE, None)  # the round has started: no deferral, just the outputs
+    env.pop(agents.PR_CACHE_INSTALLED, None)  # set again only if this preparation installs them
+    env.pop(agents.PR_CACHE_PREPARED, None)
+    # The worker's lease descriptors: this process does not hold them (an intermediate shell may
+    # have closed them, or reused their numbers), and the view they lease is already this one's.
+    env.pop("TAUCETI_SHARED_MATHLIB_LEASE_FD", None)
+    started = time.time()
+    status = os.environ.pop(STATUS_ENV, None)  # a failure here is not the worker's to report
+    error = None
+    try:
+        # Already inside the agent's shared Mathlib view: run Lake directly, not in a second one.
+        agents.prepare_host_build_caches(root, env, logdir, runner=[])
+    except Incomplete:
+        raise  # a signal, not a failed speed-up
+    except Exception as caught:  # noqa: BLE001 - a missed speed-up never fails verification
+        error = f"{type(caught).__name__}: {caught}"
+    finally:
+        if status is not None:
+            os.environ[STATUS_ENV] = status
+    if error is None and env.get(agents.PR_CACHE_INSTALLED) != "1":
+        error = "the preparation installed nothing (a workspace Lake cannot load, or caching is disabled)"
+    if error is not None:
+        progress(f"build: preparing outputs for {merge[:12]} failed ({error}); building without them")
+        return dict(merge_base=merge, error=error)
+    found = dict(merge_base=merge, seconds=round(time.time() - started, 1))
+    now = env.get(agents.PR_CACHE_PREPARED, "").split()
+    with contextlib.suppress(OSError):
+        atomic(marker, dict(cache=cache, prepared=prepared, covered=[*covered[len(prepared) :], *newer, *now]))
+    return found
+
+
+def merge_base(root: Path, *commits: str) -> str | None:
+    """The commits' merge base, or None when Git cannot name one (an unknown ref, unrelated history)."""
+    found = subprocess.run(
+        ["git", "merge-base", *commits], cwd=root, capture_output=True, text=True, stdin=subprocess.DEVNULL
+    )
+    return found.stdout.strip() or None if found.returncode == 0 else None
+
+
+def is_ancestor(root: Path, commit: str, descendant: str) -> bool:
+    """Whether ``commit`` is ``descendant`` or one of its ancestors (False when either is unknown)."""
+    return (
+        subprocess.run(
+            ["git", "merge-base", "--is-ancestor", commit, descendant],
+            cwd=root,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        == 0
+    )
+
+
 def base_shim_paths(root: Path, merge: str, manifest: bytes) -> list[str]:
     """The merge-base paths the shim checker reads under ``--base-root`` (literal pathspecs).
 
@@ -994,6 +1263,26 @@ def shim_checker_scopes(script: Path, root: Path, env: dict) -> bool:
     return completed.returncode == 0 and "--changed-paths" in completed.stdout
 
 
+def module_system_scopes(env: dict | None = None) -> bool:
+    """Whether the installed Tools can audit only a module list (`module-system --scoped`).
+
+    Asked of the dispatcher itself, as for the shim checker: an older Tools ignores `--modules` and
+    audits, and needs the outputs of, every module, so any doubt keeps the whole-library build.
+    """
+    try:
+        completed = subprocess.run(
+            [sys.executable, str(HERE / "scripts/tauceti-local-checks"), "module-system", "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return completed.returncode == 0 and "--scoped" in completed.stdout
+
+
 def checker_lines_preserve(paths) -> bool:
     """Whether the checker's ``splitlines()`` reader would read back exactly these paths."""
     return all(path and path.splitlines() == [path] for path in paths)
@@ -1010,6 +1299,12 @@ def add_parser(sub):
         "--json", action="store_true", help="emit exactly one JSON result on stdout; progress on stderr"
     )
     parser.add_argument("--no-reuse", action="store_true", help="run requested phases even when exact evidence exists")
+    parser.add_argument(
+        "--lazy-build",
+        action="store_true",
+        help="fetch only the cache map and build the changed modules and their importers "
+        "(TAUCETI_VERIFY_LAZY_BUILD=1 does the same)",
+    )
 
 
 def command(args):
@@ -1027,8 +1322,12 @@ def command(args):
             reuse=not args.no_reuse,
             policy=os.environ.get("TAUCETI_VERIFY_POLICY", "ordinary"),
             lint_modules=getattr(args, "lint_modules", None),
+            lazy_build=lazy.requested(getattr(args, "lazy_build", False)),
         )
-        result = verification.run()
+        from .round_phases import timed
+
+        with timed("verify"):
+            result = verification.run()
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         result = dict(schema=SCHEMA, status="incomplete", error=str(error))
     if args.json:

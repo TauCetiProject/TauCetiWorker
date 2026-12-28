@@ -6,6 +6,7 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 # isort: split
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -126,6 +127,11 @@ class Identities(IdentityFixtures, unittest.TestCase):
 class DirectReads(IdentityFixtures, unittest.TestCase):
     def setUp(self):
         super().setUp()
+        shared = tempfile.TemporaryDirectory()
+        self.addCleanup(shared.cleanup)
+        environment = patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=shared.name, TAUCETI_GITHUB_CACHE_BYPASS="0")
+        environment.start()
+        self.addCleanup(environment.stop)
         self.api = Mock(forge=self.forge, _token="fixture-token", max_bytes=1024 * 1024, max_pages=100)
         self.source = ForgejoReadSource(self.repo, self.api)
         self.requests = []
@@ -148,12 +154,31 @@ class DirectReads(IdentityFixtures, unittest.TestCase):
             blocker.start()
             self.addCleanup(blocker.stop)
 
-    def test_actor_is_fresh_and_filters_unneeded_profile_data(self):
+    def test_actor_is_shared_per_credential_live_on_request_and_filters_profile_data(self):
         self.assertEqual(self.source.authenticated_actor(), self.actor)
         self.user = {"id": 2, "login": "renamed"}
-        result = self.source.authenticated_actor()
+        self.assertEqual(self.source.authenticated_actor().login, "operator", "shared for ACTOR_TTL")
+        self.assertEqual(self.requests, ["user"])
+        result = self.source.authenticated_actor(live=True)
         self.assertEqual(result, self.actor)
         self.assertEqual(result.login, "renamed")
+        self.assertEqual(self.requests, ["user", "user"])
+        # Another process with the same credential shares the answer; another credential does not.
+        self.assertEqual(ForgejoReadSource(self.repo, self.api).authenticated_actor(), self.actor)
+        self.assertEqual(self.requests, ["user", "user"])
+        other = Mock(forge=self.forge, _token="other-token", max_bytes=1024 * 1024, max_pages=100)
+        other.request.return_value = {"id": 9, "login": "someone"}
+        self.assertEqual(ForgejoReadSource(self.repo, other).authenticated_actor().principal.native_id, "9")
+        stored = [
+            path.read_text() for path in Path(os.environ["TAUCETI_GITHUB_SHARED_DIR"]).rglob("*") if path.is_file()
+        ]
+        self.assertTrue(stored)
+        self.assertFalse(any("fixture-token" in text or "email" in text for text in stored), "no token or profile")
+
+    def test_actor_bypasses_the_shared_answer_when_the_host_cache_is_bypassed(self):
+        with patch.dict(os.environ, TAUCETI_GITHUB_CACHE_BYPASS="1"):
+            self.source.authenticated_actor()
+            self.source.authenticated_actor()
         self.assertEqual(self.requests, ["user", "user"])
 
     def test_identity_reads_neither_use_cache_slots_nor_fail_on_unrelated_pr_writes(self):

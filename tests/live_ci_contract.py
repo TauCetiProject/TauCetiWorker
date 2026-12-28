@@ -51,7 +51,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "live-ci"
 MODEL = FIXTURES / "operations-model.ts"
 VALIDATE = FIXTURES / "validate.mjs"
 PROJECT = "TauCetiProject/TauCeti"
-MODEL_REVISION = "e8ec6a50"  # TauCetiCI commit the vendored model was copied from
+MODEL_REVISION = "cf8904a7"  # TauCetiCI commit the vendored model was copied from
 SOURCE = {"id": "00000000-0000-4000-8000-000000000001", "epoch": 1_764_000_000_000}
 
 
@@ -102,6 +102,9 @@ class ReceiverContract(unittest.TestCase):
         self.github.admins.add("admin-worker")
         head = self.controller._head()
         self.controller._create_task(head, "repair", head["base"], [{"message": "lint"}], self.clock())
+        # A released attempt, so the task's claim history lists a release.
+        released = self.controller.claim_task("fixture", "admin-worker")
+        self.controller.release_task(released.task_id, released.claim_token, "agent_failed", "private detail")
         self.controller.claim_task("fixture", "admin-worker")
         task_id = self.controller.store.rows("tasks")[-1]["id"]
         directory = self.worker / "tasks" / str(task_id)
@@ -154,7 +157,7 @@ staging_order = ["chris", "namespace", "github"]
             task_observations=monitoring.TaskObservations(),
         )
 
-    def frames(self, observation, publisher=None, max_frame_bytes=4000):
+    def frames(self, observation, publisher=None, max_frame_bytes=6000):
         publisher = publisher or SnapshotPublisher(SOURCE, max_frame_bytes=max_frame_bytes)
         frames, _ = publisher.prepare(observation)
         # The wire form: what `encode` sends is what the receiver parses.
@@ -171,6 +174,7 @@ staging_order = ["chris", "namespace", "github"]
         for collection in ("batches", "inputs", "members", "attempts", "tasks", "events", "claims", "workers"):
             self.assertTrue(observation[collection], collection)
         self.assertTrue(any(t.get("progress") for t in observation["tasks"]))
+        self.assertTrue(any(t.get("claim_history", {}).get("recent_releases") for t in observation["tasks"]))
         self.assertEqual(observation["dispatch_config"]["revision"], self.canonical)
         frames = self.frames(observation)
         self.assertGreater(len(frames), 1, "a small frame limit exercises multi-frame snapshots")

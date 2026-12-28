@@ -85,7 +85,10 @@ release_fetch() {
     git clone --quiet "$url" "$checkout" || _release_die "cannot clone $url"
   fi
   _release_log "fetching origin into $checkout"
-  git -C "$checkout" fetch --quiet --prune origin || _release_die "cannot fetch origin into $checkout"
+  # Automatic maintenance runs in the foreground: a detached one would inherit the installer's
+  # locks (the releases lock, install-repair.sh's hold on new claims) and keep them after it exits.
+  git -C "$checkout" -c gc.autoDetach=false -c maintenance.autoDetach=false fetch --quiet --prune origin \
+    || _release_die "cannot fetch origin into $checkout"
   git -C "$checkout" rev-parse --verify --quiet "${revision}^{commit}" || _release_die "unknown revision $revision"
 }
 

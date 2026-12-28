@@ -211,6 +211,28 @@ class LiveUse(unittest.TestCase):
             self.assertTrue(lu.live_users(self.root))
             self.assertIsNone(retention.mount_points())
 
+    @unittest.skipUnless(sys.platform == "darwin", "native macOS process identity")
+    def test_darwin_owner_birth_with_a_minimal_path(self):
+        # cron, or any parent that passes a short PATH, may leave /usr/sbin (where sysctl lives) off it.
+        # Owner identities must still be recorded, and a live owner must not look stopped.
+        live = lu.process_owner()
+        code = (
+            "import json, sys; from tauceti_worker import live_use as lu; "
+            "print(json.dumps([lu.process_owner(), lu.owner_stopped(json.loads(sys.argv[1]))]))"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code, json.dumps(live)],
+            cwd=Path(__file__).resolve().parents[1],
+            env={**os.environ, "PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        owner, stopped = json.loads(result.stdout)
+        self.assertEqual(owner["boot"], live["boot"])
+        self.assertFalse(stopped)
+
     @unittest.skipUnless(sys.platform == "darwin", "native macOS process observations")
     def test_native_darwin_process_references_and_owner_birth(self):
         import select

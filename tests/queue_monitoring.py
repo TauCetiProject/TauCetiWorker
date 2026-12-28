@@ -158,6 +158,97 @@ url = "https://private.invalid"
         self.assertEqual(exported["workers"][0]["id"], monitoring.worker_alias("repair-a"))
         self.assertEqual(exported["workers"][0]["errors"], 0)
 
+    def test_open_task_claim_history_tells_a_looping_repair_from_a_working_one(self):
+        sentinel = "DO_NOT_PUBLISH_SECRET"
+        self.github.admins.add("admin-worker")
+        self.controller.set_setting("claim_ttl_seconds", 3600, "test")
+        batch = self.controller._head()
+        task_id = self.controller._create_task(batch, "repair", batch["base"], [], self.clock())
+        reasons = ["agent_failed", "agent_failed", f"{sentinel} free text", "agent_failed"]
+        for reason in reasons:
+            claim = self.controller.claim_task("fixture", "admin-worker")
+            self.assertEqual(claim.task_id, task_id)
+            self.clock.advance(1200)
+            self.controller.release_task(task_id, claim.claim_token, reason, sentinel)
+            self.clock.advance(60)
+        current = self.controller.claim_task("fixture", "admin-worker")
+        self.controller.store.update("claims", {"token": current.claim_token}, token=sentinel)
+        exported = self.export()
+        self.assertNotIn(sentinel, json.dumps(exported))
+        [task] = [t for t in exported["tasks"] if t["id"] == str(task_id)]
+        history = task["claim_history"]
+        self.assertEqual(history["claims"], 5)
+        self.assertEqual(history["submissions"], 0)
+        self.assertIsNone(history["last_submission_at"])
+        self.assertEqual(history["releases_since_submission"], 4)
+        self.assertEqual(
+            [r["reason"] for r in history["recent_releases"]], ["agent_failed", "other", "agent_failed", "agent_failed"]
+        )
+        newest = history["recent_releases"][0]
+        self.assertEqual(newest["released_at"], monitoring.iso(self.clock() - 60))
+        self.assertEqual(newest["claimed_at"], monitoring.iso(self.clock() - 1260))
+        # The current claim is the public active claim, by worker alias only.
+        [claim] = [c for c in exported["claims"] if c["task_id"] == str(task_id)]
+        self.assertEqual(claim["worker"], monitoring.worker_alias("fixture"))
+
+        # A submission resets the count of releases that delivered nothing.
+        self.controller.store.insert(
+            "submissions",
+            task_id=task_id,
+            claim_id=None,
+            tip=batch["tip"],
+            accepted=0,
+            reason=sentinel,
+            created_at=self.clock(),
+        )
+        self.controller.store.update("tasks", {"id": task_id}, submissions=1)
+        self.clock.advance(60)
+        history = next(t for t in self.export()["tasks"] if t["id"] == str(task_id))["claim_history"]
+        self.assertEqual(history["submissions"], 1)
+        self.assertEqual(history["last_submission_at"], monitoring.iso(self.clock() - 60))
+        self.assertEqual(history["releases_since_submission"], 0)
+        self.assertEqual(len(history["recent_releases"]), 4)
+
+        # Only open tasks carry a history, and at most RECENT_RELEASES releases.
+        with patch.object(monitoring, "RECENT_RELEASES", 2):
+            self.assertEqual(
+                len(
+                    next(t for t in self.export()["tasks"] if t["id"] == str(task_id))["claim_history"][
+                        "recent_releases"
+                    ]
+                ),
+                2,
+            )
+        self.controller.store.update("tasks", {"id": task_id}, state="superseded")
+        self.assertNotIn("claim_history", next(t for t in self.export()["tasks"] if t["id"] == str(task_id)))
+
+    def test_recent_releases_are_newest_released_first(self):
+        # Releases are ordered by release time, not by claim id, and a long worker-supplied reason is
+        # replaced inside SQLite before it reaches the projection.
+        self.github.admins.add("admin-worker")
+        self.controller.set_setting("claim_ttl_seconds", 3600, "test")
+        batch = self.controller._head()
+        task_id = self.controller._create_task(batch, "repair", batch["base"], [], self.clock())
+        for reason in ("agent_failed", "x" * 100_000, "expired"):
+            claim = self.controller.claim_task("fixture", "admin-worker")
+            self.clock.advance(600)
+            self.controller.release_task(task_id, claim.claim_token, reason, "")
+            self.clock.advance(60)
+        first = min(r["id"] for r in self.controller.store.rows("claims", {"task_id": task_id}))
+        self.controller.store.update("claims", {"id": first}, released_at=self.clock() + 30)
+        self.clock.advance(60)
+        history = next(t for t in self.export()["tasks"] if t["id"] == str(task_id))["claim_history"]
+        self.assertEqual([r["reason"] for r in history["recent_releases"]], ["agent_failed", "expired", "other"])
+        self.assertEqual(history["releases_since_submission"], 3)
+
+    def test_legacy_task_counters_are_unknown_not_zero(self):
+        self.controller.store.execute("ALTER TABLE tasks DROP COLUMN claims")
+        batch = self.controller._head()
+        task_id = self.controller._create_task(batch, "repair", batch["base"], [], self.clock())
+        history = next(t for t in self.export()["tasks"] if t["id"] == str(task_id))["claim_history"]
+        self.assertIsNone(history["claims"])
+        self.assertEqual(history["submissions"], 0)
+
     def test_canonical_tip_uses_the_existing_status_fact(self):
         value = self.export(status={"canonical_sha": "a" * 40, "service": {"now": self.clock()}})
         self.assertEqual(value["canonical_sha"], "a" * 40)

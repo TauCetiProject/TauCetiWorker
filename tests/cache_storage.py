@@ -6,6 +6,7 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -38,6 +39,7 @@ class Storage(unittest.TestCase):
         )
         self.env.start()
         self.addCleanup(self.env.stop)
+        os.environ.pop("TAUCETI_CACHE_FREE_FLOOR_GIB", None)  # the default floor, on the mocked disk below
         from tauceti_worker import activity
 
         assert cache.root() == self.pool and activity.root() == self.root / "activity", "unisolated test"
@@ -140,6 +142,22 @@ class Storage(unittest.TestCase):
             result = storage.collect([], deadline=time.monotonic() + 600)
         self.assertEqual(result["deferred"], ["shared-cache-inventory"])
         self.assertFalse(old.exists())
+
+    def test_an_expired_entry_reused_before_its_lock_is_taken_is_kept(self):
+        old = self.entry(age=4 * 86400)
+        real = cache.locked
+
+        def reused_first(pool, key, **kwargs):
+            # A round hydrated the entry (refreshing its stamp) after the collector sorted it as
+            # expired but before the collector's exclusive lock.
+            if key == old.name:
+                os.utime(old / "entry.json", None)
+            return real(pool, key, **kwargs)
+
+        with patch.object(cache, "locked", reused_first):
+            result = storage.collect([], deadline=time.monotonic() + 600)
+        self.assertTrue((old / "entry.json").is_file())
+        self.assertNotIn(str(old), result["removed"])
 
     def test_overlapping_roots_still_count_each_file_once(self):
         outer = self.root / "outer"
@@ -306,8 +324,82 @@ class Storage(unittest.TestCase):
             storage.admit(SimpleNamespace(state=self.root))
         self.assertFalse(marker.exists())
         self.assertEqual(storage.headroom(3500 * gib, storage.CRITICAL), 20 * gib)
-        self.assertEqual(storage.headroom(3500 * gib, storage.LOW), 40 * gib)
-        self.assertEqual(storage.headroom(3500 * gib, storage.TARGET), 60 * gib)
+        self.assertEqual(storage.headroom(3500 * gib, storage.LOW, scaled=False), 40 * gib)
+
+    def test_collection_reserves_grow_on_very_large_disks_but_admission_keeps_its_floor(self):
+        # A 60 GiB host disk alarm must not fire before a large host's collector reclaims
+        # anything (chungus2, decision 411); smaller disks keep the fixed and percentage reserves.
+        gib = 1024**3
+        for total, low, target in ((3500, 87.5, 105), (1000, 40, 60), (1600, 40, 60), (200, 30, 40)):
+            self.assertEqual(storage.headroom(total * gib, storage.LOW), int(low * gib), total)
+            self.assertEqual(storage.headroom(total * gib, storage.TARGET), int(target * gib), total)
+            self.assertEqual(storage.headroom(total * gib, storage.CRITICAL), min(20 * gib, int(total * gib * 0.05)))
+            self.assertEqual(storage.headroom(total * gib, storage.LOW, scaled=False), min(40, low) * gib, total)
+        self.assertGreater(storage.headroom(3500 * gib, storage.LOW), 60 * gib)
+        self.assertLess(storage.headroom(1599 * gib, storage.LOW), 41 * gib)
+
+    def test_large_disk_admits_and_asks_for_collection_between_the_floors(self):
+        gib = 1024**3
+        marker = self.root / "activity" / f"critical-{self.root.stat().st_dev}.json"
+        atomic_json(marker, dict(active=True))
+        usage = shutil._ntuple_diskusage(3500 * gib, 3430 * gib, 70 * gib)
+        with (
+            patch.object(storage.shutil, "disk_usage", return_value=usage),
+            patch.object(retention, "request_cleanup") as requested,
+        ):
+            storage.admit(SimpleNamespace(state=self.root))  # 70 GiB free: above the 40 GiB recovery
+        requested.assert_called_once_with()  # and below the 87.5 GiB collection reserve
+        self.assertFalse(marker.exists())
+
+    def test_large_disk_collects_below_its_scaled_reserve(self):
+        gib = 1024**3
+        young = self.entry(age=3600)
+        usage = shutil._ntuple_diskusage(3500 * gib, 3430 * gib, 70 * gib)
+        with patch.object(storage.shutil, "disk_usage", return_value=usage):
+            result = storage.collect([])
+        self.assertFalse(young.exists(), "70 GiB free on 3.5 TiB is pressure: no waiting for age")
+        self.assertTrue(result["pressure"])
+        kept = self.entry("b" * 16, age=3600)
+        usage = shutil._ntuple_diskusage(3500 * gib, 3390 * gib, 110 * gib)
+        with patch.object(storage.shutil, "disk_usage", return_value=usage):
+            result = storage.collect([])
+        self.assertTrue(kept.exists(), "110 GiB free is above the 105 GiB target")
+        self.assertFalse(result["pressure"])
+
+    def test_large_disk_collects_from_the_last_inventory_above_the_fixed_walk_trigger(self):
+        gib = 1024**3
+        usage = shutil._ntuple_diskusage(3500 * gib, 3430 * gib, 70 * gib)
+        with patch.object(storage.shutil, "disk_usage", return_value=usage):
+            storage.collect([])  # a fresh full inventory
+            young = self.entry(age=3600)
+            with patch.object(storage, "inventory", wraps=storage.inventory) as walked:
+                result = storage.collect([])
+        walked.assert_not_called()  # a walk waits for 60 GiB free, as on any fleet disk
+        self.assertEqual(result["inventory"]["mode"], "estimated")
+        self.assertFalse(young.exists())
+
+    def test_the_canonical_sweep_is_not_urgent_once_bundle_deletion_restores_the_target(self):
+        from tauceti_worker import canonical_store
+
+        gib = 1024**3
+        self.entry(age=3600)
+        low = shutil._ntuple_diskusage(3500 * gib, 3430 * gib, 70 * gib)
+        high = shutil._ntuple_diskusage(3500 * gib, 3390 * gib, 110 * gib)
+        state = dict(usage=low)
+        real_remove = retention.remove
+
+        def remove(*args, **kwargs):
+            state["usage"] = high
+            return real_remove(*args, **kwargs)
+
+        with (
+            patch.object(storage.shutil, "disk_usage", side_effect=lambda path: state["usage"]),
+            patch.object(retention, "remove", side_effect=remove),
+            patch.object(canonical_store, "sweep", return_value=0) as sweep,
+        ):
+            storage.collect([])
+        self.assertIs(state["usage"], high)
+        self.assertFalse(sweep.call_args.kwargs["urgent"])
 
     def test_live_checkout_hardlinks_do_not_flush_pool_or_request_recycle(self):
         entry = self.entry()
@@ -332,6 +424,97 @@ class Storage(unittest.TestCase):
         self.assertFalse(request["workers"])
         self.assertEqual((current / "data").read_bytes(), b"x" * 8192)
 
+    def module_entry(self, key, olean, shared):
+        """An entry with its own .olean and a .c that is one inode with other entries' .c."""
+        entry = self.pool / "entries" / key
+        entry.mkdir(parents=True)
+        (entry / olean).write_bytes(key.encode() * 512)
+        os.link(shared, entry / shared.name)
+        atomic_json(entry / "entry.json", {"data": {"o": [olean], "i": [], "c": shared.name}})
+        return entry
+
+    def busy_checkout(self, *paths):
+        state = self.root / "worker"
+        build = state / "checkout/.lake/build"
+        build.mkdir(parents=True, exist_ok=True)
+        for path in paths:
+            os.link(path, build / path.name)
+        return SimpleNamespace(wid="one", state=state, checkout=state / "checkout")
+
+    def test_a_busy_checkout_protects_the_entry_it_uses_not_older_versions_sharing_a_file(self):
+        shared = self.root / ("c" * 16 + ".c")
+        shared.write_bytes(b"c" * 4096)
+        current = self.module_entry("a" * 16, "1" * 16 + ".olean", shared)
+        older = self.module_entry("b" * 16, "2" * 16 + ".olean", shared)
+        cfg = self.busy_checkout(current / ("1" * 16 + ".olean"), shared)
+        with (
+            patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"}),
+            patch.object(retention, "workspace_idle", return_value=False),
+        ):
+            result = storage.collect([cfg])
+        self.assertEqual(result["inventory"]["mode"], "full")
+        self.assertTrue(current.exists())  # the checkout links its olean: in use
+        self.assertFalse(older.exists())  # only its .c is the checkout's: not in use
+        self.assertEqual((cfg.checkout / ".lake/build" / shared.name).read_bytes(), b"c" * 4096)
+
+    def collect_busy(self, cfg, inventory=None):
+        with (
+            patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"}),
+            patch.object(retention, "workspace_idle", return_value=False),
+            patch.object(storage, "inventory", inventory or storage.inventory),
+        ):
+            return storage.collect([cfg])
+
+    def test_a_busy_checkout_linking_an_entrys_own_archive_protects_it(self):
+        shared = self.root / ("c" * 16 + ".c")
+        shared.write_bytes(b"c" * 4096)
+        entry = self.module_entry("a" * 16, "1" * 16 + ".olean", shared)
+        archive = entry / ("e" * 16 + ".ltar")
+        archive.write_bytes(b"l" * 4096)
+        data = json.loads((entry / "entry.json").read_text())["data"]
+        atomic_json(entry / "entry.json", {"data": dict(data, l=archive.name)})
+        self.collect_busy(self.busy_checkout(archive, shared))
+        self.assertTrue(entry.exists())
+
+    def test_an_entry_missing_a_listed_output_is_judged_by_every_file(self):
+        shared = self.root / ("c" * 16 + ".c")
+        shared.write_bytes(b"c" * 4096)
+        entry = self.module_entry("a" * 16, "1" * 16 + ".olean", shared)
+        data = json.loads((entry / "entry.json").read_text())["data"]
+        atomic_json(entry / "entry.json", {"data": dict(data, o=data["o"] + ["2" * 16 + ".olean"])})
+        self.collect_busy(self.busy_checkout(shared))
+        self.assertTrue(entry.exists())
+
+    def test_an_output_linked_after_the_walk_keeps_its_entry(self):
+        shared = self.root / ("c" * 16 + ".c")
+        shared.write_bytes(b"c" * 4096)
+        olean = "1" * 16 + ".olean"
+        entry = self.module_entry("a" * 16, olean, shared)
+        cfg = self.busy_checkout(shared)
+        walk = storage.inventory
+
+        def walk_then_restore(*args, **kwargs):
+            result = walk(*args, **kwargs)
+            os.link(entry / olean, cfg.checkout / ".lake/build" / olean)  # a build restores it now
+            return result
+
+        self.collect_busy(cfg, walk_then_restore)
+        self.assertTrue(entry.exists())
+
+    def test_an_estimated_collection_decides_on_an_entrys_outputs_alone(self):
+        storage.collect([])
+        shared = self.root / ("c" * 16 + ".c")
+        shared.write_bytes(b"c" * 4096)
+        current = self.module_entry("a" * 16, "1" * 16 + ".olean", shared)
+        older = self.module_entry("b" * 16, "2" * 16 + ".olean", shared)
+        for entry in (current, older):
+            os.utime(entry / "entry.json", (time.time() - 4 * 86400,) * 2)
+        self.busy_checkout(current / ("1" * 16 + ".olean"), shared)
+        result = storage.collect([])
+        self.assertEqual(result["inventory"]["mode"], "estimated")
+        self.assertTrue(current.exists())  # its olean is linked outside the pool: the inventory decides
+        self.assertFalse(older.exists())
+
     def test_pressure_requests_one_old_worker_and_obeys_cooldown(self):
         configs = []
         for index in (1, 2, 3):
@@ -351,7 +534,9 @@ class Storage(unittest.TestCase):
                 retention.locked(configs[1].state / "round.lock"),
             ):
                 self.assertEqual(storage.collect(configs)["private_reclamation_worker"], "3")
-                self.assertEqual(storage.collect(configs, opened=None)["private_reclamation_worker"], "1")
+                # Without open-file observations no worker is known to have no loop: a loop keeps
+                # its Lake store, so those bytes select nobody.
+                self.assertIsNone(storage.collect(configs, opened=None)["private_reclamation_worker"])
                 with retention.locked(configs[2].state / "round.lock"):
                     self.assertEqual(storage.collect(configs)["private_reclamation_worker"], "1")
             first = storage.collect(configs)
@@ -359,6 +544,28 @@ class Storage(unittest.TestCase):
             atomic_json(configs[0].state / "cache-generation.json", dict(started_at=1, last_pressure_at=time.time()))
             second = storage.collect(configs)
         self.assertEqual(second["private_reclamation_worker"], "2")
+
+    def test_pressure_never_asks_a_live_loop_for_its_lake_store(self):
+        configs = []
+        for index in (1, 2):
+            state = self.root / str(index)
+            private = state / "home/.cache/lake"
+            private.mkdir(parents=True)
+            (private / "unused").write_bytes(b"x" * 8192)
+            (state / "instance.lock").touch()
+            atomic_json(state / "cache-generation.json", dict(started_at=index))
+            configs.append(SimpleNamespace(wid=str(index), state=state, checkout=state / "checkout"))
+        info = (configs[0].state / "instance.lock").stat()
+        live = {(info.st_dev, info.st_ino)}  # worker 1's loop holds its instance lock
+        with (
+            patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001", "TAUCETI_CACHE_CAP_INVENTORY_HOURS": "0"}),
+            patch.object(storage, "MIN_PRIVATE_RECLAIM", 4096),
+        ):
+            # Worker 1 started first, so it would be asked; its loop would refetch the store.
+            self.assertEqual(storage.collect(configs, opened=live)["private_reclamation_worker"], "2")
+            info = (configs[1].state / "instance.lock").stat()
+            live.add((info.st_dev, info.st_ino))
+            self.assertIsNone(storage.collect(configs, opened=live)["private_reclamation_worker"])
 
     def test_private_pressure_collection_works_without_shared_cache(self):
         shutil.rmtree(self.pool)
@@ -434,8 +641,8 @@ class Storage(unittest.TestCase):
     def test_low_free_space_or_growth_past_the_cap_takes_a_full_inventory(self):
         storage.collect([])
         total = shutil.disk_usage(self.root).total
-        near = shutil._ntuple_diskusage(total, total - storage.headroom(total, storage.TARGET) + 1, 0)
-        near = near._replace(free=storage.headroom(total, storage.TARGET) - 1)
+        near = shutil._ntuple_diskusage(total, total - storage.headroom(total, storage.TARGET, scaled=False) + 1, 0)
+        near = near._replace(free=storage.headroom(total, storage.TARGET, scaled=False) - 1)
         with (
             patch.object(storage.shutil, "disk_usage", return_value=near),
             patch.object(storage, "inventory", wraps=storage.inventory) as walked,
@@ -520,7 +727,7 @@ class Storage(unittest.TestCase):
         with patch.object(storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline")):
             storage.collect([], now=time.time() + 2 * storage.INVENTORY_INTERVAL)
         total = shutil.disk_usage(self.root).total
-        low = shutil._ntuple_diskusage(total, total, storage.headroom(total, storage.TARGET) - 1)
+        low = shutil._ntuple_diskusage(total, total, storage.headroom(total, storage.TARGET, scaled=False) - 1)
         with (
             patch.object(storage.shutil, "disk_usage", return_value=low),
             patch.object(storage, "inventory", wraps=storage.inventory) as walked,
@@ -567,7 +774,7 @@ class Storage(unittest.TestCase):
         self.age_inventory(attempted_at=storage.INVENTORY_RETRY)
         old = self.entry(age=4 * 86400)
         total = shutil.disk_usage(self.root).total
-        low = shutil._ntuple_diskusage(total, total, storage.headroom(total, storage.TARGET) - 1)
+        low = shutil._ntuple_diskusage(total, total, storage.headroom(total, storage.TARGET, scaled=False) - 1)
         seen = {}
 
         def walk(*args, abort=None, **kwargs):
@@ -617,7 +824,7 @@ class Storage(unittest.TestCase):
         with patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"}):
             storage.collect([])
             total = shutil.disk_usage(self.root).total
-            low = shutil._ntuple_diskusage(total, total, storage.headroom(total, storage.TARGET) - 1)
+            low = shutil._ntuple_diskusage(total, total, storage.headroom(total, storage.TARGET, scaled=False) - 1)
             with (
                 patch.object(storage.shutil, "disk_usage", return_value=low),
                 patch.object(storage, "inventory", wraps=storage.inventory) as walked,
@@ -699,6 +906,384 @@ class Storage(unittest.TestCase):
     def test_a_dry_run_records_no_inventory(self):
         storage.collect([], dry=True)
         self.assertFalse((self.root / "activity/cache-inventory.json").exists())
+
+    # -- Below the low-water mark: idle workers' build trees go, then the entries they linked ------
+
+    def free(self, bytes_free):
+        total = shutil.disk_usage(self.root).total
+        return patch.object(
+            storage.shutil, "disk_usage", return_value=shutil._ntuple_diskusage(total, total, bytes_free)
+        )
+
+    def low_water(self, delta):
+        return storage.headroom(shutil.disk_usage(self.root).total, storage.LOW, scaled=False) + delta
+
+    def worker(self, wid, entry, *, parked=True):
+        """A worker between rounds whose build tree (parked, as on a worktree host, or in its
+        checkout) and Lake store link ``entry``'s payload, with a dependency checkout beside it."""
+        state = self.root / "workers" / wid
+        checkout = state / "checkout"
+        lake = checkout.with_name("checkout.lake-between-rounds") if parked else checkout / ".lake"
+        build, store = lake / "build", state / "home/.cache/lake"
+        for directory in (build / "lib", store, lake / "packages/mathlib/.lake/build"):
+            directory.mkdir(parents=True, exist_ok=True)
+        os.link(entry / "data", build / "lib" / "data")
+        os.link(entry / "data", store / "data")
+        (lake / "packages/mathlib/.lake/build/Mathlib.olean").write_bytes(b"m" * 4096)
+        (state / "round.lock").touch()
+        return SimpleNamespace(wid=wid, state=state, checkout=checkout)
+
+    def test_below_the_low_water_mark_idle_build_trees_go_and_free_their_pool_entries(self):
+        idle_entry, in_checkout_entry, busy_entry = self.entry("a" * 16), self.entry("b" * 16), self.entry("c" * 16)
+        idle = self.worker("idle", idle_entry)
+        in_checkout = self.worker("in-checkout", in_checkout_entry, parked=False)
+        busy = self.worker("busy", busy_entry)
+        held = busy.state / "round.lock"
+        opened = {(held.stat().st_dev, held.stat().st_ino)}  # its round holds round.lock open
+        with (
+            self.free(self.low_water(-1)),
+            patch.object(storage, "inventory", side_effect=AssertionError("walked")),
+        ):
+            result = storage.collect([idle, in_checkout, busy], opened=opened)
+        for cfg in (idle, in_checkout):
+            lake = cfg.checkout.with_name("checkout.lake-between-rounds") if cfg is idle else cfg.checkout / ".lake"
+            self.assertFalse((lake / "build").exists())
+            self.assertEqual([path.name for path in cfg.state.glob("*retention-deleting")], [])
+            self.assertFalse((cfg.state / "home/.cache/lake").exists())
+            self.assertTrue((lake / "packages/mathlib/.lake/build/Mathlib.olean").exists())
+        self.assertFalse(idle_entry.exists())  # only the pool linked it once the trees went
+        self.assertFalse(in_checkout_entry.exists())
+        busy_build = busy.checkout.with_name("checkout.lake-between-rounds") / "build/lib/data"
+        self.assertEqual(busy_build.read_bytes(), b"x" * 8192)  # a round is running: untouched
+        self.assertTrue((busy.state / "home/.cache/lake/data").exists())
+        self.assertEqual(result["idle_build_trees"]["workers"], [str(idle.state), str(in_checkout.state)])
+        self.assertEqual(result["inventory"]["mode"], "skipped")  # no walk this far below
+        self.assertEqual(result["inventory"]["reason"], "low free space")
+        self.assertNotIn("deferred", result)
+
+    def test_a_worker_whose_round_lock_is_taken_keeps_its_build_tree(self):
+        cfg = self.worker("one", self.entry())
+        with self.free(self.low_water(-1)), retention.locked(cfg.state / "round.lock"):
+            result = storage.collect([cfg], opened=set())
+        self.assertTrue((cfg.checkout.with_name("checkout.lake-between-rounds") / "build/lib/data").exists())
+        self.assertNotIn("idle_build_trees", result)
+        self.assertIn(f"{cfg.state}: a round is running", result["protected"])
+
+    def test_a_build_tree_a_process_uses_is_kept(self):
+        cfg = self.worker("one", self.entry())
+        build = cfg.checkout.with_name("checkout.lake-between-rounds") / "build"
+        store = cfg.state / "home/.cache/lake"
+
+        def users(self, path, *, after=None):
+            return ["4242 lean"] if path == build else []
+
+        with self.free(self.low_water(-1)), patch.object(retention.ProcessReferences, "users", users):
+            result = storage.collect([cfg], opened=set())
+        self.assertTrue((build / "lib/data").exists())
+        self.assertTrue(store.exists())  # the store serves the checkout in use
+        self.assertIn(f"{build}: in use", result["protected"])
+
+    def test_a_process_working_in_the_checkout_keeps_its_build_tree(self):
+        cfg = self.worker("one", self.entry(), parked=False)
+        (cfg.checkout / "README.md").write_text("source")
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], cwd=cfg.checkout)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        with self.free(self.low_water(-1)):
+            result = storage.collect([cfg], opened=set())
+        self.assertTrue((cfg.checkout / ".lake/build/lib/data").exists())
+        self.assertTrue((cfg.state / "home/.cache/lake/data").exists())
+        self.assertNotIn("idle_build_trees", result)
+
+    def test_a_parked_source_build_tree_goes_without_its_worktree(self):
+        entry = self.entry()
+        cfg = self.worker("one", self.entry("b" * 16))
+        parked = cfg.state / "sources/forgejo/checkout.lake-between-rounds/build"
+        parked.mkdir(parents=True)
+        os.link(entry / "data", parked / "data")
+        with self.free(self.low_water(-1)):
+            storage.collect([cfg], opened=set())
+        self.assertFalse(parked.exists())
+        self.assertFalse(entry.exists())
+
+    def test_a_tree_two_configurations_claim_is_left(self):
+        cfg = self.worker("one", self.entry())
+        alias = SimpleNamespace(wid="one", state=self.root / "other-root/one", checkout=cfg.checkout)
+        alias.state.mkdir(parents=True)
+        with self.free(self.low_water(-1)):
+            storage.collect([cfg, alias], opened=set())
+        self.assertTrue((cfg.checkout.with_name("checkout.lake-between-rounds") / "build/lib/data").exists())
+        self.assertFalse((cfg.state / "home/.cache/lake").exists())  # its own: one owner
+
+    def test_an_estimate_is_not_used_once_build_trees_went(self):
+        with patch.dict(os.environ, {"TAUCETI_CACHE_MAX_GIB": "0.000001"}):
+            storage.collect([])
+            cfg = self.worker("one", self.entry())
+            young = self.entry("b" * 16, age=3600)
+            calls = []
+
+            def reclaim(configs, report, **kwargs):
+                calls.append(configs)
+                report["idle_build_trees"] = dict(workers=[str(cfg.state)], freed_bytes=0)
+                return 0
+
+            with patch.object(retention, "reclaim_idle_build_trees", reclaim):
+                result = storage.collect([cfg], opened=set())
+        self.assertEqual(calls, [[cfg]])
+        self.assertEqual(
+            (result["inventory"]["mode"], result["inventory"]["reason"]), ("skipped", "build trees reclaimed")
+        )
+        self.assertTrue(young.exists())  # not urgent from a stale estimate
+
+    def test_without_open_file_observations_no_build_tree_goes(self):
+        cfg = self.worker("one", self.entry())
+        with self.free(self.low_water(-1)):
+            storage.collect([cfg], opened=None)
+        self.assertTrue((cfg.checkout.with_name("checkout.lake-between-rounds") / "build/lib/data").exists())
+
+    def test_above_the_low_water_mark_build_trees_stay(self):
+        entry = self.entry()
+        cfg = self.worker("one", entry)
+        with self.free(self.low_water(1)):
+            result = storage.collect([cfg], opened=set())
+        self.assertTrue((cfg.checkout.with_name("checkout.lake-between-rounds") / "build/lib/data").exists())
+        self.assertTrue((cfg.state / "home/.cache/lake/data").exists())
+        self.assertNotIn("idle_build_trees", result)
+        self.assertEqual(result["inventory"]["mode"], "full")  # under the target: a walk decides
+
+    def test_a_dry_run_below_the_low_water_mark_changes_nothing(self):
+        entry = self.entry()
+        cfg = self.worker("one", entry)
+        with self.free(self.low_water(-1)):
+            result = storage.collect([cfg], opened=set(), dry=True)
+        build = cfg.checkout.with_name("checkout.lake-between-rounds") / "build"
+        self.assertTrue((build / "lib/data").exists())
+        self.assertIn(str(build), result["removed"])
+        self.assertFalse((cfg.state / "build-tree.lock").exists())
+        self.assertTrue(entry.exists())
+
+    def test_a_build_tree_deletion_left_behind_is_finished(self):
+        cfg = self.worker("one", self.entry())
+        lake = cfg.checkout.with_name("checkout.lake-between-rounds")
+        staged = cfg.state / ("checkout.parked-build" + retention.IDLE_TRASH)
+        store = cfg.state / ("home/.cache/lake" + retention.IDLE_TRASH)
+        (lake / "build").rename(staged)
+        (cfg.state / "home/.cache/lake").rename(store)
+        with self.free(self.low_water(-1)), retention.locked(cfg.state / "round.lock"):
+            storage.collect([cfg], opened=set())  # its round runs: only the leftovers go
+        self.assertFalse(staged.exists())
+        self.assertFalse(store.exists())
+
+    def test_a_walk_missed_under_short_space_is_not_repeated_every_run(self):
+        storage.collect([])
+        between = (
+            self.low_water(0) + storage.headroom(shutil.disk_usage(self.root).total, storage.TARGET, scaled=False)
+        ) // 2
+        with self.free(between):
+            with patch.object(storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline")):
+                self.assertEqual(storage.collect([])["inventory"]["mode"], "deferred")
+            with patch.object(storage, "inventory", side_effect=AssertionError("walked")):
+                result = storage.collect([])
+            self.assertEqual(result["inventory"]["mode"], "unknown")  # deletion goes on without one
+            self.age_inventory(attempted_at=storage.INVENTORY_RETRY)
+            with patch.object(storage, "inventory", wraps=storage.inventory) as walked:
+                self.assertEqual(storage.collect([])["inventory"]["reason"], "free space")
+        self.assertEqual(walked.call_count, 1)
+
+    # The free-space floor (FREE_FLOOR_GIB): a shared 3.5 TiB disk that often has 60 to 120 GiB free.
+
+    def disk(self, free_gib, total_gib=3500):
+        gib = 1024**3
+        return shutil._ntuple_diskusage(total_gib * gib, (total_gib - free_gib) * gib, free_gib * gib)
+
+    def canonical_object(self, name, *, linked=False):
+        from tauceti_worker import canonical_store
+
+        path = canonical_store.store(self.pool) / "objects" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * 8192)
+        if linked:  # a checkout's build output, hard-linked to the object
+            checkout = self.root / "checkout" / name
+            checkout.parent.mkdir(parents=True, exist_ok=True)
+            os.link(path, checkout)
+        return path
+
+    def test_the_floor_is_a_fixed_size_set_per_host(self):
+        gib = 1024**3
+        self.assertEqual(storage.free_floor(3500 * gib), 100 * gib)  # not 5% (175 GiB) of a large disk
+        self.assertEqual(storage.free_floor(1000 * gib), 100 * gib)
+        self.assertEqual(storage.free_floor(200 * gib), 30 * gib)  # never above 15% of a small disk
+        for raw, expected in (("150", 150 * gib), ("0", 0), ("0.5", gib // 2), ("-1", 100 * gib), ("soon", 100 * gib)):
+            with patch.dict(os.environ, {"TAUCETI_CACHE_FREE_FLOOR_GIB": raw}):
+                self.assertEqual(storage.free_floor(3500 * gib), expected, raw)
+        self.assertIn("TAUCETI_CACHE_FREE_FLOOR_GIB", retention.COLLECTOR_ENV)  # the timer's unit sees it
+
+    def test_below_the_floor_collection_is_urgent_above_the_low_water_mark(self):
+        young = self.entry(age=3600)
+        with patch.object(storage.shutil, "disk_usage", return_value=self.disk(95)):
+            result = storage.collect([])
+        self.assertFalse(young.exists(), "95 GiB free is under the 100 GiB floor: no waiting for age")
+        self.assertEqual(result["filesystems"][0]["floor_bytes"], 100 * 1024**3)
+        kept = self.entry("b" * 16, age=3600)
+        with (
+            patch.dict(os.environ, {"TAUCETI_CACHE_FREE_FLOOR_GIB": "0"}),
+            patch.object(storage.shutil, "disk_usage", return_value=self.disk(95)),
+        ):
+            storage.collect([])
+        self.assertTrue(kept.exists(), "without a floor 95 GiB is above the 87.5 GiB low-water mark")
+
+    def test_a_collection_turns_urgent_once_free_space_falls_below_the_floor(self):
+        from tauceti_worker import canonical_store
+
+        old = self.entry(age=retention.LIFETIME + 3600)
+        young = self.entry("b" * 16, age=3600)
+        state = dict(usage=self.disk(110))
+        real_remove = retention.remove
+
+        def remove(*args, **kwargs):
+            state["usage"] = self.disk(90)  # rounds stored builds meanwhile
+            return real_remove(*args, **kwargs)
+
+        with (
+            patch.object(storage.shutil, "disk_usage", side_effect=lambda path: state["usage"]),
+            patch.object(retention, "remove", side_effect=remove),
+            patch.object(canonical_store, "sweep", return_value=0) as sweep,
+        ):
+            storage.collect([])
+        self.assertFalse(old.exists())
+        self.assertFalse(young.exists(), "the next candidate saw free space under the floor")
+        self.assertTrue(sweep.call_args.kwargs["urgent"])
+
+    def test_admission_asks_for_collection_under_the_floor(self):
+        with (
+            patch.object(storage.shutil, "disk_usage", return_value=self.disk(95)),
+            patch.object(retention, "request_cleanup") as requested,
+        ):
+            storage.admit(SimpleNamespace(state=self.root))
+        requested.assert_called_once_with()
+
+    def test_a_store_above_the_floor_costs_one_statvfs(self):
+        orphan = self.canonical_object("a" * 16 + ".olean")
+        with (
+            patch.object(storage.shutil, "disk_usage", return_value=self.disk(150)),
+            patch.object(retention, "request_cleanup") as requested,
+            patch.object(retention, "open_files", side_effect=AssertionError("scanned")),
+        ):
+            self.assertIsNone(storage.keep_floor(self.pool))
+        requested.assert_not_called()
+        self.assertTrue(orphan.exists())
+
+    def test_a_store_the_round_waits_for_only_asks_the_collector(self):
+        orphan = self.canonical_object("a" * 16 + ".olean")
+        with (
+            patch.object(storage.shutil, "disk_usage", return_value=self.disk(80)),
+            patch.object(retention, "request_cleanup") as requested,
+        ):
+            self.assertIsNone(storage.keep_floor(self.pool, prune=False))
+        requested.assert_called_once_with()
+        self.assertTrue(orphan.exists())
+
+    def test_under_the_floor_a_store_prunes_only_objects_nothing_uses(self):
+        from tauceti_worker import canonical_store
+
+        directory = canonical_store.store(self.pool)
+        orphan = self.canonical_object("a" * 16 + ".olean")
+        linked = self.canonical_object("b" * 16 + ".olean", linked=True)
+        leased = self.canonical_object("c" * 16 + ".olean")
+        held = self.canonical_object("d" * 16 + ".olean")
+        (directory / "uses").mkdir(parents=True, exist_ok=True)
+        (directory / "uses" / "checkout.list").write_text(leased.name + "\n")
+        info = held.stat()
+        with (
+            patch.object(storage.shutil, "disk_usage", return_value=self.disk(80)),
+            patch.object(retention, "request_cleanup") as requested,
+            patch.object(retention, "open_files", return_value={(info.st_dev, info.st_ino)}),
+        ):
+            report = storage.keep_floor(self.pool)
+        requested.assert_called_once_with()
+        self.assertFalse(orphan.exists())
+        self.assertTrue(linked.exists(), "a checkout links it")
+        self.assertTrue(leased.exists(), "a checkout recorded it at its last relink")
+        self.assertTrue(held.exists(), "a process holds it open")
+        self.assertEqual(report["evicted_objects"], 1)
+        self.assertEqual(report["free_before"], 80 * 1024**3)
+        recorded = json.loads((directory / "floor-prune.json").read_text())
+        self.assertEqual(recorded["evicted_objects"], 1)
+        # One prune per host per FLOOR_PRUNE_SPACING: the next store only asks the collector.
+        again = self.canonical_object("e" * 16 + ".olean")
+        with (
+            patch.object(storage.shutil, "disk_usage", return_value=self.disk(80)),
+            patch.object(retention, "request_cleanup"),
+            patch.object(retention, "open_files", return_value=set()),
+        ):
+            self.assertIsNone(storage.keep_floor(self.pool))
+        self.assertTrue(again.exists())
+
+    def test_a_floor_prune_stops_once_free_space_is_back_above_the_floor(self):
+        from tauceti_worker import canonical_store
+
+        directory = canonical_store.store(self.pool)
+        objects = [self.canonical_object(c * 16 + ".olean") for c in "abcdef"]
+        expired = directory / "uses" / "gone.list"
+        expired.parent.mkdir(parents=True, exist_ok=True)
+        expired.write_text("")
+        os.utime(expired, (0, 0))
+        state = dict(usage=self.disk(80))
+        real_unlink = canonical_store.Guard.unlink
+
+        def unlink(guard, path, before, **kwargs):
+            state["usage"] = self.disk(120)  # the first eviction restores the floor
+            return real_unlink(guard, path, before, **kwargs)
+
+        with (
+            patch.object(storage, "FLOOR_CHECK_SECONDS", 0),
+            patch.object(storage.shutil, "disk_usage", side_effect=lambda path: state["usage"]),
+            patch.object(canonical_store.Guard, "unlink", unlink),
+            patch.object(retention, "request_cleanup"),
+            patch.object(retention, "open_files", return_value=set()),
+        ):
+            report = storage.keep_floor(self.pool)
+        self.assertEqual(report["evicted_objects"], 1)
+        self.assertEqual(sum(path.exists() for path in objects), 5)
+        self.assertTrue(expired.exists(), "lease expiry is the collector's: it can race a relink renewing it")
+
+    def test_a_floor_prune_keeps_out_of_a_pool_it_does_not_own(self):
+        from tauceti_worker import canonical_store
+
+        orphan = self.canonical_object("a" * 16 + ".olean")
+        atomic_json(self.pool / "owner.json", dict(version=1, uid=os.getuid() + 1))
+        with (
+            patch.object(storage.shutil, "disk_usage", return_value=self.disk(80)),
+            patch.object(retention, "request_cleanup") as requested,
+            patch.object(retention, "open_files", return_value=set()),
+        ):
+            self.assertIsNone(storage.keep_floor(self.pool))
+        requested.assert_not_called()
+        self.assertTrue(orphan.exists())
+        atomic_json(self.pool / "owner.json", dict(version=1, uid=os.getuid()))
+        elsewhere = self.root / "elsewhere"
+        os.rename(canonical_store.store(self.pool) / "objects", elsewhere)
+        (canonical_store.store(self.pool) / "objects").symlink_to(elsewhere)
+        with (
+            patch.object(storage.shutil, "disk_usage", return_value=self.disk(80)),
+            patch.object(retention, "request_cleanup"),
+            patch.object(retention, "open_files", return_value=set()),
+        ):
+            self.assertIsNone(storage.keep_floor(self.pool))
+        self.assertTrue((elsewhere / orphan.name).exists())
+
+    def test_a_floor_prune_never_runs_blind_waits_or_raises(self):
+        orphan = self.canonical_object("a" * 16 + ".olean")
+        low = patch.object(storage.shutil, "disk_usage", return_value=self.disk(80))
+        with low, patch.object(retention, "request_cleanup"), patch.object(retention, "open_files", return_value=None):
+            self.assertIsNone(storage.keep_floor(self.pool))  # open files unknown
+        self.assertTrue(orphan.exists())
+        with low, patch.object(retention, "request_cleanup"), patch.object(retention, "open_files", return_value=set()):
+            self.assertIsNone(storage.keep_floor(self.pool, stop=lambda: True))  # the next round wants the tree
+        self.assertTrue(orphan.exists())
+        with low, patch.object(retention, "request_cleanup", side_effect=RuntimeError("boom")):
+            self.assertIsNone(storage.keep_floor(self.pool))
+        self.assertTrue(orphan.exists())
 
 
 if __name__ == "__main__":

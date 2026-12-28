@@ -97,7 +97,7 @@ class Canonical(unittest.TestCase):
         cache_storage.initialize(self.pool)
         if self._testMethodName.startswith("test_real_lake"):
             return  # The real toolchain computes the Lake hashes.
-        for target, value in (("native", lambda *a: Path("helper")), ("hashes", fake_hashes)):
+        for target, value in (("native", lambda *a, **k: Path("helper")), ("hashes", fake_hashes)):
             patcher = patch.object(cache, target, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -549,6 +549,51 @@ class Canonical(unittest.TestCase):
         cache.hydrate(entry, private, "d" * 16)
         self.assertTrue((private / "outputs/TauCeti" / ("d" * 16 + ".json")).exists())
 
+    def test_hydration_rescans_before_deferring_a_payload_written_earlier(self):
+        """A scan taken while another round was still writing this entry's payload is stale."""
+        checkout = self.checkout("w", "TauCeti.A")
+        entry = self.entry_for(checkout)
+        name = paths(checkout)[0][1]
+        info = (entry / name).lstat()
+        report = {}
+        stale = canonical.Guard(writable={(info.st_dev, info.st_ino), (None, info.st_ino)}, report=report)
+        private = self.root / "other-store"
+        cache.hydrate(entry, private, "d" * 16, guard=stale)
+        self.assertEqual((private / "artifacts" / name).stat().st_ino, info.st_ino)
+        self.assertEqual(report.get("deferred_busy"), 1)  # The stale scan refused once.
+        # A payload still open for writing is refused by the fresh scan too.
+        other = self.root / "third-store"
+        os.chmod(entry / name, 0o644)
+        held = open(entry / name, "r+b")
+        self.addCleanup(held.close)
+        with self.assertRaises(cache.LinkDeferred):
+            cache.hydrate(entry, other, "d" * 16, guard=canonical.Guard())
+        self.assertFalse((other / "artifacts" / name).exists())
+
+    def test_a_link_source_that_changed_is_refused_even_after_a_rescan(self):
+        """The retry after a stale scan still compares against the first inspection."""
+
+        class Editing(canonical.Guard):
+            def link(self, source, before, target, **options):
+                if not edited:
+                    edited.append(1)
+                    source.write_bytes(b"rewritten after inspection")
+                return super().link(source, before, target, **options)
+
+        source = self.root / "payload.c"
+        for stale in (True, False):
+            edited = []
+            source.write_bytes(b"payload")
+            info = source.lstat()
+            writable = {(info.st_dev, info.st_ino)} if stale else set()
+            guard = Editing(writable=writable)
+            target = self.root / f"linked-{stale}" / "payload.c"
+            with self.assertRaises(cache.LinkDeferred):
+                cache.link(source, target, guard)
+            self.assertFalse(target.exists())
+            # Only a busy refusal rescans; a changed source is refused on the old scan.
+            self.assertEqual(guard._writable is not writable, stale)
+
     def expander(self, checkout):
         """`(expand, archive)`: `expand()` runs one CI expansion of an archive of `checkout`'s build."""
         payload = b"archive of " + checkout.name.encode()
@@ -734,6 +779,142 @@ class Canonical(unittest.TestCase):
         self.assertGreaterEqual(report.get("deferred_slow", 0), 1)
         cursor = next((canonical.store(self.pool) / "cursors").glob("*.json"))
         self.assertIn(str(stuck), json.loads(cursor.read_text())["slow"])
+
+    def test_a_deferred_last_file_leaves_the_pass_incomplete(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        objects = canonical.store(self.pool) / "objects"
+        held, held_name = max(paths(checkout), key=lambda pair: (pair[1], str(pair[0])))
+        setup = checkout / ".lake/build/ir/TauCeti/A.setup.json"
+
+        def unknown(program, paths, directory):
+            return {k: v for k, v in fake_hashes(program, paths, directory).items() if k != str(held)}
+
+        with patch.object(cache, "hashes", unknown):
+            first = self.relink(checkout)
+        self.assertTrue(first.get("incomplete"), first)
+        self.assertFalse((objects / held_name).exists())
+        self.assertTrue(setup.exists())
+        second = self.relink(checkout)
+        self.assertNotIn("incomplete", second)
+        self.assertEqual(held.stat().st_ino, (objects / held_name).stat().st_ino)
+        self.assertFalse(setup.exists())
+
+    def test_every_exhausted_slow_file_lets_a_pass_complete(self):
+        good = self.checkout("good", "TauCeti.A")
+        self.relink(good)  # Canonical objects exist, so convergence needs sha256.
+        checkout = self.checkout("w", "TauCeti.A")
+        stuck = {str(p) for p, _ in sorted(paths(checkout), key=lambda pair: pair[1])[:2]}
+        real_digest = canonical.digest
+
+        def slow(path, deadline=None):
+            if str(path) in stuck and deadline is not None:
+                raise TimeoutError("hashing reached the relink deadline")  # Always too slow.
+            return real_digest(path, deadline)
+
+        with patch.object(canonical, "digest", slow):
+            reports = [self.relink(checkout) for _ in range(5)]
+        # One long retry per pass: each stuck file gets one before the passes complete.
+        self.assertEqual([bool(r.get("incomplete")) for r in reports], [True, True, False, False, False], reports)
+        self.assertEqual(reports[-1]["deferred_slow"], 2)
+        cursor = next((canonical.store(self.pool) / "cursors").glob("*.json"))
+        self.assertEqual(set(json.loads(cursor.read_text())["exhausted"]), stuck)
+
+    def test_a_rebuilt_output_does_not_inherit_an_exhausted_retry(self):
+        good = self.checkout("good", "TauCeti.A")
+        self.relink(good)
+        checkout = self.checkout("w", "TauCeti.A")
+        objects = canonical.store(self.pool) / "objects"
+        # Relinking orders work by name: the first exhausted file is the one a long retry goes back to.
+        (first, _), (rebuilt, rebuilt_name) = sorted(paths(checkout), key=lambda pair: (pair[1], str(pair[0])))[:2]
+        real_digest = canonical.digest
+        needs = {first: None, rebuilt: None}  # Seconds of allowance; None never fits.
+
+        def slow(path, deadline=None):
+            if Path(path) in needs and deadline is not None:
+                if needs[Path(path)] is None:
+                    raise TimeoutError("hashing reached the relink deadline")
+                finish = time.monotonic() + needs[Path(path)]
+                while time.monotonic() < finish:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("hashing reached the relink deadline")
+                    time.sleep(0.01)
+            return real_digest(path, deadline)
+
+        cursor = canonical.store(self.pool) / "cursors"
+        with patch.object(canonical, "GRACE", 0.2), patch.object(canonical, "digest", slow):
+            for _ in range(40):
+                if not self.relink(checkout, budget=0).get("incomplete"):
+                    break
+            exhausted = json.loads(next(cursor.glob("*.json")).read_text())["exhausted"]
+            self.assertEqual(set(exhausted), {str(first), str(rebuilt)})
+            data = rebuilt.read_bytes()
+            rebuilt.unlink()  # Like Lake: a new inode, which now fits only a long retry.
+            rebuilt.write_bytes(data)
+            os.chmod(rebuilt, 0o444)
+            needs[rebuilt] = 0.4  # Longer than GRACE, shorter than 3 * GRACE.
+            report = self.relink(checkout, budget=0)
+        self.assertEqual(rebuilt.stat().st_ino, (objects / rebuilt_name).stat().st_ino, report)
+
+    def test_a_suspect_private_alias_with_an_unknown_verdict_stays_pending(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        olean, name = next((p, n) for p, n in paths(checkout) if p.name == "A.olean")
+        olean.write_bytes(b"x" * olean.stat().st_size)  # Fails its Lake hash: the name turns suspect.
+        store = self.root / "w-store"
+        (store / "artifacts").mkdir(parents=True)
+        alias = store / "artifacts" / name
+        shutil.copyfile(olean, alias)  # The same bad bytes in Lake's private store.
+
+        def unknown(program, paths, directory):
+            return {k: v for k, v in fake_hashes(program, paths, directory).items() if k != str(alias)}
+
+        with patch.object(cache, "hashes", unknown):
+            first = canonical.relink(checkout, store, self.pool, sweep_private=True)
+        self.assertTrue(first.get("incomplete"), first)
+        self.assertTrue(alias.exists())
+        second = canonical.relink(checkout, store, self.pool, sweep_private=True)
+        self.assertFalse(alias.exists(), second)
+
+    def test_a_busy_private_alias_of_a_published_name_keeps_the_pass_incomplete(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        objects = canonical.store(self.pool) / "objects"
+        olean, name = next((p, n) for p, n in paths(checkout) if p.name == "A.olean")
+        store = self.root / "w-store"
+        (store / "artifacts").mkdir(parents=True)
+        alias = store / "artifacts" / name
+        shutil.copyfile(olean, alias)  # Lake's own copy, decided again once the name is published.
+        os.chmod(alias, 0o444)
+        setup = checkout / ".lake/build/ir/TauCeti/A.setup.json"
+        info = alias.stat()
+        with patch.object(canonical, "open_for_writing", lambda: {(info.st_dev, info.st_ino)}):
+            first = canonical.relink(checkout, store, self.pool, sweep_private=True)
+        self.assertTrue(first.get("incomplete"), first)
+        self.assertTrue(setup.exists())
+        second = canonical.relink(checkout, store, self.pool, sweep_private=True)
+        self.assertNotIn("incomplete", second)
+        self.assertEqual(alias.stat().st_ino, (objects / name).stat().st_ino)
+
+    def test_a_retried_slow_file_that_is_busy_keeps_the_pass_incomplete(self):
+        good = self.checkout("good", "TauCeti.A")
+        self.relink(good)
+        checkout = self.checkout("w", "TauCeti.A")
+        objects = canonical.store(self.pool) / "objects"
+        stuck, stuck_name = sorted(paths(checkout), key=lambda pair: pair[1])[0]
+        setup = checkout / ".lake/build/ir/TauCeti/A.setup.json"
+        real_digest = canonical.digest
+
+        def slow(path, deadline=None):
+            if Path(path) == stuck and deadline is not None:
+                raise TimeoutError("hashing reached the relink deadline")
+            return real_digest(path, deadline)
+
+        with patch.object(canonical, "digest", slow):
+            self.assertTrue(self.relink(checkout).get("incomplete"))
+        info = stuck.stat()
+        with patch.object(canonical, "open_for_writing", lambda: {(info.st_dev, info.st_ino)}):
+            second = self.relink(checkout)  # The retry, now open for writing.
+        self.assertTrue(second.get("incomplete"), second)
+        self.assertTrue(setup.exists())
+        self.assertNotEqual(stuck.stat().st_ino, (objects / stuck_name).stat().st_ino)
 
     def test_retried_slow_file_keeps_its_longer_allowance(self):
         good = self.checkout("good", "TauCeti.A")
@@ -1205,6 +1386,28 @@ class Canonical(unittest.TestCase):
         report = canonical.boundary(checkout, env, phase="round-end")
         self.assertEqual(report["in_place"], 5)
 
+    def test_stores_into_the_cache_check_the_free_space_floor(self):
+        from tauceti_worker import background_relink
+
+        env = dict(os.environ, LAKE_CACHE_DIR=str(self.root / "w-store"))
+        checkout = self.checkout("w", "TauCeti.A")
+        with (
+            patch.object(background_relink, "will_follow", return_value=False),
+            patch.object(cache_storage, "keep_floor") as kept,
+        ):
+            self.assertEqual(canonical.boundary(checkout, env, phase="round-end")["published_local"], 5)
+            # The round waits for its round-end pass: it only asks the collector.
+            kept.assert_called_once_with(self.pool, prune=False)
+            kept.reset_mock()
+            canonical.boundary(checkout, env, phase="round-end")
+            kept.assert_not_called()  # nothing published
+        other = self.checkout("v", "TauCeti.B")
+        parked = other.with_name(other.name + ".lake-between-rounds")
+        os.rename(other / ".lake", parked)
+        with patch.object(cache_storage, "keep_floor") as kept:
+            canonical.between_rounds(other, parked, env)
+        kept.assert_not_called()  # its child prunes once it has let the build-tree lock go
+
     def test_a_stopped_pass_keeps_its_cursor_and_the_next_one_finishes(self):
         checkout = self.checkout("w", "TauCeti.A", "TauCeti.B")
         report = self.relink(checkout, stop=lambda: True)
@@ -1347,6 +1550,34 @@ class Canonical(unittest.TestCase):
             self.assertFalse(marker.exists())
         # A one-off round (not the loop's) has no pass to follow it.
         self.assertFalse(background_relink.will_follow(env, checkout))
+
+    def test_a_round_end_pass_that_deferred_a_file_resets_the_deferral_count(self):
+        from tauceti_worker import background_relink
+
+        checkout = self.checkout("w", "TauCeti.A")
+        held_path = max(paths(checkout), key=lambda pair: (pair[1], str(pair[0])))[0]
+        state = self.root / "state" / "w"
+        state.mkdir(parents=True)
+        env = dict(os.environ, LAKE_CACHE_DIR=str(self.root / "w-store"))
+        canonical.boundary(checkout, env, phase="prepare")
+        marker = checkout / ".lake" / canonical.IN_PROGRESS
+        requests = state / background_relink.REQUESTS
+        held = patch.dict(background_relink._HELD, {str(state): -1}, clear=True)
+        held.start()
+        self.addCleanup(held.stop)
+
+        def unknown(program, paths, directory):
+            return {k: v for k, v in fake_hashes(program, paths, directory).items() if k != str(held_path)}
+
+        counts = []
+        with patch.dict(os.environ, {background_relink.LOOP_ROUND: "1"}), patch.object(cache, "hashes", unknown):
+            for _ in range(6):
+                marker.touch()
+                report = canonical.boundary(checkout, env, phase="round-end")
+                background_relink.after_round_end(checkout, env, report)  # As the agent's round end.
+                counts.append(json.loads(requests.read_text())[str(checkout.absolute())]["deferred"])
+        # The fourth round end relinks itself; its pass defers one file and still resets the count.
+        self.assertEqual(counts, [1, 2, 3, 0, 1, 2])
 
     def test_link_failure_is_fatal(self):
         first = self.checkout("first", "TauCeti.A")

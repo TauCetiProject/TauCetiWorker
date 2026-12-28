@@ -122,6 +122,7 @@ class FleetTests(unittest.TestCase):
         worker = SimpleNamespace(cfg=SimpleNamespace(wid="a"), gh=None)
         with (
             patch.object(work_units, "roadmap_areas", return_value=["Algebra", "PDE", "SymplecticGeometry"]),
+            patch.object(work_units, "roadmap_core_areas", return_value=frozenset()),
             patch.object(work_units, "roadmap_skip", return_value=["PDE"]) as skip,
             patch("tauceti_worker.fleet_capacity.roadmap_focus", return_value=["PDE", "SymplecticGeometry"]) as focus,
             patch.object(work_units.random, "choice", side_effect=lambda areas: areas[0]) as choice,
@@ -149,8 +150,38 @@ class FleetTests(unittest.TestCase):
             admit.assert_not_called()
             self.assertFalse(context.invocations)
 
-    def test_admitted_context_finishes_continuations_and_budget_still_checks_each_call(self):
+    def test_review_calls_skip_fleet_capacity_after_the_round_was_admitted(self):
         context = ClaudeAPIContext("worker", "review")
+        context.enabled = False  # funding is not under test, whatever TAUCETI_USE_BUDGET says
+        with (
+            patch(
+                "tauceti_worker.fleet_capacity.admission_reason", return_value="host memory headroom low"
+            ) as capacity,
+            patch("tauceti_worker.claude_api.report_runtime"),
+            patch("tauceti_worker.usage_supervisor.register"),
+            patch("tauceti_worker.usage_supervisor.ensure_supervisor"),
+            patch("tauceti_worker.claude_api.safe_message", return_value={"owner": {}}),
+        ):
+            answer = context.handle(dict(action="admit", id="a" * 32, model="test", process=identity()))
+            self.assertTrue(answer["allowed"])
+            self.assertNotIn("capacity", answer)
+            capacity.assert_not_called()
+        # Other phases still recheck at their first call: they may build Lean before it.
+        for phase in ("fix", "rebase", "roadmap"):
+            with self.subTest(phase=phase):
+                context = ClaudeAPIContext("worker", phase)
+                context.enabled = False
+                with (
+                    patch("tauceti_worker.fleet_capacity.admission_reason", return_value="host memory headroom low"),
+                    patch("tauceti_worker.claude_api.report_runtime"),
+                ):
+                    answer = context.handle(dict(action="admit", id="a" * 32, model="test", process=identity()))
+                    self.assertFalse(answer["allowed"])
+                    self.assertTrue(answer["capacity"])
+                    self.assertFalse(context.invocations)
+
+    def test_admitted_context_finishes_continuations_and_budget_still_checks_each_call(self):
+        context = ClaudeAPIContext("worker", "fix")
         context.enabled = True
         with (
             patch("tauceti_worker.fleet_capacity.admission_reason", return_value=None) as capacity,
@@ -282,7 +313,8 @@ class FleetTests(unittest.TestCase):
             record.select("fix")
             record.finish(refusal)
         self.assertEqual(
-            [call.args[0] for call in emit.call_args_list], ["round_started", "round_selected", "round_waited"]
+            [call.args[0] for call in emit.call_args_list],
+            ["round_started", "round_selected", "round_waited", "phase_report"],
         )
 
     def test_claim_released_and_local_work_preserved_then_head_and_lease_rechecked(self):

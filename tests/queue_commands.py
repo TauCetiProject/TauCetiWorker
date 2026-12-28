@@ -46,6 +46,8 @@ class Parsing(unittest.TestCase):
             ("bors ping", "ping"),
             ("bors emergency", "emergency"),
             ("bors emergency-", "emergency_cancel"),
+            ("bors eject", "eject"),
+            ("gerat eject", "eject"),
         ]:
             with self.subTest(body=body):
                 parsed = c.parse(body)
@@ -114,6 +116,8 @@ class Parsing(unittest.TestCase):
             "bors pinged",
             "bors emergencyish",
             "bors emergency-room visit",
+            "bors ejected it",
+            "bors eject-button",
             "thanks bors",
             "",
             None,
@@ -212,7 +216,18 @@ class FakeController:
         self.calls.append(("cancel_emergency", repo, pr, actor, surface))
         return {"cancelled": True, "reason": "cancelled"}
 
+    def eject_from_head(self, repo, pr, actor=""):
+        self.calls.append(("eject_from_head", repo, pr, actor))
+        return self.eject_result
+
     emergency_result = {"accepted": True, "reason": "accepted", "behind": None}
+    eject_result = {
+        "ejected": True,
+        "batch_id": 7,
+        "returned": 2,
+        "kept": ["refs/tauceti-queue/batches/7/v3 at abc"],
+        "withdrawn": True,
+    }
 
 
 class FakeAdapter:
@@ -547,6 +562,22 @@ class Running(unittest.TestCase):
             controller, adapter, context("bors emergency", login="tauceti-review-bot[bot]", review_app=True)
         )
         self.assertEqual((reply, controller.calls), (c.EMERGENCY_DENIED, []))
+
+    def test_eject_is_for_repository_admins_and_names_the_kept_refs(self):
+        controller, adapter = FakeController(), FakeAdapter(pr(), permissions={"alice": "write", "kim": "admin"})
+        [reply] = c.run_comment(controller, adapter, context("gerat eject"))
+        self.assertEqual((reply, controller.calls), (c.in_trigger(c.EJECT_DENIED, "gerat"), []))
+        [reply] = c.run_comment(controller, adapter, context("gerat eject", login="kim"))
+        self.assertEqual(controller.calls, [("eject_from_head", "TauCetiProject/TauCeti", 42, "kim")])
+        self.assertIn("out of head batch 7", reply)
+        self.assertIn("its other 2 members are waiting again", reply)
+        self.assertIn("- `refs/tauceti-queue/batches/7/v3 at abc`", reply)
+        self.assertIn("A new `gerat r+` brings it back", reply)
+        controller.eject_result = {"ejected": False, "reason": "not-head"}
+        [reply] = c.run_comment(controller, adapter, context("gerat eject", login="kim"))
+        self.assertIn("did not run `gerat eject`: this pull request is not a member of the head batch", reply)
+        [reply] = c.run_comment(controller, adapter, context("gerat eject now", login="kim"))
+        self.assertIn("takes nothing after it", reply)
 
     def test_missing_pull_request_runs_nothing(self):
         controller, adapter = FakeController(), FakeAdapter(None, permissions={"alice": "write"})

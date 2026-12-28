@@ -575,8 +575,8 @@ class PreparedStatus(unittest.TestCase):
         events = []
         with patch.object(activity, "emit", side_effect=lambda kind, **f: events.append((kind, f))):
             activity.Round("w").finish(error)
-        self.assertEqual(events[-1][0], "round_waited")
-        self.assertEqual((events[-1][1]["dependency"], events[-1][1]["reason"]), ("github-state", "http_503"))
+        self.assertEqual([kind for kind, _ in events[-2:]], ["round_waited", "phase_report"])
+        self.assertEqual((events[-2][1]["dependency"], events[-2][1]["reason"]), ("github-state", "http_503"))
 
     def test_worker_status_names_the_dependency_from_prepared_data(self):
         item = {

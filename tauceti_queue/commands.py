@@ -4,7 +4,9 @@ The queue is a drop-in replacement for Bors's approval intake: the same comment 
 same people do the same thing. The grammar follows bors-ng's COMMAND_PARSING.md for the commands
 the queue runs (`r+`, `merge`, `r=`, `merge=`, `p=`, `single`, `r-`, `merge-`, `cancel`, `ping`),
 plus the queue's own `emergency` and `emergency-` (a repository admin's request that an approved PR
-land next through the emergency lane, and its withdrawal), and keeps its principles: a line that is an attempt at a command either runs exactly as written or
+land next through the emergency lane, and its withdrawal) and `eject` (a repository admin pulling the
+PR that blocks an ordinary head out of it: the batch ends, its other members wait again and the PR's
+approval is withdrawn), and keeps its principles: a line that is an attempt at a command either runs exactly as written or
 gets a reply saying what did not run and why; a line that is prose gets nothing; a line that could
 mean two things is refused, never guessed. Bors commands the queue has no equivalent for (`try`,
 `retry`, delegation, `link`, `stack`) are recognised so they are refused with a reply rather than
@@ -47,7 +49,7 @@ TRIGGER_LINE = re.compile(rf"^(?P<trigger>{TRIGGER}|{GERAT}|bros):?\s(?P<command
 UNSPACED_LINE = re.compile(rf"^(?P<trigger>{TRIGGER}|{GERAT}):(?P<command>\S.*)", re.IGNORECASE)
 # A command word running on into a longer word is prose (`bors merged this`); see COMMAND_PARSING.md.
 RUN_ON = re.compile(
-    r"^(?:(?:merge|link|emergency)-?[^\W_]|try(?:[^\W_]|-\S)|(?:single|ping|retry|cancel|unlink|stack)[\w-]|(?:delegate|d(?!elegate))[^\s+=-])",
+    r"^(?:(?:merge|link|emergency)-?[^\W_]|eject[\w-]|try(?:[^\W_]|-\S)|(?:single|ping|retry|cancel|unlink|stack)[\w-]|(?:delegate|d(?!elegate))[^\s+=-])",
     re.UNICODE,
 )
 UNSUPPORTED = ("try-", "try", "retry", "delegate", "d", "link-", "link", "unlink", "stack")
@@ -58,8 +60,8 @@ ACCEPTED = "`bors r+`, `bors merge`, `bors r=<login>`, `bors p=<n>`, `bors r-` a
 class Command:
     """One parsed command line, or the reply it earns instead."""
 
-    # approve | unapprove | cancel | priority | single | ping | emergency | emergency_cancel | refusal |
-    # autocorrect | unsupported | bros
+    # approve | unapprove | cancel | priority | single | ping | emergency | emergency_cancel | eject |
+    # refusal | autocorrect | unsupported | bros
     kind: str
     typed: str = ""
     reviewer: str | None = None  # the login named by `r=`; None means the commenter
@@ -81,6 +83,7 @@ class Command:
             "ping",
             "emergency",
             "emergency_cancel",
+            "eject",
         )
 
     @property
@@ -196,6 +199,7 @@ def parse_cmd(cmd: str, *, review_app: bool = False) -> list[Command]:
         ("cancel", "cancel", "member"),
         ("emergency-", "emergency_cancel", "reviewer"),
         ("emergency", "emergency", "reviewer"),
+        ("eject", "eject", "reviewer"),
     ):
         if cmd.startswith(word):
             rest = cmd[len(word) :]
@@ -415,6 +419,44 @@ PERMISSION_DENIED = (
 
 EMERGENCY_DENIED = ":lock: Permission denied\n\nOnly repository admins can run `bors emergency` and `bors emergency-`."
 
+EJECT_DENIED = ":lock: Permission denied\n\nOnly repository admins can run `bors eject`."
+
+EJECT_REFUSALS = {
+    "not-head": (
+        "this pull request is not a member of the head batch; `bors r-` takes it out of a batch that is not sealed"
+    ),
+    "emergency": "the head is an emergency batch; withdraw it with `bors emergency-` and then `bors r-`",
+    "landing": "the head is already landing",
+    "busy": "the queue is still ending an earlier head; try again in a minute",
+}
+
+
+def eject_reply(result: dict) -> str:
+    """The reply to `bors eject`: what happened to the head and where the repair work is kept, or why
+    nothing was done."""
+    if not result.get("ejected"):
+        reason = str(result.get("reason") or "")
+        return f":-1: {TRIGGER} did not run `{TRIGGER} eject`: {EJECT_REFUSALS.get(reason, reason)}."
+    returned = int(result.get("returned") or 0)
+    if returned:
+        members = f"its other {returned} members are" if returned != 1 else "its other member is"
+        others = f", {members} waiting again in their original order with their approvals kept"
+    else:
+        others = ""
+    withdrawn = (
+        "this pull request's approval was withdrawn as `bors r-` would. A new `bors r+` brings it back."
+        if result.get("withdrawn")
+        else "this pull request was no longer approved."
+    )
+    lines = [
+        f":eject_button: Pulled this pull request out of head batch {result.get('batch_id')}: the batch ended{others}, and {withdrawn}"
+    ]
+    kept = result.get("kept") or []
+    if kept:
+        lines += ["", "The repair work so far is kept in these refs:", "", *(f"- `{ref}`" for ref in kept)]
+    return "\n".join(lines)
+
+
 EMERGENCY_REFUSALS = {
     "disabled": "the emergency lane is disabled (`emergency_enabled`)",
     "not-approved": "this pull request has no approved revision in the queue; approve it first",
@@ -462,7 +504,7 @@ def run_comment(controller, adapter, context: CommentContext, *, is_admin=None) 
     `controller` provides `approve(repo, pr, head_sha, reviewer, priority, evidence)` (evidence as
     a dict), `unapprove(repo, pr, actor)`, `cancel(repo, pr, actor)`, `set_priority(repo, pr,
     priority)`, `request_emergency(repo, pr, actor, surface=, reason=, live_head=)` and
-    `cancel_emergency(repo, pr, actor, surface=)`; `adapter` is the GitHub port, used for the live PR, the reviewer check and replies.
+    `cancel_emergency(repo, pr, actor, surface=)` and `eject_from_head(repo, pr, actor)`; `adapter` is the GitHub port, used for the live PR, the reviewer check and replies.
     """
     commands = parse(context.body, review_app=context.review_app)
     if not commands:
@@ -588,6 +630,11 @@ def run_comment(controller, adapter, context: CommentContext, *, is_admin=None) 
             else:
                 result = controller.cancel_emergency(repo, number, context.actor_login, surface="comment")
                 reply(emergency_cancel_reply(result), key)
+        elif command.kind == "eject":
+            if not is_repository_admin():
+                reply(EJECT_DENIED, key)
+            else:
+                reply(eject_reply(controller.eject_from_head(repo, number, context.actor_login)), key)
         elif command.kind == "priority":
             controller.set_priority(repo, number, command.priority)
         elif command.kind == "single":

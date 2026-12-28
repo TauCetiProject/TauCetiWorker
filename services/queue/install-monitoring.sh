@@ -8,8 +8,10 @@
 # ~/.config/tauceti-queue/monitoring-environment from the example when absent, installs the
 # monitoring units (the live publisher, the live repair-phase observer, the hourly history report
 # with its timer, the Forgejo contributor-fleets team sync with its timer, the claims-access
-# attribution and dispatch with its timer, and the Forgejo claims-writers access sync with its
-# timer) pointing at the release, seeds ~/TauCetiQueue-data/forgejo-claims-removed.txt from the
+# attribution and dispatch with its timer, the Forgejo claims-writers access sync with its timer,
+# and the Forgejo backup freshness check with its timer) pointing at the release, copies the Forgejo
+# backup receiver (services/forgejo-backup/receive.py, the forced command of urd's push key) to
+# ~/.local/share/tauceti-forgejo-backup/bin/receive.py, seeds ~/TauCetiQueue-data/forgejo-claims-removed.txt from the
 # example when absent (never overwriting it), reloads, restarts the two long-running units and checks that they stay active and run
 # from the release. The controller and the repair workers are not
 # touched, and keep running from their own release directories; none of these units can change
@@ -45,10 +47,13 @@ CONFIG_DIR="$HOME/.config/tauceti-queue"
 LONG_RUNNING=(tauceti-queue-monitoring.service tauceti-queue-task-activity.service)
 UNITS=("${LONG_RUNNING[@]}" tauceti-queue-monitoring-history.service tauceti-queue-monitoring-history.timer
        tauceti-queue-forgejo-team-sync.service tauceti-queue-forgejo-team-sync.timer
+       tauceti-queue-forgejo-reviewers-sync.service tauceti-queue-forgejo-reviewers-sync.timer
        tauceti-queue-claims-access.service tauceti-queue-claims-access.timer
-       tauceti-queue-forgejo-claims-access.service tauceti-queue-forgejo-claims-access.timer)
-TIMERS=(tauceti-queue-monitoring-history.timer tauceti-queue-forgejo-team-sync.timer tauceti-queue-claims-access.timer
-        tauceti-queue-forgejo-claims-access.timer)
+       tauceti-queue-forgejo-claims-access.service tauceti-queue-forgejo-claims-access.timer
+       tauceti-queue-forgejo-backup-check.service tauceti-queue-forgejo-backup-check.timer)
+TIMERS=(tauceti-queue-monitoring-history.timer tauceti-queue-forgejo-team-sync.timer
+        tauceti-queue-forgejo-reviewers-sync.timer tauceti-queue-claims-access.timer
+        tauceti-queue-forgejo-claims-access.timer tauceti-queue-forgejo-backup-check.timer)
 
 ARGS=("$@")
 while [ $# -gt 0 ]; do
@@ -113,6 +118,19 @@ CLAIMS_REMOVED="$HOME/TauCetiQueue-data/forgejo-claims-removed.txt"
 if [ ! -e "$CLAIMS_REMOVED" ]; then
   install -m 0644 services/queue/forgejo-claims-removed.txt.example "$CLAIMS_REMOVED"
   log "wrote $CLAIMS_REMOVED from the example (docs/forgejo-worker.md)"
+fi
+
+# --- Forgejo backup receiver ----------------------------------------------------------------------
+# The forced command in ~/.ssh/authorized_keys cannot follow release directories, so it names this
+# fixed copy (services/forgejo-backup/README.md). Replaced atomically: a store in progress keeps the
+# copy it started with.
+BACKUP_ROOT="$HOME/.local/share/tauceti-forgejo-backup"
+mkdir -p "$BACKUP_ROOT/bin" "$BACKUP_ROOT/archive"
+chmod 0700 "$BACKUP_ROOT" "$BACKUP_ROOT/archive"
+install -m 0755 services/forgejo-backup/receive.py "$BACKUP_ROOT/bin/receive.py.new"
+mv -f "$BACKUP_ROOT/bin/receive.py.new" "$BACKUP_ROOT/bin/receive.py"
+if ! grep -qs 'tauceti-forgejo-backup/bin/receive.py' "$HOME/.ssh/authorized_keys"; then
+  log "note: no authorized_keys entry runs $BACKUP_ROOT/bin/receive.py yet; urd cannot push backups (services/forgejo-backup/README.md, \"Install\")"
 fi
 
 # --- units ----------------------------------------------------------------------------------------

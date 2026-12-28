@@ -21,6 +21,7 @@ from queue_server import FakeAdapter
 from tauceti_queue import server, webhook
 from tauceti_queue.admission import AdmissionPolicy, AdmissionPoller
 from tauceti_queue.controller import ControllerLock
+from tauceti_queue.signers import Signers
 
 SECRET = b"isolated-webhook-load"
 
@@ -32,7 +33,9 @@ class PrimaryFiltering(ControllerCase):
             self.controller,
             self.github,
             PROJECT,
-            AdmissionPolicy(rubrics=["correctness", "reuse"], prefix="TauCeti/", allow_files=[]),
+            AdmissionPolicy(
+                rubrics=["correctness", "reuse"], prefix="TauCeti/", allow_files=[], signers=Signers.unchecked()
+            ),
             clock=self.clock,
         )
         self.httpd = server.create_server(

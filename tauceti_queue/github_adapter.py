@@ -1918,6 +1918,42 @@ class GitHubAdapter:
                 return listed
             cursor = page["endCursor"]
 
+    def bot_pull_requests(self, repo: str, app_slug: str) -> list[ports.BotPullRequest]:
+        """The open PRs of `repo` authored by GitHub App `app_slug`, from one GraphQL search
+        (`author:app/<slug>`), newest first, at most 100. The automatic bump (`bump_auto.py`) reads
+        them a few times an hour at most, and only inside its window."""
+        data = self.client.graphql(
+            BOT_PULLS_QUERY, {"q": f"repo:{repo} is:pr is:open author:app/{app_slug} sort:created-desc"}
+        )
+        listed: list[ports.BotPullRequest] = []
+        for node in ((data.get("search") or {}).get("nodes")) or []:
+            if not isinstance(node, dict) or not isinstance(node.get("number"), int):
+                continue
+            author = node.get("author") or {}
+            bot = author.get("__typename") == "Bot"
+            login = str(author.get("login") or "")
+            listed.append(
+                ports.BotPullRequest(
+                    number=node["number"],
+                    head_sha=str(node.get("headRefOid") or ""),
+                    head_ref=str(node.get("headRefName") or ""),
+                    head_repo=str((node.get("headRepository") or {}).get("nameWithOwner") or ""),
+                    base_ref=str(node.get("baseRefName") or ""),
+                    # GraphQL names an App's account without the `[bot]` suffix REST and comments show.
+                    author_login=f"{login}[bot]" if bot and login else login,
+                    author_bot=bot,
+                    draft=bool(node.get("isDraft")),
+                    labels=tuple(
+                        str(label.get("name"))
+                        for label in ((node.get("labels") or {}).get("nodes")) or []
+                        if isinstance(label, dict) and label.get("name")
+                    ),
+                    mergeable=str(node.get("mergeable") or "UNKNOWN"),
+                    title=str(node.get("title") or ""),
+                )
+            )
+        return listed
+
     def post_commit_status(
         self, repo: str, sha: str, *, context: str, state: str, description: str, target_url: str | None = None
     ):
@@ -2054,6 +2090,27 @@ class GitHubAdapter:
         data = self.client.paginate("installation/repositories", key="repositories")
         return [str(r.get("full_name")) for r in data if isinstance(r, dict)]
 
+
+BOT_PULLS_QUERY = """
+query($q: String!) {
+  search(query: $q, type: ISSUE, first: 100) {
+    nodes {
+      ... on PullRequest {
+        number
+        headRefOid
+        headRefName
+        headRepository { nameWithOwner }
+        baseRefName
+        isDraft
+        mergeable
+        title
+        author { login __typename }
+        labels(first: 50) { nodes { name } }
+      }
+    }
+  }
+}
+"""
 
 OPEN_PULLS_QUERY = """
 query($owner: String!, $name: String!, $after: String, $appId: Int!) {

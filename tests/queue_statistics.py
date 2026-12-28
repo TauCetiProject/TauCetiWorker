@@ -91,6 +91,24 @@ class Statistics(ControllerCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_http_route_serves_one_snapshot_for_its_cache_window(self):
+        from types import SimpleNamespace
+
+        now = [100.0]
+        handler = object.__new__(server.Handler)
+        handler.server = SimpleNamespace(
+            controller=self.controller,
+            source_authority=None,
+            config=SimpleNamespace(repositories={1: PROJECT}, clock=self.clock),
+            statistics_cache=server.StatisticsCache(clock=lambda: now[0]),
+        )
+        self.assertEqual(handler._statistics()["windows"][0]["landed_prs"], 0)
+        self.land()
+        now[0] += server.STATISTICS_CACHE_SECONDS - 1
+        self.assertEqual(handler._statistics()["windows"][0]["landed_prs"], 0)
+        now[0] += 1
+        self.assertEqual(handler._statistics()["windows"][0]["landed_prs"], 1)
+
     def test_http_route_uses_authoritative_ledger_and_public_repository(self):
         self.land()
         from types import SimpleNamespace

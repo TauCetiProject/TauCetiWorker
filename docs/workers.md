@@ -32,7 +32,10 @@ account's existing manager. Its `TAUCETI_FLEET_ADMISSION_FILE` names a private,
 controller-owned version-1 JSON policy with `expires_at` and an allowed `workers`
 list. The controller refreshes it while running. Missing, malformed, expired, or
 clock-inconsistent policies prevent new rounds and paid Claude API admissions;
-an already-started agent session runs to completion. Workers report
+an already-started agent session runs to completion. A review round is checked
+before its engine starts; its engine builds nothing and its reviewers have no
+shell, so its paid Claude API calls are admitted without a further fleet check
+(funding checks still apply to each call). Workers report
 `waiting-capacity` while draining instead of being terminated. Workers without
 the environment variable behave as before.
 
@@ -61,7 +64,8 @@ and `fractional_percent` for a fractional slot. Designated workers select an
 area before their survey from the intersection of that list and their eligible
 live areas, then run the normal maintenance, review, and authoring cascade within
 that area. The fractional slot takes that draw with the supplied integer
-percentage each round. Other workers retain the full random draw, and a worker with a
+percentage each round. A focus area is drawn whether or not it is core. Other workers retain
+the ordinary random draw among the core roadmaps, and a worker with a
 [target list](target-lists.md) draws from its list instead. Explicit `--roadmap-only` and
 `--roadmap-skip` settings retain precedence; the usual maintenance and review
 priorities apply within the chosen area. Stale/malformed focus or no remaining
@@ -131,7 +135,7 @@ rest) when no review is claimable. A few review-first workers keep approvals flo
 the queue while the rest of the pool works through long conflict rebases.
 
 Set `TAUCETI_PRIORITY_LABELS` in a worker's environment to a comma-separated list of labels
-(case-insensitive, for example `grh`) to have every worker review PRs carrying one of them before
+(case-insensitive, for example `grh`) to have every reviewer's worker review PRs carrying one of them before
 any other PR work, on either forge. On a fleet host, `tauceti-fleet workers HOST --env
 TAUCETI_PRIORITY_LABELS=grh` sets it for every worker and `--unset-env TAUCETI_PRIORITY_LABELS`
 switches it off; empty means off. Label names may contain spaces. Those reviews share the
@@ -154,7 +158,9 @@ fleet maintains it: the account's own PRs and adopted Forgejo authors' PRs. The 
 comment says the branch is kept and that the `keep` label keeps the PR open. Any other
 PR the fleet fixes, such as a contributor's, stays open, and the host stops offering it
 fix rounds. The count is per host, so a PR fixed on several hosts can take more rounds
-before it closes.
+before it closes. An approval resets it: the first time a worker on the host sees review
+pass a PR's current head with every rubric green, the host forgets the heads sent back
+before it.
 
 A review that errors without completing a review (the engine cannot produce one) is
 retried with a back-off: an hour after the first error, doubling after each further one.
@@ -208,7 +214,11 @@ helper can also be enabled in the worker manager's service environment.
 
 Bot-authored `bump-mathlib/` PRs hosted on TauCeti are repaired until they land.
 Their build, rebase, review-error, review-fix and contest attempts are not permanently
-capped. Existing loop backoff, quota pacing, branch claims,
+capped. A head whose build is still pending, or whose `build` status says the build was
+cut off or failed on infrastructure rather than on the source (TauCetiTools'
+`self_tested.red_build`, for example a build cancelled at the six-hour job timeout), gets
+one round from each worker (the round counters are per worker); only a red build earns
+repeated rounds on the same head. Existing loop backoff, quota pacing, branch claims,
 and explicit holds still apply. Workers checkpoint coherent partial source repairs
 before their round deadline; full CI, audits, and current-head reviews authorize merging.
 
@@ -278,6 +288,7 @@ tauceti workers disable reviewer   # persist desired stopped state
 tauceti workers enable reviewer    # and start it again
 tauceti workers restart reviewer   # after its current round, without changing desired state
 tauceti workers remove reviewer    # drop the definition and stop it
+tauceti workers clear-halt reviewer  # after an identity halt; see below
 ```
 
 ## Editing the file directly
@@ -353,8 +364,8 @@ other top-level key is an error, as is any unrecognized field inside a
 | --- | --- | --- | --- |
 | `id` | string | required | `[a-z0-9-]+`, at most 40 characters; namespaces the worker's state, checkout, review store, and logs |
 | `enabled` | bool | `true` | Desired running state. `false` stops the worker without forgetting it |
-| `agent` | string | `"auto"` | `auto`, `codex`, `claude`, `agy`, `kiro`, `deepseek`, or `minimax` |
-| `github_account` | string | unset | GitHub login to select and verify for this worker. Independent of the agent account; changing it restarts the worker. Requires that account's stored gh credential or a matching environment token |
+| `agent` | string | `"auto"` | `auto`, `codex`, `claude`, `agy`, `kiro`, `grok`, `deepseek`, or `minimax`. `grok` only authors, on the host: list the phases in `only`, without `review` |
+| `github_account` | string | unset | GitHub login to select and verify for this worker. Independent of the agent account; changing it restarts the worker. Requires that account's stored gh credential or a matching environment token. A wrong login or a suspended account is an [identity halt](#identity-halt); a rejected credential is a wait that ends once it is fixed |
 | `max_open_prs` | positive integer | `32` | Open-PR cutoff for roadmap authoring. CLI `--max-open-prs` and `TAUCETI_MAX_OPEN_PRS` also configure it. Science-account workers use `128`. |
 | `github_state_url` | string | public Tau Ceti mirror | Shared GitHub state service. Clients use its newest available data, with direct fallback on unavailable coverage or transport. See [service operations](../services/github-state/README.md). |
 | `github_state_token_file` | string | unset | Private client-token file for the service; installation credentials stay on the server. |
@@ -365,15 +376,22 @@ other top-level key is an error, as is any unrecognized field inside a
 | `sandbox` | string | `"host"` | `host` or `bubble`. Progress-report rounds always run on the host |
 | `ignore_quota` | bool | `false` | Skip soft pacing. Provider hard limits still apply; an `auto` worker cannot launch with this enabled |
 | `auto_refresh` | bool | `false` | Renew this worker's Claude access token when it expires, instead of parking until a human runs `claude`. Only safe when nothing else uses the same credential file — the refresh token is single-use. See [quota and pacing](quota.md) |
-| `roadmap_only` | string | unset | The single roadmap area for roadmap rounds. `""` means all areas; unset means a fresh random area each round |
+| `roadmap_only` | string | unset | The single roadmap area for roadmap rounds. `""` leaves the area to the agent; unset means a fresh random area each round |
 | `roadmap_skip` | string list | `[]` | Roadmap areas to exclude. `roadmap_only` wins on overlap |
+| `all_roadmaps` | bool | unset | `true`: rounds that choose their own area choose among every roadmap, not only the core ones. `false`: only the core ones, even when the manager's environment sets `TAUCETI_ALL_ROADMAPS=1`. Unset: as that environment says |
 | `roadmap_targets` | string | unset | Absolute path of an operator [target list](target-lists.md). Roadmap rounds author only its open items whose prerequisites have landed, one claimed item per round. Owned marked pull requests also take priority within each existing maintenance/review stage. Several workers may name the same file |
+| `roadmap_targets_fallback` | bool | `false` | With `roadmap_targets`, a round the list offers nothing [authors open work](target-lists.md#open-work-when-the-list-offers-nothing) under `max_open_prs` |
+| `goal` | string | unset | Name of a [goal](target-lists.md#goals): roadmap rounds author from `goals/NAME-items.md` of the roadmap repository, as `--goal NAME`. Letters, digits, `_` and `-`. Blank means none, overriding a `TAUCETI_GOAL` the manager inherited; unset leaves both goal variables to the worker's environment. Exclusive with `roadmap_targets` |
+| `goal_only` | bool | `false` | `--goal-only`: a round with no eligible goal item authors nothing instead of drawing one of the goal's areas. Requires `goal`. Whenever `goal` is set, even blank, the worker is launched with `--goal-only` or `--no-goal-only`, so `TAUCETI_GOAL_ONLY` from the manager's environment does not apply |
 | `roadmap_extra_identities` | string list | `[]` | Extra GitHub logins whose claimed intentions count as this worker's own |
 | `extra_roadmap_prompt` | string | unset | Operator guidance rendered into the roadmap prompt, steering target choice within the designated roadmap. Not blank, at most 4096 characters; other phases ignore it |
 | `respect_claims` | bool | `true` | Whether to avoid intentions others have claimed |
+`add` cannot set `roadmap_extra_identities`, `respect_claims`, `reactions`,
+the `progress_*` keys, or `restart`, and always writes `enabled = true`. Use
+`workers edit` for those.
 | `source` | string | unset | Supplementary repository directory or URL. Requires `roadmap` in `only` and a non-empty `roadmap_only` |
 | `author_model` | string | unset | Exact authoring model. Requires an `agent` other than `auto` |
-| `author_effort` | string | unset | Authoring reasoning effort for Codex, Claude, Antigravity, or Kiro. Requires an explicit `agent` |
+| `author_effort` | string | unset | Authoring reasoning effort for Codex, Claude, Antigravity, Kiro, or Grok. Requires an explicit `agent` |
 | `pace` | string | unset | Pacing curve as `time%:budget%` points, for example `0:10,50:70,90:90`; rejected by `apply --check` if malformed |
 | `pace_claude`, `pace_codex`, `pace_agy` | string | unset | Pacing curve for that provider's windows only, in the form `pace` takes and checked the same way. A provider without one follows `pace` |
 | `stream` | bool | `false` | Keep the agent transcript in the console log instead of a separate file |
@@ -396,6 +414,93 @@ becomes false and restarts an enabled worker when any other field changes,
 without disturbing unchanged workers. Like `workers restart`, a changed
 definition takes effect after the worker's current round finishes, never by
 killing it; disabling or removing a worker stops it at once.
+
+### Identity halt
+
+Each selected source with a configured identity is asked which account its
+credential belongs to before the loop starts and at the start of every round.
+A worker with `github_account` sends GitHub `GET /user`; round starts with the
+same credential on one host share an answer for five minutes. A worker with
+`--forgejo` and `TAUCETI_FORGEJO_USER_ID` in its environment sends the Forgejo
+source `GET /api/v1/user` each time. `workers.toml` has no source selection
+yet, so a managed worker is checked on GitHub only.
+Two answers stop the worker until a person intervenes:
+
+| Reason | GitHub's answer | Forgejo's answer |
+| --- | --- | --- |
+| `<forge>:identity-mismatch` | A login other than `github_account` | A native user ID other than `TAUCETI_FORGEJO_USER_ID` |
+| `github:account-halt` | HTTP 403 stating that the account is suspended or locked | (none) |
+
+`<forge>` is `github` or `forgejo`. The worker writes the reason, the forge, a
+description naming the forge, and the time to `state/<worker-id>/halt.json`:
+
+```json
+{"reason": "forgejo:identity-mismatch", "forge": "forgejo", "detail": "Forgejo https://git.example.org: expected user 3, but the credential belongs to other (user 4); point TAUCETI_FORGEJO_TOKEN_FILE at a token for user 3", "at": "2026-11-11T03:09:11Z"}
+```
+
+It exits with status 84. Its loop ends without backoff or another round, and
+the manager leaves it stopped under every `restart` policy. A round also
+reports its halt to the loop over a pipe of its own, so the loop stops even
+when the file could not be written (a full disk, say); a later start then
+checks the forge again. A round that exits 84 without reporting a halt or
+leaving that file (an agent or the review engine can use the status too) is an
+ordinary failed round. The status record
+carries `state = "halted"`, `halt_reason` (the reason above) and
+`failure_reason` (the description); `workers status` shows the worker as
+`halted` with that reason. While the file exists, `tauceti work` for that
+worker id exits 84 again before it reads a credential or contacts either forge.
+Once the account is in order, read and remove the record, then start the
+worker:
+
+```bash
+tauceti workers clear-halt reviewer
+tauceti workers restart reviewer
+```
+
+`workers clear-halt` removes the record the worker reported in its status when
+it halted, provided that status came from a manager running the same
+configuration file; the record may lie under a data root inherited from the
+manager's launch environment; otherwise it runs `tauceti work --worker-id reviewer --clear-halt`
+with the worker's own `conf` and `env`. For a worker the manager does not run, use
+that `work` command directly.
+
+Rate limits, other GitHub 403 responses such as a missing scope or SSO
+enforcement, server errors, and network failures are not halts. On GitHub,
+before the loop they are retried or waited out, and one that persists is an
+ordinary failure; at the start of a round the round proceeds on the loop's
+earlier verification. On Forgejo the round proceeds and discovery reports the
+source unavailable, but no Forgejo work runs as anyone else: binding the source
+for execution compares its actor with `TAUCETI_FORGEJO_USER_ID` again and halts
+on a different user, and the round's Git credential helper and `gh` and claim
+wrappers use a private copy of the token it verified, so a token file replaced
+during the round is not used until the next round checks it. A halt belongs to a worker id, so a start that fails before
+`work` has auto-assigned one exits 84 without writing a file. A source without
+a configured identity is never checked or halted.
+
+A rejected credential is not a halt, since logging in again or replacing the
+token fixes it without anything to clear: an HTTP 401 from either forge
+(`<forge>:invalid-credentials`), or an HTTP 403 from Forgejo
+(`forgejo:forbidden`). Forgejo answers `GET /user` with 403 for a suspended, login-prohibited or
+unactivated account and also for a token without the `read:user` scope, and
+the worker cannot tell these apart, so a Forgejo 403 waits rather than halts.
+A round that gets one of these answers exits 85 with `state = "waiting-auth"`,
+`auth_reason` (the reason above) and `detail` (the description) in its status;
+`workers status` shows the worker waiting for a forge to accept its
+credential. The loop then rechecks without starting a round, after 60 seconds
+and doubling to at most 15 minutes, each recheck one request per configured
+forge. GitHub's credential is looked up afresh on each recheck (the account's
+stored `gh` login, or the token the worker was launched with), and Forgejo's
+token file is read again, so a fixed credential resumes the worker within 15
+minutes. A `work --loop` that gets one of these answers before its first round
+waits the same way instead of exiting. A wrong account or a suspended GitHub
+account found while waiting is a halt as above.
+
+A worker with `--no-github --forgejo` still uses GitHub for shared coordination
+(author target leases, the review archive, roadmap issues), so with
+`github_account` it is checked and halted on GitHub as well; that coordination
+then uses only the verified `github_account` credential, never `gh`'s active
+login. Without `github_account` it uses `gh`'s active login, unchecked, as
+before.
 
 `env` exists for running one worker differently from its peers when the
 difference has no flag: an A/B of a build setting, for instance. It is part of
@@ -465,6 +570,11 @@ A partially blocked recycling attempt starts the next generation for other cache
 interrupted deletions retry without removing a younger replacement. Closed logs
 and inactive verification attempts are collected even while the worker's round lock
 is held, using their own open-file checks, leases and pending references.
+Cleanup also removes this user's `local-checks-`, `local-dot-notation-`, `local-guard-index-`,
+`local-shims-` and `tauceti-scripts-` directories in the temporary directory that carry no owner in
+their name, once untouched for three days and unused by any process, oldest first. TauCetiTools before
+22 Dec 2026 left these behind whenever a check was terminated; its current sweep removes only the
+owner-named directories it now makes.
 
 On Linux, `tauceti cleanup --install-timer` installs a persistent hourly systemd
 user timer at low CPU/I/O priority, including a catch-up run after downtime. It is
@@ -476,7 +586,13 @@ without restarting workers. Cleanup uses one collector lock and resumes interrup
 directory deletions. Directed pressure requests prefer private
 artifact archives and prefer workers without active rounds.
 If every worker is busy, one is still selected for reclamation at its next safe boundary.
-Ordinary pressure preserves young build trees. At critical headroom, workers retain their
+A loop's round keeps its worker's default Lake store under such a request, and a store's bytes
+select only a worker seen with no loop running: a loop's next round would fetch the whole store
+again. The store's
+own cap, critical headroom and an expired generation still clear it, and so does pressure on
+a worker with no loop running.
+Ordinary pressure preserves young build trees; below the low-water mark the collector deletes idle
+workers' build trees itself (see below). At critical headroom, workers retain their
 independent emergency reclamation at safe round boundaries, including throughout the existing
 headroom hysteresis band; a missing collector or damaged request cannot suppress that path.
 A concrete out-of-space error during cache preparation also
@@ -512,6 +628,14 @@ Seeding skips duplicates, and an archive removed concurrently by pool collection
 is an individual cache miss for Lake to fetch. Native fetch arguments and Mathlib snapshot
 keys/inventory checks are unchanged.
 
+Rounds on one host take turns to seed and fetch (a flock on the pool's
+`locks/fetch-*.lock`), from seeding until the round has published its revision maps; expansion
+is not part of the turn. A round that waits then seeds from the archives other rounds' download
+directories list in their `shared-archives.json` (Lake's verified downloads and pool seeds, never
+a private archive), so two rounds released together, as by the end of a shared Mathlib build, do
+not each download the same archives. A turn still held after 30 minutes is passed by, and the
+waiter fetches beside it as before.
+
 A worker's build tree outlives its rounds, so it can hold modules an earlier round compiled
 locally. When CI has published outputs for the same input hash and they differ from the
 local ones, Lake would still trust the local trace. Locally built bytes need not match CI's,
@@ -520,6 +644,29 @@ preparation therefore removes each such module's trace (and its `.hash` sidecars
 restores CI's outputs by hard link. Modules CI has not published are the agent's own work and
 are left alone. The receipt counts `ci_disagreeing_traces`, `ci_disagreeing_removed` and
 `ci_disagreeing_skipped` (deferred because a file was busy).
+
+Most preparations have nothing to expand, yet each ran `lake cache get` twice (the branch, then
+main) at about a minute of CPU each, only to rewrite mappings the host already had. A fetch's
+effect is fixed by the revision map it picks, the archives that map names and the mapping form
+Lake writes for a row. So when the map Lake would pick is already in the round's download
+directory (with `--rev`, that revision; without, the first commit on `git rev-list HEAD -n
+<max-revs>` with a map there), every archive it names was seeded there, every local-path dependency
+exists, and a real fetch for the same workspace configuration (lakefile, `lake-manifest.json`,
+`lean-toolchain`, `.lake/package-overrides.json`, Lake executable, `ELAN_TOOLCHAIN`, Lake
+configuration and command shape) recorded its mapping form under the pool's
+`fetch-reuse/` in the last 12 hours, preparation answers the fetch itself and Lake does not run.
+Without `--rev`, Lake asks the service about each commit above that first map, so a fix branch,
+whose own commits CI has usually not published, would always run Lake. Preparation instead asks
+the service the same question, last and only once everything local qualifies: the same `curl`
+command Lake runs, in the checkout with the fetch's environment, at the revision-map URL Lake
+logged for this configuration (kept in the record, and used only while its toolchain scope names
+the toolchain elan selects for the checkout). Only when each of those commits (at most 32, within
+60 seconds in all) gets a 404, which Lake reads as "no map", is the walk answered from the nearest
+mapped ancestor. Any other answer, including a published map or an error, runs Lake. These
+answers are not remembered between rounds.
+Anything else, including any error, runs Lake as before, and a real fetch re-records. Answered
+mappings enter the manifest exactly as Lake's would; a later real fetch in the same round still
+writes after them. The receipt counts `fetch_reused`; `TAUCETI_CACHE_FETCH_REUSE=0` turns it off.
 
 Agents do not fetch TauCeti's cache themselves. Run with the worker's private `LAKE_CACHE_DIR`,
 `lake cache get` would rewrite every mapping preparation expanded back to its archive, Lake would
@@ -643,11 +790,30 @@ before.
 The collector measures allocated bytes across shared and worker-private caches, counting
 hard-linked inodes once. Its eviction target defaults to 25% of filesystem capacity;
 `TAUCETI_CACHE_MAX_GIB` sets an explicit target instead. Pressure collection begins when
-that target is exceeded or free space falls below 15%, and aims to restore 20% free space.
+that target is exceeded or free space falls below 15%, and aims to restore 20% free space. On large
+disks these reserves are capped at 40 and 60 GiB free, but never below 2.5% and 3% of the disk: on
+a 3.5 TiB host collection starts below about 89 GiB free and stops at about 107 GiB, above a 60 GiB
+host disk alarm (decision 411). The start reserve grows only on disks over 1600 GiB, the stop
+reserve over 2000 GiB.
+The pool also keeps a free-space floor, 100 GiB by default (`TAUCETI_CACHE_FREE_FLOOR_GIB` sets it
+for a host, `0` turns it off; the default never exceeds 15% of a small disk). Below it, pool
+collection is urgent, a running collection turns urgent as soon as free space falls below it, and
+urgent collection stops only once free space is back above both the floor and the stop reserve. The
+collector runs hourly, while rounds keep storing builds in between (on a shared 3.5 TiB host the
+pool grew by 20 to 30 GiB per hour), so the places where builds enter the pool check the floor too:
+preparation that expanded CI archives and a round-end relink that published objects only ask the
+collector to run (one statvfs above the floor), and the between-rounds child, which nobody waits
+for, once it has let the build-tree lock go also evicts the canonical objects no checkout, private
+store or open file uses, keeping names a checkout recorded at its last relink. It stops once free
+space is back above the floor or after 60 s, runs at most once per 2 minutes per host, and leaves
+lease and sidecar housekeeping to the collector.
+Each such prune logs `build cache floor: pruned N unused objects, X GiB ...; free A -> B` and
+records its numbers in `canonical-v1/floor-prune.json`; each cleanup report's filesystems show
+their `floor_bytes`.
 The full measurement walks every name in the shared pool and in every worker's build trees, which
 keeps their filesystem metadata cached, so collections in between reuse the last one, grown by the
 device's growth since. A full measurement runs every 12 hours (`TAUCETI_CACHE_INVENTORY_HOURS`),
-at once when free space nears 20% or growth may have crossed the target, and, once one has found
+at once when free space nears 20% (at most 60 GiB, on every disk size) or growth may have crossed the target, and, once one has found
 the target exceeded, again for the target alone only every 6 hours
 (`TAUCETI_CACHE_CAP_INVENTORY_HOURS`): where workers' own build trees hold most of the bytes,
 deletion cannot meet the target, and walking again every run only confirms it. The cleanup report's
@@ -658,6 +824,26 @@ After pool eviction, the collector can request private-store reclamation from on
 with substantial unused artifacts. This runs at an ordinary round boundary, keeps the current
 build tree warm, and has a 12-hour per-worker cooldown. Live build artifacts are protected;
 a target larger than the reclaimable data does not trigger a fleet-wide cache wipe.
+Below 15% free space (at most 40 GiB, on every disk size, where admission's critical latch holds
+new rounds back), the collector first deletes, for every worker with no round running, the
+`.lake/build` of each of its checkouts (in place or parked between rounds) and its default Lake
+store; dependency checkouts in `.lake/packages` stay. A worker counts as idle when no process has
+its `round.lock` open and the collector can take that lock and the worker's build-tree lock. A
+checkout any process uses (a working directory or open file anywhere in it or its parked `.lake`)
+keeps its trees and the worker's Lake store; so does a tree with a mount inside, or one two
+configurations claim. Only the free space of a tree's own filesystem decides, and this is Linux
+only. The locks are held only to rename each tree aside, beside its checkout (`*.idle-reclaim.retention-deleting`),
+so a loop's next round waits at most seconds, and then prepares a cold tree (rehydrating from the
+pool or remote cache, or rebuilding). The staged trees are deleted within half of the
+collection's time, leaving pool deletion the rest; the next run finishes any remainder. While idle checkouts link the
+pool's files, deleting pool entries frees nothing (chungus2, 22 December 2026: 135 of 160 GiB in
+the pool was also linked from idle checkouts, and a collection deleted 10,657 entries for 0
+bytes); once the trees are gone, pool collection deletes those entries. The cleanup report's
+`idle_build_trees` field lists the workers and the bytes their trees freed. Still below that mark,
+the run does no full inventory (`inventory.mode` `skipped`), since deletion does not need one,
+nor does it use an estimate from an inventory that counted the deleted trees;
+between it and the 20% (60 GiB) walk trigger, a walk that missed its deadline is retried only after
+the usual growing pause rather than every run.
 Mathlib's own `cache clean` runs at most daily in the private archive store, removing stale links
 for dependency trees no longer in use so those archives cannot be perpetually re-promoted.
 Review scratch (`<worker state>/review-work/review-*`) is deleted when its review ends, except a
@@ -723,9 +909,9 @@ so these policy files are never listed as workers. An operator-supplied `LAKE_CA
 measured or deleted. The cap bounds the store between rounds, not within one: a cold worker's first
 round can still write several GiB before the next boundary.
 
-Below 5% free space, new rounds enter `waiting-storage`, without consuming repair attempts
-or escalating failure backoff. Existing rounds continue; admission resumes automatically above
-15% free. The existing cleanup service is requested asynchronously under pressure, with a
+Below 5% free space (at most 20 GiB), new rounds enter `waiting-storage`, without consuming repair
+attempts or escalating failure backoff. Existing rounds continue; admission resumes automatically
+above 15% free (at most 40 GiB, on every disk size). The existing cleanup service is requested asynchronously under pressure, with a
 five-minute request cooldown, in addition to its hourly schedule. No root, GitHub requests,
 whole-fleet drain, or human-resume action is needed.
 
@@ -804,18 +990,25 @@ entry with `enabled = true`.
 | `--auto-refresh` | `auto_refresh` |
 | `--roadmap-only AREA` | `roadmap_only` |
 | `--roadmap-skip AREAS` | `roadmap_skip`, as a comma-separated list |
+| `--all-roadmaps`, `--no-all-roadmaps` | `all_roadmaps` (`true`, `false`); neither leaves it unset |
 | `--roadmap-targets FILE` | `roadmap_targets`, made absolute |
+| `--roadmap-targets-fallback` | `roadmap_targets_fallback` |
+| `--goal NAME` | `goal` |
+| `--goal-only` | `goal_only` |
 | `--extra-roadmap-prompt TEXT` | `extra_roadmap_prompt` |
 | `--source PATH_OR_URL` | `source`; also requires `roadmap` in `--only` and a non-empty `--roadmap-only` |
 | `--author-model MODEL` | `author_model` |
-| `--author-effort EFFORT` | `author_effort`; Codex, Claude, Antigravity, or Kiro only |
+| `--author-effort EFFORT` | `author_effort`; Codex, Claude, Antigravity, Kiro, or Grok only |
 | `--pace CURVE` | `pace` |
 | `--pace-claude CURVE`, `--pace-codex CURVE`, `--pace-agy CURVE` | `pace_claude`, `pace_codex`, `pace_agy` |
 | `--stream` | `stream` |
 | `--isolate-home` | `isolate_home`; useful when the id is `default` |
 
-`add` cannot set `roadmap_extra_identities`, `respect_claims`, or `restart`, and
+`add` cannot set `roadmap_extra_identities`, `respect_claims`, the `progress_*` keys, or `restart`, and
 always writes `enabled = true`. Use `workers edit` for those.
+`add` cannot set `roadmap_extra_identities`, `respect_claims`, `reactions`,
+or `restart`, and always writes `enabled = true`. Use `workers edit` for
+those.
 
 ## Actions
 
@@ -896,6 +1089,18 @@ To deploy new worker code without losing work:
 A runner still executing the previous release does not understand the
 graceful request; the manager then waits until that worker reports that it is
 sleeping between rounds, and stops it then.
+
+Workers of the old and new release share the host's records while a rolling
+deploy runs, so a change to a shared record format can take full effect only
+once every old round has ended. The Forgejo lease back-off is one: since
+reviews and branch leases (fix, rebase and other branch writes) got separate
+pauses, an old worker's branch lease timeout or success still writes the review
+pause, so it can pause or end the new workers' reviews, and old workers' branch
+work still waits out review pauses and ignores branch pauses. This is intended
+and lasts only until the old rounds exit. The lease slots and each kind's probe
+stay shared and intact throughout, and the slot limit holds with one exception:
+an old worker admits a review probe before counting the slots, so its probe
+can be one attempt over the limit when the slots are full.
 
 ## The manager, and running past logout
 
@@ -1040,8 +1245,9 @@ What an isolated worker inherits is the credential, not your configuration. Its
 `.claude` directory gets a `settings.json` of its own, no `CLAUDE.md`, and only
 the one `pi` skill the worker itself dispatches through, so a round behaves the
 same whoever ran it and your personal instructions cannot contradict the task
-prompt. Edit that generated `settings.json` in place to tune a worker; it is
-written once and never overwritten. `TAUCETI_INHERIT_CLAUDE_CONFIG=1` restores
+prompt. It also turns off Claude Code's own PR and commit sign-off, because the
+task prompts give one that names the model. Edit that generated `settings.json`
+in place to tune a worker; an edited file is never overwritten. `TAUCETI_INHERIT_CLAUDE_CONFIG=1` restores
 the previous behaviour of sharing your own `CLAUDE.md`, settings, and skills,
 including on a worker already seeded the clean way; a `settings.json` you have
 edited is kept rather than replaced.
@@ -1058,13 +1264,24 @@ round holds their locks. Sizing the shared build pools means stating every file
 in them and in every worker's build trees, so the collector does that at most
 every 12 hours, or at once when free space nears its target or the pools may
 have reached their cap; runs in between estimate the pools' size from that
-inventory and the disk's growth since, and keep any expired pool entry that a
-checkout still links until the next full inventory. With the systemd service
+inventory and the disk's growth since, and keep any expired pool entry whose
+module outputs (its `.olean` files) a checkout still links until the next full
+inventory. A busy checkout protects only the entries whose outputs it links: an
+older version of a module that merely shares a byte-identical `.c` or `.ilean`
+with the checkout's build is not in use and is collected. With the systemd service
 installed, rounds start it at most every 20 minutes, and every 5 minutes while
 disk headroom is low. It also deletes, for every worker and at every round
 start, the recovery records, retained checkouts, cleanup queues, verification
 checkpoints and continuation state that older releases kept: rounds are
 all-or-nothing, so this legacy data is deleted, never migrated.
+Every round start also records its data root in `cleanup-roots.json` in the activity
+directory, and the timer's collector collects every root recorded there in the last 30 days,
+whichever installation sharing that activity directory wrote the unit (on a Fleet host, the Fleet
+worker manager's root and a separate `tauceti workers` manager's root); a recorded root is never
+treated as an earlier installation's to delete. Rounds of a recorded root then start no fallback
+collector. A fallback collector that finds another collector running waits for it, at most 55
+minutes, and then collects its own root; its marker in the activity directory
+(`cleanup-fallback-*.json`) records `blocked_at` while it waits and `gave_up_at` if it stops.
 Its output goes to `cleanup-fallback.log` in the activity directory. Set
 `TAUCETI_BACKGROUND_CLEANUP=off` to stop rounds from starting it.
 

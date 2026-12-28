@@ -32,7 +32,7 @@ import logging
 import threading
 from collections.abc import Iterable
 
-from . import commands, eligibility
+from . import bump_auto, commands, eligibility
 
 log = logging.getLogger("tauceti_queue.webhook")
 
@@ -160,6 +160,7 @@ class WebhookReceiver:
                 label = label_payload.get("name") if isinstance(label_payload, dict) else None
                 relevant = (
                     eligibility.KEEP
+                    | bump_auto.HOLD_LABELS
                     | self.controller._no_repair_labels()
                     | {"needs-rebase", "self-tested", "full-lint", "lint-repair", "large-refactor"}
                 )
