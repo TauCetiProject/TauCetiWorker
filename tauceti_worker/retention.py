@@ -266,6 +266,17 @@ def cache_roots(cfg):
     return [(home / ".cache" / name, anchor) for name in ("lake", "mathlib")]
 
 
+def pressure_roots(cfg, *, live):
+    """The caches a pressure request may clear: `cache_roots`, less a live worker's Lake store.
+
+    A running loop's next build fetches its whole Lake store again as single-link files, so
+    clearing it frees nothing for longer than a round. On chungus2 (24 Dec 2026) each pressure
+    request moved one 7.5 GiB copy from the selected worker to the next, while three byte-identical
+    copies stayed on disk. The store's own cap (`lake_store_over_cap`), the critical path and an
+    expired generation still clear it, and so does pressure on a worker with no loop running."""
+    return [(path, anchor) for path, anchor in cache_roots(cfg) if not (live and path.name == "lake")]
+
+
 def expire_transcripts(cfg, report, *, now, dry=False, opened=None, mounts=...):
     """Codex sessions in a worker's isolated home older than TRANSCRIPT_LIFETIME."""
     located = worker_home(cfg)
@@ -716,8 +727,11 @@ def lake_store_over_cap(cfg, *, now, dry=False):
     return lake
 
 
-def recycle(cfg, *, now=None, dry=False):
-    """At a round boundary, a generation expires even if short rounds kept using it."""
+def recycle(cfg, *, now=None, dry=False, live=False):
+    """At a round boundary, a generation expires even if short rounds kept using it.
+
+    ``live``: the worker's own loop calls this between its rounds. A pressure request then leaves
+    its default Lake store alone (``pressure_roots``)."""
     now = time.time() if now is None else now
     marker = cfg.state / "cache-generation.json"
     row = read_json(marker)
@@ -790,7 +804,7 @@ def recycle(cfg, *, now=None, dry=False):
         private_only = forced and not critical and (not valid or now - born < LIFETIME)
         if private_only:
             # Drop old private artifact-store references, retaining the warm build tree.
-            for path, anchor in cache_roots(cfg):
+            for path, anchor in pressure_roots(cfg, live=live):
                 remove(path, anchor, cache_result, dry=dry)
         else:
             evict_workspace(cfg, cache_result, dry=dry)
@@ -1335,6 +1349,7 @@ COLLECTOR_ENV = frozenset(
         "PATH",
         "TAUCETI_BUILD_CACHE_ROOT",
         "TAUCETI_CACHE_MAX_GIB",
+        "TAUCETI_CACHE_FREE_FLOOR_GIB",
         "TAUCETI_CACHE_INVENTORY_HOURS",
         "TAUCETI_CACHE_CAP_INVENTORY_HOURS",
     }
@@ -1592,6 +1607,7 @@ def run(*, dry=False, diagnostics_only=False, deadline=None):
         report = sweep(dry=dry, diagnostics_only=diagnostics_only, deadline=deadline)
         if not diagnostics_only:
             retire_roots(report, dry=dry, deadline=deadline)
+            sweep_legacy_check_scratch(report, dry=dry, deadline=deadline)
         report["free_before_bytes"] = before
         if not dry and not diagnostics_only:
             report["free_bytes"] = free_bytes(worker_state_root())
@@ -2174,6 +2190,74 @@ def retire_roots(report, *, dry=False, deadline=None):
             note(report, "errors", f"{root}: {error}")
 
 
+# Scratch trees TauCetiTools' local checks and script wrapper made in the temporary directory before
+# their names recorded an owner (TauCetiTools before 22 Dec 2026): `tempfile.mkdtemp` names, whose
+# cleanup a SIGTERM or SIGKILL skipped. TauCetiTools' own sweep keeps to owner-named trees, so
+# nothing else removes these. `tauceti-imports-` is left out: a long-lived process keeps one for
+# its whole life.
+LEGACY_CHECK_SCRATCH = re.compile(
+    r"(?:local-checks|local-dot-notation|local-guard-index|local-shims|tauceti-scripts)-[a-z0-9_]{8}"
+    r"(?:\.retention-deleting)?"
+)
+# A check runs for hours at most; the usual three-day lifetime leaves a stalled one alone.
+LEGACY_CHECK_SCRATCH_AGE = LIFETIME
+
+
+def check_scratch_root():
+    """The temporary directory the checks used; tests point `TAUCETI_CHECK_SCRATCH_DIR` elsewhere."""
+    return Path(os.environ.get("TAUCETI_CHECK_SCRATCH_DIR") or tempfile.gettempdir())
+
+
+def sweep_legacy_check_scratch(report, *, dry=False, deadline=None, now=None):
+    """Remove this user's owner-less check scratch trees untouched for three days, oldest first.
+
+    A `.retention-deleting` tree is this collector's own interrupted removal: its age restarted
+    when the removal began, so it is finished whatever its age."""
+    from .live_use import process_references, referenced_users
+
+    if past(deadline):
+        return
+    now = time.time() if now is None else now
+    root = check_scratch_root()
+    try:
+        try:
+            info = root.stat()
+        except FileNotFoundError:
+            return
+        # Only where no other user can swap an entry between these checks and the removal.
+        ours = info.st_uid == os.getuid()
+        if not (
+            (info.st_mode & stat.S_ISVTX and info.st_uid in (0, os.getuid())) or (ours and not info.st_mode & 0o022)
+        ):
+            return
+        candidates = []
+        with os.scandir(root) as scan:
+            for entry in scan:
+                if not LEGACY_CHECK_SCRATCH.fullmatch(entry.name):
+                    continue
+                with contextlib.suppress(FileNotFoundError):
+                    item = entry.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(item.st_mode) and item.st_uid == os.getuid():
+                        staged = entry.name.endswith(".retention-deleting")
+                        if staged or now - item.st_mtime >= LEGACY_CHECK_SCRATCH_AGE:
+                            candidates.append((item.st_mtime, root / entry.name))
+    except OSError as error:
+        note(report, "errors", f"{root}: {error}")
+        return
+    if not candidates:
+        return
+    references = process_references()
+    mounts = mount_points()
+    for _, path in sorted(candidates):
+        if past(deadline):
+            note(report, "protected", f"{root}: legacy check scratch continues next run")
+            return
+        if referenced_users(path, references):
+            note(report, "protected", str(path))
+            continue
+        remove(path, root, report, dry=dry, check_users=False, mounts=mounts)
+
+
 def run_all(*, dry=False, deadline=None):
     """One collector covers current and retired roots, with fair deletion slices."""
     from .activity import pin_root, root
@@ -2230,6 +2314,7 @@ def run_all(*, dry=False, deadline=None):
                 os.environ.pop("TAUCETI_LEGACY_DATA_ROOT", None)
             else:
                 os.environ["TAUCETI_LEGACY_DATA_ROOT"] = previous
+        sweep_legacy_check_scratch(report, dry=dry, deadline=deadline)
         report["free_bytes"] = free_bytes(worker_state_root())
         if not dry:
             atomic_json(root() / "cleanup.json", report)

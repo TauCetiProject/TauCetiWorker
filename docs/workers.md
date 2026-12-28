@@ -158,7 +158,9 @@ fleet maintains it: the account's own PRs and adopted Forgejo authors' PRs. The 
 comment says the branch is kept and that the `keep` label keeps the PR open. Any other
 PR the fleet fixes, such as a contributor's, stays open, and the host stops offering it
 fix rounds. The count is per host, so a PR fixed on several hosts can take more rounds
-before it closes.
+before it closes. An approval resets it: the first time a worker on the host sees review
+pass a PR's current head with every rubric green, the host forgets the heads sent back
+before it.
 
 A review that errors without completing a review (the engine cannot produce one) is
 retried with a back-off: an hour after the first error, doubling after each further one.
@@ -362,7 +364,7 @@ other top-level key is an error, as is any unrecognized field inside a
 | --- | --- | --- | --- |
 | `id` | string | required | `[a-z0-9-]+`, at most 40 characters; namespaces the worker's state, checkout, review store, and logs |
 | `enabled` | bool | `true` | Desired running state. `false` stops the worker without forgetting it |
-| `agent` | string | `"auto"` | `auto`, `codex`, `claude`, `agy`, `kiro`, `deepseek`, or `minimax` |
+| `agent` | string | `"auto"` | `auto`, `codex`, `claude`, `agy`, `kiro`, `grok`, `deepseek`, or `minimax`. `grok` only authors, on the host: list the phases in `only`, without `review` |
 | `github_account` | string | unset | GitHub login to select and verify for this worker. Independent of the agent account; changing it restarts the worker. Requires that account's stored gh credential or a matching environment token. A wrong login or a suspended account is an [identity halt](#identity-halt); a rejected credential is a wait that ends once it is fixed |
 | `max_open_prs` | positive integer | `32` | Open-PR cutoff for roadmap authoring. CLI `--max-open-prs` and `TAUCETI_MAX_OPEN_PRS` also configure it. Science-account workers use `128`. |
 | `github_state_url` | string | public Tau Ceti mirror | Shared GitHub state service. Clients use its newest available data, with direct fallback on unavailable coverage or transport. See [service operations](../services/github-state/README.md). |
@@ -384,10 +386,12 @@ other top-level key is an error, as is any unrecognized field inside a
 | `roadmap_extra_identities` | string list | `[]` | Extra GitHub logins whose claimed intentions count as this worker's own |
 | `extra_roadmap_prompt` | string | unset | Operator guidance rendered into the roadmap prompt, steering target choice within the designated roadmap. Not blank, at most 4096 characters; other phases ignore it |
 | `respect_claims` | bool | `true` | Whether to avoid intentions others have claimed |
-| `reactions` | bool | `true` | Whether a contest re-review is claimed with a 👀 on GitHub as well as in the shared GitHub state directory; `false` keeps the claim only in that directory (`--no-reactions`); no effect on a Forgejo source, which coordinates with Git leases |
+`add` cannot set `roadmap_extra_identities`, `respect_claims`, `reactions`,
+the `progress_*` keys, or `restart`, and always writes `enabled = true`. Use
+`workers edit` for those.
 | `source` | string | unset | Supplementary repository directory or URL. Requires `roadmap` in `only` and a non-empty `roadmap_only` |
 | `author_model` | string | unset | Exact authoring model. Requires an `agent` other than `auto` |
-| `author_effort` | string | unset | Authoring reasoning effort for Codex, Claude, Antigravity, or Kiro. Requires an explicit `agent` |
+| `author_effort` | string | unset | Authoring reasoning effort for Codex, Claude, Antigravity, Kiro, or Grok. Requires an explicit `agent` |
 | `pace` | string | unset | Pacing curve as `time%:budget%` points, for example `0:10,50:70,90:90`; rejected by `apply --check` if malformed |
 | `pace_claude`, `pace_codex`, `pace_agy` | string | unset | Pacing curve for that provider's windows only, in the form `pace` takes and checked the same way. A provider without one follows `pace` |
 | `stream` | bool | `false` | Keep the agent transcript in the console log instead of a separate file |
@@ -414,11 +418,12 @@ killing it; disabling or removing a worker stops it at once.
 ### Identity halt
 
 Each selected source with a configured identity is asked which account its
-credential belongs to before the loop starts and once at the start of every
-round, one request each time: GitHub's `GET /user` for a worker with
-`github_account`, and the Forgejo source's `GET /api/v1/user` for a worker with
-`--forgejo` and `TAUCETI_FORGEJO_USER_ID` in its environment. `workers.toml`
-has no source selection yet, so a managed worker is checked on GitHub only.
+credential belongs to before the loop starts and at the start of every round.
+A worker with `github_account` sends GitHub `GET /user`; round starts with the
+same credential on one host share an answer for five minutes. A worker with
+`--forgejo` and `TAUCETI_FORGEJO_USER_ID` in its environment sends the Forgejo
+source `GET /api/v1/user` each time. `workers.toml` has no source selection
+yet, so a managed worker is checked on GitHub only.
 Two answers stop the worker until a person intervenes:
 
 | Reason | GitHub's answer | Forgejo's answer |
@@ -565,6 +570,11 @@ A partially blocked recycling attempt starts the next generation for other cache
 interrupted deletions retry without removing a younger replacement. Closed logs
 and inactive verification attempts are collected even while the worker's round lock
 is held, using their own open-file checks, leases and pending references.
+Cleanup also removes this user's `local-checks-`, `local-dot-notation-`, `local-guard-index-`,
+`local-shims-` and `tauceti-scripts-` directories in the temporary directory that carry no owner in
+their name, once untouched for three days and unused by any process, oldest first. TauCetiTools before
+22 Dec 2026 left these behind whenever a check was terminated; its current sweep removes only the
+owner-named directories it now makes.
 
 On Linux, `tauceti cleanup --install-timer` installs a persistent hourly systemd
 user timer at low CPU/I/O priority, including a catch-up run after downtime. It is
@@ -576,6 +586,11 @@ without restarting workers. Cleanup uses one collector lock and resumes interrup
 directory deletions. Directed pressure requests prefer private
 artifact archives and prefer workers without active rounds.
 If every worker is busy, one is still selected for reclamation at its next safe boundary.
+A loop's round keeps its worker's default Lake store under such a request, and a store's bytes
+select only a worker seen with no loop running: a loop's next round would fetch the whole store
+again. The store's
+own cap, critical headroom and an expired generation still clear it, and so does pressure on
+a worker with no loop running.
 Ordinary pressure preserves young build trees; below the low-water mark the collector deletes idle
 workers' build trees itself (see below). At critical headroom, workers retain their
 independent emergency reclamation at safe round boundaries, including throughout the existing
@@ -612,6 +627,14 @@ still selects the revision; an archive the hints miss is a download, never a wro
 Seeding skips duplicates, and an archive removed concurrently by pool collection
 is an individual cache miss for Lake to fetch. Native fetch arguments and Mathlib snapshot
 keys/inventory checks are unchanged.
+
+Rounds on one host take turns to seed and fetch (a flock on the pool's
+`locks/fetch-*.lock`), from seeding until the round has published its revision maps; expansion
+is not part of the turn. A round that waits then seeds from the archives other rounds' download
+directories list in their `shared-archives.json` (Lake's verified downloads and pool seeds, never
+a private archive), so two rounds released together, as by the end of a shared Mathlib build, do
+not each download the same archives. A turn still held after 30 minutes is passed by, and the
+waiter fetches beside it as before.
 
 A worker's build tree outlives its rounds, so it can hold modules an earlier round compiled
 locally. When CI has published outputs for the same input hash and they differ from the
@@ -772,6 +795,21 @@ disks these reserves are capped at 40 and 60 GiB free, but never below 2.5% and 
 a 3.5 TiB host collection starts below about 89 GiB free and stops at about 107 GiB, above a 60 GiB
 host disk alarm (decision 411). The start reserve grows only on disks over 1600 GiB, the stop
 reserve over 2000 GiB.
+The pool also keeps a free-space floor, 100 GiB by default (`TAUCETI_CACHE_FREE_FLOOR_GIB` sets it
+for a host, `0` turns it off; the default never exceeds 15% of a small disk). Below it, pool
+collection is urgent, a running collection turns urgent as soon as free space falls below it, and
+urgent collection stops only once free space is back above both the floor and the stop reserve. The
+collector runs hourly, while rounds keep storing builds in between (on a shared 3.5 TiB host the
+pool grew by 20 to 30 GiB per hour), so the places where builds enter the pool check the floor too:
+preparation that expanded CI archives and a round-end relink that published objects only ask the
+collector to run (one statvfs above the floor), and the between-rounds child, which nobody waits
+for, once it has let the build-tree lock go also evicts the canonical objects no checkout, private
+store or open file uses, keeping names a checkout recorded at its last relink. It stops once free
+space is back above the floor or after 60 s, runs at most once per 2 minutes per host, and leaves
+lease and sidecar housekeeping to the collector.
+Each such prune logs `build cache floor: pruned N unused objects, X GiB ...; free A -> B` and
+records its numbers in `canonical-v1/floor-prune.json`; each cleanup report's filesystems show
+their `floor_bytes`.
 The full measurement walks every name in the shared pool and in every worker's build trees, which
 keeps their filesystem metadata cached, so collections in between reuse the last one, grown by the
 device's growth since. A full measurement runs every 12 hours (`TAUCETI_CACHE_INVENTORY_HOURS`),
@@ -960,12 +998,14 @@ entry with `enabled = true`.
 | `--extra-roadmap-prompt TEXT` | `extra_roadmap_prompt` |
 | `--source PATH_OR_URL` | `source`; also requires `roadmap` in `--only` and a non-empty `--roadmap-only` |
 | `--author-model MODEL` | `author_model` |
-| `--author-effort EFFORT` | `author_effort`; Codex, Claude, Antigravity, or Kiro only |
+| `--author-effort EFFORT` | `author_effort`; Codex, Claude, Antigravity, Kiro, or Grok only |
 | `--pace CURVE` | `pace` |
 | `--pace-claude CURVE`, `--pace-codex CURVE`, `--pace-agy CURVE` | `pace_claude`, `pace_codex`, `pace_agy` |
 | `--stream` | `stream` |
 | `--isolate-home` | `isolate_home`; useful when the id is `default` |
 
+`add` cannot set `roadmap_extra_identities`, `respect_claims`, the `progress_*` keys, or `restart`, and
+always writes `enabled = true`. Use `workers edit` for those.
 `add` cannot set `roadmap_extra_identities`, `respect_claims`, `reactions`,
 or `restart`, and always writes `enabled = true`. Use `workers edit` for
 those.
@@ -1205,8 +1245,9 @@ What an isolated worker inherits is the credential, not your configuration. Its
 `.claude` directory gets a `settings.json` of its own, no `CLAUDE.md`, and only
 the one `pi` skill the worker itself dispatches through, so a round behaves the
 same whoever ran it and your personal instructions cannot contradict the task
-prompt. Edit that generated `settings.json` in place to tune a worker; it is
-written once and never overwritten. `TAUCETI_INHERIT_CLAUDE_CONFIG=1` restores
+prompt. It also turns off Claude Code's own PR and commit sign-off, because the
+task prompts give one that names the model. Edit that generated `settings.json`
+in place to tune a worker; an edited file is never overwritten. `TAUCETI_INHERIT_CLAUDE_CONFIG=1` restores
 the previous behaviour of sharing your own `CLAUDE.md`, settings, and skills,
 including on a worker already seeded the clean way; a `settings.json` you have
 edited is kept rather than replaced.

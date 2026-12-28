@@ -35,8 +35,8 @@ MAX_FIX_ATTEMPTS = 3  # per-head: stop re-running the fixer on a commit it can't
 # head until the PR merges or CI closes it — so every PR reaches a terminal state.
 # Per PR and host: once review has sent this many other heads of a PR back for a fix, the fleet
 # closes the PR if it maintains it (its own, or an adopted Forgejo author's) and otherwise stops
-# offering it fix rounds. An approved PR leaves the fix stage for the queue, so the count only grows
-# while review keeps asking for changes.
+# offering it fix rounds. A worker that sees review approve a head (every rubric green) clears the
+# count, so it only grows while review keeps asking for changes with no approval in between.
 MAX_FIX_ROUNDS_WITHOUT_APPROVAL = 6
 MAX_INFRA_REFUNDS = 20  # per-head: how many times a provider outage may hand an attempt back before
 # the budget starts charging anyway. Not a cost control — the escalating loop back-off already caps
@@ -74,6 +74,13 @@ PROGRESS_ERROR_KEY = f"progress-err-{_PROGRESS_ERROR_REF}"
 PROGRESS_TTL = int(os.environ.get("TAUCETI_PROGRESS_TTL", "600"))  # seconds a `due` verdict stays fresh
 MAX_PROGRESS_ERRORS = 3  # consecutive failed progress rounds before backing off
 PROGRESS_ATTEMPT_GAP = int(os.environ.get("TAUCETI_PROGRESS_GAP", "28800"))  # min seconds between attempts
+# The `threshold` progress strategy has no cheap due-check, so the round's own `plan` is the poll.
+# A poll that finds nothing waits for the time its table names, at least PROGRESS_TTL and at most this.
+PROGRESS_POLL = int(os.environ.get("TAUCETI_PROGRESS_POLL", "3600"))
+PROGRESS_MAX_OPEN = 2  # default for progress_max_open
+# Set when this TauCetiProgress revision rejected the flags the strategy settings add to `plan`.
+# Keyed by revision like the error counter, so a new pin is tried without anyone clearing a file.
+PROGRESS_FLAGS_KEY = f"progress-plan-flags-{_PROGRESS_ERROR_REF}"
 # Lines of a failing `tauceti-progress` subcommand echoed into the main log. The whole output is
 # saved to a file regardless; this is only how much of it a reader sees without opening that file.
 # Matches the 20 lines `agents.run_to_logfile` tails for the review engine.
@@ -185,6 +192,7 @@ EX_HALTED = 84  # Forge identity refused (wrong account, or a suspended or locke
 EX_AUTH_WAIT = 85  # Forge rejected the credential (401, or an ambiguous Forgejo 403); recheck with backoff
 AUTH_WAIT_BASE = 60  # first recheck of a rejected credential, doubling per unanswered recheck
 AUTH_WAIT_MAX = 900  # a fixed credential is picked up within this many seconds
+IDENTITY_RECHECK_TTL = 300  # seconds one GitHub account check answers every round start on the host
 REVIEW_HEAD_CHANGED_EXIT = 82  # Review command refused a superseded selection before inference
 REVIEW_PREPARATION_WAIT_EXIT = 83  # Transport/host preparation failed before any paid review
 REVIEW_PUBLICATION_SUPERSEDED_EXIT = 87  # Saved paid review superseded by a newer publication
@@ -308,6 +316,7 @@ AGENT_NAMES = {
     "claude": "Claude Code",
     "agy": "Antigravity",
     "kiro": "Kiro",
+    "grok": "Grok",
     "deepseek": "DeepSeek",
     "minimax": "MiniMax",
 }
@@ -316,6 +325,7 @@ AGENT_NAMES = {
 # selected, host and bubble launchers consume this exact model/effort profile.
 # Claude reviews share this default; other review models follow the review engine's policy.
 CODEX_AUTHORING_FALLBACK_MODEL = "gpt-6-luna"
+AGY_AUTHORING_FALLBACK_MODELS = ("gemini-4-neon-high", "gemini-helium-high")
 # A model entitlement normally changes only when an account's subscription changes. Keep the
 # side-effect-free access probe out of every round while still noticing an upgrade promptly.
 CODEX_MODEL_ACCESS_TTL = 3600
@@ -334,6 +344,8 @@ AUTHORING_DEFAULTS = {
     # id (for example claude-opus-5) with the existing --author-model flag.
     # Kiro does not serve gpt-6-sol yet (https://kiro.dev/changelog/models/).
     "kiro": ("gpt-5.6-sol", "high"),
+    # Grok Build CLI (explicit-only, host-mode authoring).
+    "grok": ("grok-4.7", "high"),
 }
 
 PI_RUN = os.environ.get("PI_RUN", os.path.expanduser("~/.claude/skills/pi/scripts/run.sh"))
@@ -346,6 +358,9 @@ CLAUDE_CMD = os.environ.get("TAUCETI_CLAUDE_CMD", "claude")
 
 # $TAUCETI_AGY_CMD overrides the `agy` executable for host rounds and usage queries.
 AGY_CMD = os.environ.get("TAUCETI_AGY_CMD", "agy")
+
+# $TAUCETI_GROK_CMD overrides the `grok` executable for host rounds.
+GROK_CMD = os.environ.get("TAUCETI_GROK_CMD", "grok")
 
 
 # Task taxonomy. Every task drives a model; merge/abandon/dedup housekeeping lives in the repo's CI now.
@@ -396,4 +411,4 @@ SANDBOX_DEFAULT["progress"] = False
 SANDBOX_DEFAULT["overlap-scan"] = False  # host investigation; publication stays outside the model
 
 
-AGENTS = ["auto", "codex", "claude", "agy", "kiro", "deepseek", "minimax"]
+AGENTS = ["auto", "codex", "claude", "agy", "kiro", "grok", "deepseek", "minimax"]

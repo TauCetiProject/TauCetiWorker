@@ -891,6 +891,156 @@ class ApplicableResolution(unittest.TestCase):
         self.assertIsNone(repair_task.applicable_resolution(repo, "8", member, elsewhere), "another batch's")
 
 
+class TransferableResolution(unittest.TestCase):
+    """``transferable_resolutions`` carries a stored resolution of the same conflict onto a prefix that
+    has changed since, when its change merges there cleanly and lands nowhere else (ref-563: pre-rebase
+    2876 resolved 92 conflicts again that 2872 had resolved hours earlier; 91 of those resolutions
+    merged cleanly onto 2876's prefixes)."""
+
+    LINES = [f"line {n}\n" for n in range(1, 11)]
+
+    def setUp(self):
+        self.repo = Path(tempfile.mkdtemp(prefix="transferable-resolution-"))
+        self.addCleanup(shutil.rmtree, self.repo, ignore_errors=True)
+        sh(self.repo, "init", "--quiet")
+        sh(self.repo, "config", "user.email", "test@example.com")
+        sh(self.repo, "config", "user.name", "test")
+        self.base = commit(self.repo, "base", {"X.lean": self.text(), "old/a": "a\n", "Y.lean": "y\n"})
+        self.member = commit(self.repo, "member", {"X.lean": self.text({2: "line 2, member\n"}), "old/new": "n\n"})
+        self.made_on = self.prefix("main changes line 2", {"X.lean": self.text({2: "line 2, main\n"})})
+        # Made as the worker commits a resolution (`repair.recommit_resolution` reuses only those).
+        draft = commit(
+            self.repo, "resolution", {"X.lean": self.text({2: "line 2, main and member\n"}), "old/new": "n\n"}
+        )
+        original = chain_tool.read_commit(self.repo, self.member)
+        self.resolved = chain_tool.commit_tree(
+            self.repo,
+            chain_tool.tree_of(self.repo, draft),
+            self.made_on,
+            original.message.rstrip() + "\n\nResolved: both changes to line 2.\n",
+            (original.author_name, original.author_email),
+            author_date=original.author_date,
+            committer_date=original.author_date,
+        )
+        sh(
+            self.repo,
+            "update-ref",
+            repair_task.resolution_ref("7", self.member, chain_tool.tree_of(self.repo, self.made_on)),
+            self.resolved,
+        )
+
+    def text(self, changes: dict[int, str] | None = None) -> str:
+        lines = list(self.LINES)
+        for number, line in (changes or {}).items():
+            lines[number - 1] = line
+        return "".join(lines)
+
+    def prefix(self, message: str, files: dict[str, str], remove: tuple[str, ...] = ()) -> str:
+        sh(self.repo, "checkout", "--quiet", "--detach", self.base)
+        for path in remove:
+            sh(self.repo, "rm", "--quiet", path)
+        return commit(self.repo, message, files)
+
+    def carried(self, prefix: str):
+        return next(repair_task.transferable_resolutions(self.repo, "7", self.member, prefix), None)
+
+    def test_a_change_elsewhere_in_the_conflicting_file_carries_over(self):
+        later = self.prefix(
+            "main changes lines 2 and 9", {"X.lean": self.text({2: "line 2, main\n", 9: "line 9, main\n"})}
+        )
+        self.assertIsNone(repair_task.applicable_resolution(self.repo, "7", self.member, later), "not the same inputs")
+        self.assertEqual(self.carried(later), (self.resolved, self.made_on))
+        recommitted = repair.recommit_resolution(
+            self.repo, self.resolved, later, self.member, ["X.lean"], made_on=self.made_on
+        )
+        self.assertIsNotNone(recommitted)
+        tip, report = recommitted
+        self.assertEqual(
+            sh(self.repo, "show", f"{tip}:X.lean"),
+            self.text({2: "line 2, main and member\n", 9: "line 9, main\n"}).rstrip("\n"),
+        )
+        self.assertEqual(sh(self.repo, "show", f"{tip}:old/new"), "n")
+
+    def test_a_change_in_the_resolved_lines_does_not(self):
+        later = self.prefix("main changes line 2 again", {"X.lean": self.text({2: "line 2, main twice\n"})})
+        self.assertIsNone(self.carried(later))
+
+    def test_another_conflict_does_not(self):
+        later = self.prefix(
+            "main changes lines 2 and old/new", {"X.lean": self.text({2: "line 2, main\n"}), "old/new": "main\n"}
+        )
+        self.assertIsNone(self.carried(later), "it conflicts in old/new too")
+        clean = self.prefix("main leaves line 2", {"Y.lean": "y, main\n"})
+        self.assertIsNone(self.carried(clean), "no conflict at all")
+
+    def test_a_directory_rename_on_the_new_prefix_does_not(self):
+        """Cherry-picking the member onto a prefix that moved ``old/a`` to ``new/a`` moves ``old/new``
+        too (`applicable_resolution`'s case); the carried resolution would leave it at ``old/new``."""
+        renamed = self.prefix(
+            "main moves old/a", {"X.lean": self.text({2: "line 2, main\n"}), "new/a": "a\n"}, remove=("old/a",)
+        )
+        self.assertIsNone(self.carried(renamed))
+
+    def worker_resolution(self, made_on: str, files: dict[str, str], remove: tuple[str, ...] = ()) -> str:
+        """A resolution of the member on ``made_on``, made as the worker makes one, stored for batch 7."""
+        sh(self.repo, "checkout", "--quiet", "--detach", made_on)
+        for path in remove:
+            sh(self.repo, "rm", "--quiet", path)
+        draft = commit(self.repo, "draft", files)
+        original = chain_tool.read_commit(self.repo, self.member)
+        sha = chain_tool.commit_tree(
+            self.repo,
+            chain_tool.tree_of(self.repo, draft),
+            made_on,
+            original.message.rstrip() + "\n\nResolved.\n",
+            (original.author_name, original.author_email),
+            author_date=original.author_date,
+            committer_date=original.author_date,
+        )
+        sh(
+            self.repo,
+            "update-ref",
+            repair_task.resolution_ref("7", self.member, chain_tool.tree_of(self.repo, made_on)),
+            sha,
+        )
+        return sha
+
+    def test_a_resolution_that_kept_the_old_side_does_not_follow_a_change_there(self):
+        """The stored resolution kept ``made_on``'s line 2 (main already had the member's change); the
+        new prefix changed line 2 again, so carrying the entry over would silently keep the new line and
+        drop the member's change."""
+        sh(
+            self.repo,
+            "update-ref",
+            "-d",
+            repair_task.resolution_ref("7", self.member, chain_tool.tree_of(self.repo, self.made_on)),
+        )
+        made_on = self.prefix("main has line 2 its own way", {"X.lean": self.text({2: "line 2, main\n"})})
+        self.worker_resolution(made_on, {"X.lean": self.text({2: "line 2, main\n"})})
+        later = self.prefix("main changes line 2 again", {"X.lean": self.text({2: "line 2, main twice\n"})})
+        self.assertIsNone(self.carried(later))
+
+    def test_a_deletion_on_one_prefix_only_does_not(self):
+        """The member edits X.lean; the stored resolution's prefix deleted it (a modify/delete conflict,
+        resolved by keeping it deleted); the new prefix kept and edited it instead."""
+        sh(
+            self.repo,
+            "update-ref",
+            "-d",
+            repair_task.resolution_ref("7", self.member, chain_tool.tree_of(self.repo, self.made_on)),
+        )
+        made_on = self.prefix("main deletes X.lean", {}, remove=("X.lean",))
+        self.worker_resolution(made_on, {"old/new": "n\n"})
+        later = self.prefix("main edits X.lean", {"X.lean": self.text({2: "line 2, main\n"})})
+        self.assertIsNone(self.carried(later))
+
+    def test_another_batchs_entry_does_not(self):
+        later = self.prefix(
+            "main changes lines 2 and 9", {"X.lean": self.text({2: "line 2, main\n", 9: "line 9, main\n"})}
+        )
+        self.assertIsNone(next(repair_task.transferable_resolutions(self.repo, "8", self.member, later), None))
+
+
 class AbsorbedMembers(unittest.TestCase):
     """``absorbed_members`` judges only the later members that change a path the resolution changes."""
 
@@ -1299,9 +1449,20 @@ class FakeService:
                 ],
             )
         if checkpoint:
+            notes = json.loads(worker_notes)
+            # As `Controller._checkpoint_record` hands it on.
             task.setdefault("extra", {})["repair_checkpoint"] = {
                 "tip": tip_sha,
-                "diagnostics": json.loads(worker_notes)["repair_checkpoint"],
+                "diagnostics": notes["repair_checkpoint"],
+                "task_id": task_id,
+                **(
+                    {
+                        "omitted": notes["repair_checkpoint_omitted"]["count"],
+                        "logs": notes["repair_checkpoint_omitted"]["logs"],
+                    }
+                    if notes.get("repair_checkpoint_omitted")
+                    else {}
+                ),
             }
             task["retained_refs"].append(ref)
             claim["released_at"] = time.time()
@@ -2302,6 +2463,41 @@ class RebaseArtifacts(Fixture):
         outcome = rerun(3, {"TauCeti/Two.lean": "-- two, on main again\n"})
         self.assertEqual(len(self.agent_calls()), 2, "task 3's conflict goes to the agent")
         self.assertEqual([c.get("reused", False) for c in outcome["conflicts"]], [False])
+
+    def test_a_later_task_carries_over_a_resolution_the_strict_rule_refuses(self):
+        """Ref-563: a stored resolution of the same conflict whose change merges cleanly onto the new
+        prefix is carried over (`transferable_resolutions`) and checked, without waiting for a helper or
+        running the agent; one that does not carry over goes to the agent and is kept."""
+        cfg = self.config()
+        clone = self.content.clone
+        two = self.content.members[1]["commit"]
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        resolved = outcome["conflicts"][0]["resolved"]
+        left = repair_task.resolution_ref("7", two, chain_tool.tree_of(clone, f"{resolved}^"))
+        seed = self.content.bare.parent / "seed"
+
+        def rerun(task_id: int, files: dict[str, str]) -> dict:
+            sh(clone, "update-ref", left, resolved)  # what a superseded task leaves
+            sh(seed, "checkout", "--quiet", "--detach", self.onto)
+            moved = commit(seed, f"main moved for task {task_id}", files)
+            sh(seed, "push", "--quiet", "--force", "origin", f"{moved}:refs/heads/queue/batch-1/onto")
+            self.service.tasks = {task_id: {**self.raw, "task_id": task_id, "onto": moved}}
+            with patch.object(repair_task, "applicable_resolution", return_value=None):
+                outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+            self.assertEqual(outcome["status"], "adopted", outcome)
+            return outcome
+
+        outcome = rerun(2, {"TauCeti/Other.lean": "-- elsewhere on main\n"})
+        self.assertEqual(len(self.agent_calls()), 1, "task 2 runs no agent")
+        self.assertEqual([c.get("transferred", False) for c in outcome["conflicts"]], [True])
+        carried = outcome["conflicts"][0]["resolved"]
+        self.assertEqual(
+            sh(clone, "show", f"{carried}:TauCeti/Two.lean"), sh(clone, "show", f"{resolved}:TauCeti/Two.lean")
+        )
+        outcome = rerun(3, {"TauCeti/Two.lean": "-- two, on main again\n"})
+        self.assertEqual(len(self.agent_calls()), 2, "task 3's conflict goes to the agent")
+        self.assertEqual([c.get("transferred", False) for c in outcome["conflicts"]], [False])
 
     def pre_rebased_run(self, onto: str | None = None, *, carried: bool = False) -> tuple[str, dict]:
         """Task 1 resolves member 2 onto ``onto`` (the head's pre-rebase), and the head-time task 2 then
@@ -3491,6 +3687,85 @@ class AgentSessionContinuation(Fixture):
         cancel.set()
         self.assertTrue(lost.is_set())
         self.assertFalse(lost.expired, "a lost claim is not the end of a session")
+
+    def worker_lock(self, pid: int) -> Path:
+        lock = self.root / "tree" / ".tauceti-repair" / "build.lock"
+        lock.mkdir(parents=True)
+        (lock / "pid").write_text(str(pid))
+        return lock
+
+    def polls(self, session, times: list[float], release_at: float | None = None, lock: Path | None = None) -> list:
+        """``session.is_set()`` at each of the monotonic ``times``, the lock removed from ``release_at`` on."""
+        seen = []
+        for now in times:
+            if release_at is not None and now >= release_at and lock is not None and lock.exists():
+                shutil.rmtree(lock)
+            with patch.object(repair_task.time, "monotonic", return_value=now):
+                seen.append(session.is_set())
+        return seen
+
+    def test_the_worker_build_lock_holds_the_session_until_its_release_and_grace(self):
+        lock = self.worker_lock(os.getpid())  # the worker's stream build takes it in the worker's process
+        session = repair_task._SessionCancel(threading.Event(), 100, worker_lock=lock, grace=15)
+        # Held past the clock (100 s), last seen held at 120 s, gone by 130 s: the session runs to 120 + 15.
+        seen = self.polls(session, [0, 50, 100, 120, 130, 134, 136], release_at=125, lock=lock)
+        self.assertEqual(seen, [False, False, False, False, False, False, True])
+        self.assertTrue(session.expired)
+        self.assertEqual(session.length(), 135)
+
+    def test_a_lock_released_early_leaves_the_clock_as_it_was(self):
+        lock = self.worker_lock(os.getpid())
+        session = repair_task._SessionCancel(threading.Event(), 100, worker_lock=lock, grace=15)
+        seen = self.polls(session, [0, 30, 50, 99, 100], release_at=40, lock=lock)
+        self.assertEqual(seen, [False, False, False, False, True], "released at 40 s, the clock still ends at 100 s")
+        self.assertEqual(session.length(), 100)
+
+    def test_the_worker_build_lock_extends_a_session_by_one_session_at_most(self):
+        lock = self.worker_lock(os.getpid())
+        session = repair_task._SessionCancel(threading.Event(), 100, worker_lock=lock, grace=15)
+        seen = self.polls(session, [0, 100, 150, 199, 200])
+        self.assertEqual(seen, [False, False, False, False, True], "still held, but two sessions' worth is the limit")
+        self.assertEqual(session.length(), 200)
+
+    def test_a_lock_held_by_another_process_extends_nothing(self):
+        # The agent's own scoped build (``.tauceti-repair/build``) holds the lock with its own pid.
+        builder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(builder.wait)
+        self.addCleanup(builder.kill)
+        lock = self.worker_lock(builder.pid)
+        self.assertFalse(repair_task._held_by_worker(lock))
+        session = repair_task._SessionCancel(threading.Event(), 100, worker_lock=lock, grace=15)
+        self.assertEqual(self.polls(session, [0, 99, 100]), [False, False, True])
+        self.assertFalse(repair_task._held_by_worker(self.root / "absent"), "no lock")
+
+    def test_the_round_deadline_allows_the_extension_only_while_the_worker_holds_the_lock(self):
+        task = repair_task.Task.from_json(
+            {**self.content.task(), "claim_token": "t", "expires_at": time.time() + 60, "renew_after": 1}
+        )
+        state = repair_task.TaskState(self.root / "t", task)
+        worktree = self.root / "tree"
+        (worktree / ".tauceti-repair").mkdir(parents=True)
+        cfg = self.config(agent_session_seconds=600)
+        seen = []
+
+        def host(*args, cancel_event, **kwargs):
+            seen.append((float(os.environ["TAUCETI_ROUND_DEADLINE"]) - time.time(), cancel_event.worker_lock))
+            return 0
+
+        from tauceti_worker import agents
+
+        for held in (False, True):
+            if held:
+                self.worker_lock(os.getpid())
+            with patch.object(agents, "run_agent_host", host), contextlib.redirect_stdout(io.StringIO()):
+                result = repair_task.run_repair_agent(
+                    cfg, task, worktree, "p", self.root / "logs", threading.Event(), state, {}, preselected=["claude"]
+                )
+            self.assertEqual(result["status"], "ok", result)
+        (free, lock), (busy, _) = seen
+        self.assertEqual(lock, worktree / ".tauceti-repair" / "build.lock")
+        self.assertAlmostEqual(free, 600, delta=30)
+        self.assertAlmostEqual(busy, 1200, delta=30)
 
     def test_a_fresh_round_does_not_inherit_an_earlier_note(self):
         task = repair_task.Task.from_json(
@@ -5701,6 +5976,33 @@ exit 1
         [result] = self.service.results
         self.assertNotEqual(result["tip_sha"], self.service.tasks[1]["tip"])
 
+    def test_a_parallel_check_from_a_handed_on_checkpoint_runs_the_agent_on_its_findings_first(self):
+        """A failed preparation handed the head its chain and findings: the parallel check does not verify
+        that known-failing chain again before any agent, and the first prompt is the handoff's."""
+        raw = self.parallel_check_task()
+        finding = {"kind": "lint", "path": "TauCeti/Two.lean", "message": "simpNF: handed_on_lemma"}
+        raw["extra"] = {
+            **raw["extra"],
+            "can_checkpoint_repair": True,
+            "repair_checkpoint": {"tip": raw["tip"], "diagnostics": [finding], "task_id": 99},
+        }
+        os.environ["STUB_AGENT_MODE"] = "noop"
+        passed = {"ok": True, "checks": {"status": "passed"}, "build": {"rc": 0}, "diagnostics": []}
+        cfg = self.config()
+        agents_at_verify = []
+
+        def verify(*_args, **_kwargs):
+            agents_at_verify.append(len(self.agent_calls()))
+            return passed
+
+        with patch.object(repair_audit, "verify", side_effect=verify):
+            outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        self.assertEqual(agents_at_verify, [1], "the agent ran before the only verification")
+        prompt = self.agent_calls()[0]["prompt"]
+        self.assertIn("the batch's preparation (task 99)", prompt)
+        self.assertIn("handed_on_lemma", prompt)
+
     def prepare_task(self) -> dict:
         """A ``prepare`` task: an open batch on its own base, not yet tried, so no diagnostics."""
         raw = self.content.task(kind="prepare")
@@ -7406,6 +7708,15 @@ class WorkerAudits(Fixture):
                 ):
                     self.assertEqual(repair_audit.helper_checks(worktree), 0)
                 self.assertIs(check.call_args.kwargs["priority"], priority)
+                self.assertIs(check.call_args.kwargs["critical"], False)
+        repair_audit.write_settings(worktree, base=self.content.base, tools_root=self.root / "tools", critical=True)
+        passed = {"status": "passed", "diagnostics": []}
+        with (
+            patch.object(repair_audit, "check", return_value=passed) as check,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            repair_audit.helper_checks(worktree)
+        self.assertIs(check.call_args.kwargs["critical"], True, "the critical prepare's wider lint")
 
     def test_a_claim_lost_during_the_checks_stops_them(self):
         """A task whose claim is lost (superseded) while its checks run stops them and gives the lock
@@ -7522,6 +7833,80 @@ class WorkerAudits(Fixture):
         )
         self.assertIn(repair.fix_lean_limit_note(repair.FIX_LEAN_LIMIT_SECONDS), prompt)
 
+    def test_a_cut_checkpoint_list_says_how_many_findings_it_left_out_and_where(self):
+        self.service.tasks[1].setdefault("extra", {})["can_checkpoint_repair"] = True
+        cfg = self.config(poll_seconds=0, verify_retries=0)
+        client = self.client(cfg)
+        found = [
+            {"kind": "lint", "path": "TauCeti/Two.lean", "message": f"simpNF: lemma_{i}"}
+            for i in range(repair_task.CHECKPOINT_FINDINGS + 1)
+        ]
+        failed = {
+            "ok": False,
+            "build": {"rc": 0},
+            "checks": {
+                "status": "failed",
+                "tools": "org/Tools@main",
+                "lint": {"log": str(cfg.root / "tasks/1/logs/lint-env.log"), "findings": len(found)},
+                "audit": {"log": str(cfg.root / "tasks/1/logs/audit.log"), "findings": 0},
+            },
+            "diagnostics": found,
+        }
+        with patch.object(repair_audit, "verify", return_value=failed):
+            saved = repair_task.claim_and_run(cfg, client)
+        self.assertEqual(saved["reason"], "repair-checkpoint", saved)
+        notes = json.loads(self.service.results[0]["worker_notes"])
+        self.assertEqual(len(notes["repair_checkpoint"]), repair_task.CHECKPOINT_FINDINGS)
+        self.assertEqual(notes["repair_checkpoint_omitted"], {"count": 1, "logs": ["lint-env.log"]})
+
+        os.environ["STUB_AGENT_MODE"] = "noop"
+        passed = {"ok": True, "build": {"rc": 0}, "checks": {"status": "passed"}, "diagnostics": []}
+        with patch.object(repair_audit, "verify", return_value=passed):
+            resumed = repair_task.claim_and_run(cfg, client)
+        self.assertEqual(resumed["status"], "adopted", resumed)
+        prompt = self.agent_calls()[-1]["prompt"]
+        self.assertIn("The list holds the first 20 findings, and 1 more; see `lint-env.log`", prompt)
+        self.assertIn("simpNF: lemma_19", prompt)
+
+    def test_a_checkpoint_the_service_does_not_save_gives_the_claim_back(self):
+        """A controller that refuses the checkpoint (an older one during a rollback, an unreadable scope)
+        neither saves it nor releases the claim: the worker releases it as `agent_failed` at once."""
+        self.service.tasks[1].setdefault("extra", {})["can_checkpoint_repair"] = True
+        cfg = self.config(poll_seconds=0, verify_retries=0)
+        client = self.client(cfg)
+        failed = {
+            "ok": False,
+            "build": {"rc": 0},
+            "checks": {"status": "failed", "tools": "org/Tools@main"},
+            "diagnostics": [{"kind": "lint", "path": "TauCeti/Two.lean", "message": "unused argument"}],
+        }
+
+        def refuse(*_args, **kwargs):
+            self.assertTrue(kwargs.get("checkpoint"))
+            return {"accepted": False, "reason": "invalid-repair-checkpoint", "task_id": 1}
+
+        with (
+            patch.object(repair_audit, "verify", return_value=failed),
+            patch.object(client, "submit", side_effect=refuse),
+        ):
+            outcome = repair_task.claim_and_run(cfg, client)
+        self.assertEqual((outcome["status"], outcome["reason"]), ("released", "agent_failed"), outcome)
+        [release] = self.service.releases
+        self.assertEqual(release["reason"], "agent_failed")
+        self.assertIn("checkpoint not saved: invalid-repair-checkpoint", release["error"])
+
+    def test_a_preparations_handed_on_checkpoint_is_named_in_the_first_prompt(self):
+        task = repair_task.Task.from_json({**self.service.tasks[1], "claim_token": "t", "expires_at": 0})
+        handed = {"tip": "c" * 40, "diagnostics": [], "task_id": 2858, "omitted": 3, "logs": ["lint-env.log"]}
+        text = repair_task.checkpoint_feedback(task, handed)
+        self.assertIn("the batch's preparation (task 2858)", text)
+        self.assertIn("never saw the findings", text)
+        self.assertIn("and 3 more; see `lint-env.log` of task 2858's verification of `cccccccccccc`", text)
+        own = repair_task.checkpoint_feedback(task, {"tip": "c" * 40, "diagnostics": [], "task_id": task.task_id})
+        self.assertIn("retained repair `cccccccccccc`", own)
+        self.assertNotIn("more; see", own)
+        self.assertNotIn("preparation", repair_task.checkpoint_feedback(task, {"tip": "c" * 40, "diagnostics": []}))
+
     def test_submission_preflight_failure_defers_before_inference(self):
         cfg = self.config()
         with patch.object(repair_task, "check_submission_access", return_value={"rc": 1}):
@@ -7577,6 +7962,40 @@ class WorkerAudits(Fixture):
             )
         self.assertTrue(lint_envs)
         self.assertEqual({e["LINT_SHARDS"] for e in lint_envs}, {"1"})
+
+    def test_the_critical_prepares_whole_library_lint_runs_wider_shards(self):
+        # Ref-563: two shards of CRITICAL_LINT_THREADS for the next head's prepare, lint-env.sh's 16 otherwise.
+        cfg = self.config()
+        original = repair_audit._sandboxed
+        for critical in (True, False):
+            with self.subTest(critical=critical):
+                lint_envs = []
+
+                def run(argv, worktree, env, extra, *args, seen=lint_envs, **kwargs):
+                    if str(argv[-1]).endswith("/lint-env.sh"):
+                        seen.append(dict(extra))
+                    return original(argv, worktree, env, extra, *args, **kwargs)
+
+                with patch.object(repair_audit, "_sandboxed", run):
+                    record = repair_audit.check(
+                        self.content.clone,
+                        repair.lake_env(cfg.root),
+                        base=self.content.base,
+                        tools_root=cfg.root / "tools",
+                        logdir=cfg.root / f"logs-{critical}",
+                        critical=critical,
+                    )
+                full = [e for e in lint_envs if not e.get("LINT_ONLY_MODULES")]
+                changed = [e for e in lint_envs if e.get("LINT_ONLY_MODULES")]
+                self.assertTrue(full, lint_envs)
+                self.assertTrue(changed, "the first stage's changed-only lint ran too")
+                expected = {str(repair_audit.CRITICAL_LINT_THREADS)} if critical else {None}
+                self.assertEqual({e.get("LEAN_NUM_THREADS") for e in full}, expected)
+                self.assertEqual({e.get("LEAN_NUM_THREADS") for e in changed} - {None}, set(), "changed-only: default")
+                self.assertEqual(record["lint"]["scope"], "full")
+                self.assertEqual(
+                    record["lint"].get("threads"), repair_audit.CRITICAL_LINT_THREADS if critical else None
+                )
 
     def test_concurrent_checks_join_and_collect_both_failures(self):
         cfg = self.config()
@@ -9212,14 +9631,14 @@ class StreamAudits(WorkerAudits):
             ["1 TauCeti.One TauCeti.Three TauCeti.Two", "0 TauCeti.A TauCeti.One TauCeti.Three TauCeti.Two"],
         )
 
-    def streamed_check_priority(self, kind: str) -> list:
+    def streamed_check_priority(self, kind: str, *, key: str = "priority") -> list:
         self.service.tasks[1]["kind"] = kind
         self.service.tasks[1]["extra"]["policy_commit"] = self.content.base
         check = repair_audit.check
         seen = []
 
         def record(*args, **kwargs):
-            seen.append(kwargs.get("priority"))
+            seen.append(kwargs.get(key))
             return check(*args, **kwargs)
 
         cfg = self.config()
@@ -9235,6 +9654,22 @@ class StreamAudits(WorkerAudits):
 
     def test_an_own_base_preparations_streamed_checks_wait_without_priority(self):
         self.assertEqual(self.streamed_check_priority("prepare"), [False])
+
+    def test_a_head_repair_lints_at_the_default_width(self):
+        self.assertEqual(set(self.streamed_check_priority("repair", key="critical")), {False})
+
+    def test_an_own_base_preparation_lints_at_the_default_width(self):
+        self.assertEqual(self.streamed_check_priority("prepare", key="critical"), [False])
+
+    def test_the_critical_prepare_lints_wider(self):
+        """Ref-563: the next head's pre-rebased preparation runs its whole-library lint wider."""
+        self.service.tasks[1]["extra"]["pre_rebased"] = {
+            "source": self.content.tip,
+            "batch_base": self.content.base,
+            "head_batch_id": 6,
+            "head_base": self.content.base,
+        }
+        self.assertEqual(self.streamed_check_priority("prepare", key="critical"), [True])
 
     # The scenarios of the parent class assume a failing streaming build.
     test_prepare_runs_final_audits_and_reports_observed_duplicates = None
