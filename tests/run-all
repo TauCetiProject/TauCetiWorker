@@ -130,6 +130,7 @@ RUN_STDLIB=(
   claims_repo.py
   codex_account.py
   codex_fallback.py
+  grok_agent.py
   contest_claim.py
   compact_surveys.py
   cost_model.py

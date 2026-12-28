@@ -653,6 +653,14 @@ class GenerationRetryTests(unittest.TestCase):
             if archives:
                 self.assertEqual(archives[-1].read_text(), "prior prose")
 
+    def test_the_writer_launches_the_selected_grok_model_and_effort(self):
+        self.profile = resolve_authoring_profile("grok", cli_model="grok-4.6", cli_effort="low")
+        self.assertEqual(self.drive_inner(), 0)
+        with patch.dict(os.environ, {"XAI_API_KEY": "xai-key", "TAUCETI_GROK_HOME": "/nonexistent"}):
+            argv, _env = host_agent_argv("prompt", self.launched)
+        self.assertEqual(argv[argv.index("-m") + 1], "grok-4.6")
+        self.assertEqual(argv[argv.index("--reasoning-effort") + 1], "low")
+
     def test_tool_timeout_keeps_stage_and_both_partial_streams(self):
         with self.assertRaises(Die) as raised:
             self.drive_inner(timeout_stage="facts")
