@@ -27,6 +27,8 @@ from datetime import UTC, datetime
 from tauceti_tools.forge import Forge, RepositoryRef
 from tauceti_tools.survey_facts import SPEC
 
+from . import net_connect
+
 BORS_MERGED_PREFIX = "[Merged by Bors] - "
 INTERVAL = 300
 SLACK = 600
@@ -79,11 +81,17 @@ def _read(repo, path, stop):
     if left <= 0:
         raise _Deadline
     try:
-        return _get(repo, path, timeout=min(10, left))
-    except OSError:
-        if left < 10 and time.monotonic() >= stop:
-            raise _Deadline from None  # The pass's budget, not Forgejo, cut this read short.
+        # A socket timeout alone bounds only an idle read, not DNS or a trickling response.
+        with net_connect.deadline(left):
+            result = _get(repo, path, timeout=min(10, left))
+    except OSError as error:
+        if time.monotonic() >= stop:
+            # Only a read given the full socket timeout can indicate an outage.
+            raise _Deadline from (error if left >= 10 else None)
         raise
+    if time.monotonic() >= stop:
+        raise _Deadline
+    return result
 
 
 def _checkpoint(db, key):
@@ -180,13 +188,22 @@ def _list(db, repo, machine, now, state):
     stop = time.monotonic() + DEADLINE
     failures = 0
     reached = current["page"]
-    for page in range(max(1, reached - 1), MAX_PAGES + 1):
+    # If overlap and target cannot fit in one budget, read the target first and
+    # persist the outstanding overlap check before advancing (even at EOF).
+    page = reached if current.get("direct") else max(1, reached - 1)
+    while page <= MAX_PAGES:
+        verifying = "verify" in current
+        if verifying:
+            page = current["verify"]
         current["page"] = max(page, reached)  # a failed overlap page never moves the checkpoint back
-        rows = _read(repo, "/issues?" + urllib.parse.urlencode(dict(query, page=page)), stop)
+        try:
+            rows = _read(repo, "/issues?" + urllib.parse.urlencode(dict(query, page=page)), stop)
+        except _Deadline:
+            if page == reached and page > 1:
+                current["direct"] = True
+            raise
         if not isinstance(rows, list):  # only an empty list ends the listing
             raise ValueError("malformed listing")
-        if not rows:
-            break
         for issue in rows:
             number = issue["number"]
             owner = db.execute("SELECT worker FROM forgejo_prs WHERE repo=? AND number=?", (key, number)).fetchone()
@@ -203,14 +220,50 @@ def _list(db, repo, machine, now, state):
                 continue
             if queued:
                 continue  # _retry reads its current state when it is due
+            started_read = time.monotonic()
             try:
                 _record(db, repo, machine, number, now, stop, issue)
                 failures = 0
+            except _Deadline:
+                # A trickling detail can exhaust every pass on this same row.
+                if stop - started_read >= 10 or current.get("interrupted_detail") == number:
+                    _defer(db, key, number, now)
+                    current.pop("interrupted_detail", None)
+                else:
+                    current["interrupted_detail"] = number
+                raise
             except UNREADABLE as error:
                 _defer(db, key, number, now)
                 failures += 1
                 if failures == OUTAGE:  # Forgejo, not these PRs, is failing
                     raise OSError("consecutive PR reads failed") from error
+        if verifying:
+            current.pop("verify")
+            end = current.pop("end", False)
+            # With a full overlap, require an empty page bracketed by matching
+            # predecessor reads. A row can move across that boundary in either
+            # direction between calls. A short predecessor already covers it.
+            if end:
+                boundary = [row["number"] for row in rows]
+                if len(rows) < query["limit"] or current.get("boundary") == boundary:
+                    break
+                current["boundary"] = boundary
+            page = reached if end else reached + 1
+            # Rows may have moved back into the target while its predecessor
+            # was being checked. Cover it after the next page, including EOF.
+            current["direct"] = True
+            if page <= MAX_PAGES:
+                current["page"] = page
+        elif current.pop("direct", False):
+            if rows:
+                current.pop("boundary", None)
+            current["verify"] = page - 1
+            reached = page
+            current["end"] = not rows
+        elif not rows:
+            break
+        else:
+            page += 1
         _save(db, key, state)
     else:
         raise ValueError("unbounded listing")  # the page cap is not the end of the listing
@@ -364,10 +417,11 @@ def measure(db, now, errors, env):
             loc = lean_loc(pull, _pages(repo, f"/pulls/{number}/files", stop))
             # Forgejo returns all of an issue's comments at once; it ignores paging here.
             count = review_passes(_read(repo, f"/issues/{number}/comments", stop), head)
-        except _Deadline:
+        except _Deadline as error:
             if index:
                 return  # A later pass measures this PR with a fresh budget.
             # Not even a whole pass suffices: back off as for a failure rather than block the others.
+            unavailable = isinstance(error.__cause__, OSError)
         except urllib.error.HTTPError:
             pass  # This PR's reads failed; retry it later without blocking the others.
         except OSError:

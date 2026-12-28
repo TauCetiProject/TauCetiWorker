@@ -5,6 +5,7 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
 import contextlib
+import http.server
 import io
 import json
 import os
@@ -18,6 +19,7 @@ import threading
 import time
 import unittest
 import urllib.parse
+import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -925,6 +927,148 @@ class ActivityTests(unittest.TestCase):
         ):
             yield fake
 
+    def test_a_trickling_forgejo_listing_keeps_the_unfinished_checkpoint(self):
+        from tauceti_worker import activity_forgejo
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                try:
+                    for byte in b"[" + b" " * 60 + b"]":
+                        self.wfile.write(bytes([byte]))
+                        time.sleep(0.05)  # shorter than the socket timeout, longer in total
+                except OSError:
+                    pass  # the client stopped reading
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, contextlib.ExitStack() as stack:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            stack.callback(server.shutdown)
+            env = {"TAUCETI_FORGEJO_ORIGIN": f"http://127.0.0.1:{server.server_port}"}
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            errors = []
+            with (
+                contextlib.closing(a._connect()) as db,
+                patch.object(activity_forgejo, "DEADLINE", 1),
+                patch.object(urllib.request, "urlopen", opener.open),
+            ):
+                started = time.monotonic()
+                activity_forgejo.refresh(db, "machine", self.now, errors, env)
+                self.assertLess(time.monotonic() - started, 2.5)
+                state = activity_forgejo._checkpoint(db, activity_forgejo.repository(env).key)
+                self.assertEqual(errors, [])
+                self.assertEqual(state["pass"]["page"], 1)
+                self.assertNotIn("through", state)
+                with patch.object(activity_forgejo, "_get", return_value=[]) as resumed:
+                    activity_forgejo.refresh(db, "machine", self.now + 1, errors, env)
+                resumed.assert_called_once()
+                state = activity_forgejo._checkpoint(db, activity_forgejo.repository(env).key)
+                self.assertNotIn("pass", state)
+                self.assertEqual(state["through"], self.now)
+
+    def test_slow_forgejo_overlap_and_end_page_can_use_separate_budgets(self):
+        pages = [[1]]
+        with self.forgejo(pages) as fake:
+            get = fake.module._get
+
+            def slow(repo, path, timeout):
+                if path.startswith("/issues?"):
+                    fake.clock += 16  # each page fits alone, but not together
+                return get(repo, path, timeout)
+
+            with patch.object(fake.module, "_get", side_effect=slow):
+                fake.refresh(0)
+                fake.refresh(1)
+                fake.refresh(2)
+                self.assertNotIn("through", fake.state())
+                pages[0] = [1, 2]  # the delayed overlap still has to be processed
+                fake.refresh(3)
+                self.assertEqual(fake.state()["through"], self.now)
+                self.assertEqual(fake.rows("SELECT number FROM prs ORDER BY number"), [(1,), (2,)])
+
+    def test_forgejo_direct_page_is_rechecked_after_a_deletion_during_overlap(self):
+        pages = [[1], [2], [3]]
+        with self.forgejo(pages) as fake:
+            get = fake.module._get
+
+            def slow(repo, path, timeout):
+                if path.startswith("/issues?"):
+                    fake.clock += 16
+                return get(repo, path, timeout)
+
+            with patch.object(fake.module, "_get", side_effect=slow):
+                for at in range(3):
+                    fake.refresh(at)
+                self.assertEqual(fake.state()["pass"]["verify"], 1)
+                pages[:] = [[2], [3]]
+                for at in range(3, 6):
+                    fake.refresh(at)
+                self.assertEqual(fake.state()["through"], self.now)
+                self.assertEqual(fake.rows("SELECT number FROM prs ORDER BY number"), [(1,), (2,), (3,)])
+
+    def test_forgejo_full_overlap_can_push_a_row_back_into_an_empty_page(self):
+        pages = [list(range(1, 51)), list(range(51, 101)), [101]]
+        with self.forgejo(pages) as fake:
+            get = fake.module._get
+
+            def slow(repo, path, timeout):
+                if path.startswith("/issues?"):
+                    fake.clock += 16
+                return get(repo, path, timeout)
+
+            with patch.object(fake.module, "_get", side_effect=slow):
+                for at in range(3):
+                    fake.refresh(at)
+                pages[:] = [list(range(2, 52)), list(range(52, 102))]
+                fake.refresh(3)
+                fake.refresh(4)
+                pages[:] = [[102, *range(2, 51)], list(range(51, 101)), [101]]
+                fake.refresh(5)
+                pages[:] = [[102, *range(3, 52)], list(range(52, 102))]
+                for at in range(6, 12):
+                    fake.refresh(at)
+                self.assertEqual(fake.state()["through"], self.now)
+                self.assertEqual(fake.rows("SELECT number FROM prs WHERE number=101"), [(101,)])
+
+    def test_a_trickling_forgejo_detail_does_not_block_the_next_pr(self):
+        with self.forgejo([[1, 2]]) as fake:
+            get = fake.module._get
+
+            def slow(repo, path, timeout):
+                if path == "/pulls/1":
+                    fake.clock += fake.module.DEADLINE
+                    raise TimeoutError
+                return get(repo, path, timeout)
+
+            with patch.object(fake.module, "_get", side_effect=slow):
+                fake.refresh(0)
+                self.assertEqual(fake.state()["pass"]["page"], 1)
+                self.assertEqual(fake.rows("SELECT number FROM forgejo_retries"), [(1,)])
+                fake.refresh(1)
+                self.assertEqual(fake.rows("SELECT number FROM prs"), [(2,)])
+                self.assertEqual(fake.state()["through"], self.now)
+
+    def test_a_forgejo_detail_repeatedly_cut_short_gets_a_separate_retry(self):
+        with self.forgejo([[1, 2]]) as fake, patch.object(fake.module, "DEADLINE", 8):
+            get = fake.module._get
+
+            def slow(repo, path, timeout):
+                if path == "/pulls/1":
+                    fake.clock += timeout
+                    raise TimeoutError
+                return get(repo, path, timeout)
+
+            with patch.object(fake.module, "_get", side_effect=slow):
+                fake.refresh(0)
+                self.assertEqual(fake.rows("SELECT number FROM forgejo_retries"), [])
+                fake.refresh(1)
+                self.assertEqual(fake.rows("SELECT number FROM forgejo_retries"), [(1,)])
+                fake.refresh(2)
+                self.assertEqual(fake.rows("SELECT number FROM prs"), [(2,)])
+
     def test_an_incremental_forgejo_pass_out_of_time_resumes_in_the_same_window(self):
         pages = [[1]]
         with self.forgejo(pages) as fake:
@@ -1374,6 +1518,35 @@ class ActivityTests(unittest.TestCase):
             self.assertEqual([tuple(r) for r in db.execute("SELECT number,added FROM pr_loc")], [(2, 1)])
         # The failed PR waits for its retry instead of being read on every pass.
         self.assertEqual(reads.count("/pulls/1"), 1)
+
+    def test_forgejo_first_measurement_exhausting_the_remaining_budget_is_not_an_outage(self):
+        from tauceti_worker import activity_forgejo
+
+        clock = [0.0]
+
+        def get(repo, path, timeout=10):
+            if path == "/pulls/1":
+                clock[0] += 9
+                return dict(head=dict(sha="h1"), additions=0, deletions=0)
+            self.assertEqual(timeout, 1)
+            clock[0] += timeout
+            raise TimeoutError("timed out")
+
+        errors = []
+        with (
+            contextlib.closing(a._connect()) as db,
+            patch.object(activity_forgejo, "repository", return_value=SimpleNamespace(key="forgejo:x")),
+            patch.object(activity_forgejo, "_get", side_effect=get),
+            patch.object(activity_forgejo.time, "monotonic", side_effect=lambda: clock[0]),
+            db,
+        ):
+            db.execute(
+                "INSERT INTO prs(repo,number,worker,scope,created,landed,state) VALUES (?,?,?,?,?,?,'CLOSED')",
+                ("forgejo:x", 1, "w", "m", self.now - 1000, self.now - 100),
+            )
+            activity_forgejo.measure(db, self.now, errors, {})
+            self.assertEqual(errors, [])
+            self.assertEqual(db.execute("SELECT checked FROM pr_review_counts").fetchone()[0], self.now)
 
     def test_forgejo_read_cut_short_by_the_pass_budget_is_not_a_failure(self):
         from tauceti_worker import activity_forgejo
