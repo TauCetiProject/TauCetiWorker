@@ -54,6 +54,7 @@ from .agents import (
     run_to_logfile,
     scope_policy,
     take_last_agent_infra_failure,
+    take_last_agent_run,
     validate_agy_model_access,
     validate_kiro_model_access,
     wrapper_bin,
@@ -2183,6 +2184,8 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
             raise admission_failure(str(error)) from None
         codex_default = getattr(opts, "codex_default_profile", None) if profile else None
         claude_default = getattr(opts, "claude_default_profile", None) if profile else None
+        if claude_default is not None:
+            take_last_agent_run()  # a refusal left by an earlier run is not this round's
         try:
             rc = _run_github_stage(stage, fn, w, sv, c, opts, bubble)
         finally:

@@ -529,7 +529,14 @@ def note_claude_round_rejection(cfg: Config, profile: AuthoringProfile, selected
         warn_red(f"claude: the authoring round rejected the fallback model {selected.model} ({detail})")
         return
     next_model = chain[idx + 1]
-    fp = Quota(cfg).claude_account_fingerprint()
+    # The refusal belongs to the login the agent launched with. A login changed since then, by the
+    # operator or by a token renewal, leaves that in doubt, so the refusal is dropped.
+    fp = run.get("account")
+    if fp is not None and fp != Quota(cfg).claude_account_fingerprint():
+        fp = None
+    # A fallback was selected from the cache; a login that entry is not for has not refused the models above.
+    if idx > 0 and (_read_json_file(cfg.quota_cache / "claude-model-access.json") or {}).get("fp") != fp:
+        fp = None
     if fp is not None:
         _record_claude_model_access(cfg, fp, profile, next_model)
     warn_red(
@@ -537,7 +544,7 @@ def note_claude_round_rejection(cfg: Config, profile: AuthoringProfile, selected
         + (
             f"Later rounds use {next_model} until the cached result expires."
             if fp is not None
-            else "No Claude account fingerprint, so the miss is not cached."
+            else "The login it ran under is unknown or has changed, so the miss is not cached."
         )
     )
 
@@ -1687,7 +1694,7 @@ _LAST_AGENT_RUN: dict | None = None
 
 
 def take_last_agent_run() -> dict | None:
-    """The renderer's record of the last agent subprocess (``provider``, ``rc``, ``saw_work``,
+    """The renderer's record of the last agent subprocess (``provider``, ``account``, ``rc``, ``saw_work``,
     ``terminal_failure``, ``rate_limit_status``, ``usage``, the last lines of its ``tail``, its
     ``final_text``), or None.
     Reads AND CLEARS, like ``take_last_agent_infra_failure``."""
@@ -1764,6 +1771,7 @@ def run_agent_proc(
             else None
         ),
     )
+    authoring_account = None
     tail: deque[str] = deque(maxlen=20)
 
     def write_rendered(destination, rendered: str) -> None:
@@ -1777,6 +1785,7 @@ def run_agent_proc(
         tail.extend(rendered.splitlines())
 
     def run_rendered(destination) -> int:
+        nonlocal authoring_account
         if cancel_event is not None and cancel_event.is_set():
             raise NoProgress("shared lease lost before agent launch")
         from .fleet_capacity import check_launch_admission
@@ -1784,6 +1793,12 @@ def run_agent_proc(
         check_launch_admission()
         from .shared_mathlib import lease_fds
 
+        if provider == "claude" and quota_cfg is not None:
+            # Last, so that little time is left for the login to change before the agent reads it.
+            from .quota import Quota
+
+            with contextlib.suppress(Exception):  # evidence for the fallback, never a launch dependency
+                authoring_account = Quota(quota_cfg).claude_account_fingerprint()
         stack = contextlib.ExitStack()
         try:
             proc = stack.enter_context(
@@ -1889,6 +1904,7 @@ def run_agent_proc(
         global _LAST_AGENT_RUN
         _LAST_AGENT_RUN = {
             "provider": provider,
+            "account": authoring_account,  # Claude only: the login at launch (claude_account_fingerprint)
             "rc": rc,
             "saw_work": renderer.saw_work,
             "terminal_failure": renderer.terminal_failure_text,

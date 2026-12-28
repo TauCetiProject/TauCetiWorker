@@ -74,6 +74,7 @@ with tempfile.TemporaryDirectory() as td:
     try:
         tc.agents._LAST_AGENT_RUN = {
             "provider": "claude",
+            "account": tc.quota.Quota(cfg).claude_account_fingerprint(),
             "rc": 1,
             "saw_work": False,
             "terminal_failure": MODEL_NOT_FOUND,
@@ -88,6 +89,7 @@ with tempfile.TemporaryDirectory() as td:
         warnings.clear()
         tc.agents._LAST_AGENT_RUN = {
             "provider": "claude",
+            "account": tc.quota.Quota(cfg).claude_account_fingerprint(),
             "rc": 1,
             "saw_work": False,
             "terminal_failure": "Your account does not have access to model claude-sonnet-5-6",
@@ -101,6 +103,7 @@ with tempfile.TemporaryDirectory() as td:
         warnings.clear()
         tc.agents._LAST_AGENT_RUN = {
             "provider": "claude",
+            "account": tc.quota.Quota(cfg).claude_account_fingerprint(),
             "rc": 1,
             "saw_work": False,
             "terminal_failure": MODEL_NOT_FOUND,
@@ -124,7 +127,7 @@ for label, run_record in (
         cfg = make_cfg(Path(td))
         profile = make_profile()
         selected = tc.agents.resolve_claude_model_access(cfg, profile)
-        tc.agents._LAST_AGENT_RUN = dict(run_record)
+        tc.agents._LAST_AGENT_RUN = {**run_record, "account": tc.quota.Quota(cfg).claude_account_fingerprint()}
         tc.agents.note_claude_round_rejection(cfg, profile, selected)
         check(f"{label} does not downgrade", tc.agents.resolve_claude_model_access(cfg, profile).model, OPUS_56)
 
@@ -191,6 +194,7 @@ for label, events, want in (
             renderer.render_line(json.dumps(event) + "\n")
         tc.agents._LAST_AGENT_RUN = {
             "provider": "claude",
+            "account": tc.quota.Quota(cfg).claude_account_fingerprint(),
             "rc": 1,
             "saw_work": renderer.saw_work,
             "terminal_failure": renderer.terminal_failure_text,
@@ -210,6 +214,7 @@ with tempfile.TemporaryDirectory() as td:
     def reject():
         tc.agents._LAST_AGENT_RUN = {
             "provider": "claude",
+            "account": tc.quota.Quota(cfg).claude_account_fingerprint(),
             "rc": 1,
             "saw_work": False,
             "terminal_failure": MODEL_NOT_FOUND,
@@ -236,6 +241,14 @@ with tempfile.TemporaryDirectory() as td:
         check("an API-billed refusal is not recorded for the login", cache.exists(), False)
         with patch.object(tc.quota.Quota, "_claude_agent_creds", return_value=(None, False)) as read:
             next_model()
+            tc.agents.run_agent_proc(
+                [sys.executable, "-c", "raise SystemExit(1)"],
+                env=dict(os.environ),
+                logdir=Path(td) / "logs",
+                label="agent-claude",
+                provider="claude",
+                quota_cfg=cfg,
+            )
             reject()
         check("an API-billed round does not read the login", read.call_count, 0)
     check("the login still tries Opus 5.6", next_model(), OPUS_56)
@@ -289,29 +302,68 @@ check("a loop child keeps the chain", handed.fallback_models, (SONNET_56, OPUS_5
 check("--author-model has no chain", tc.resolve_authoring_profile("claude", cli_model=OPUS_56).fallback_models, ())
 
 
-def dispatched_round():
-    """A roadmap round through dispatch() that Claude Code refuses for the model; the next round's model."""
+# A stand-in for the `claude` command: it notes the model it was given and the login it started with,
+# optionally has the operator log in as somebody else, and refuses the model as Claude Code does.
+FAKE_CLAUDE = """#!{python}
+import json, sys
+from pathlib import Path
+login, seen, switch_to, events = Path({login!r}), Path({seen!r}), {switch_to!r}, {events!r}
+model = sys.argv[sys.argv.index("--model") + 1]
+seen.write_text(json.dumps([model, json.loads(login.read_text())["claudeAiOauth"]["accountUuid"]]))
+if switch_to:
+    login.write_text(switch_to)
+for event in events:
+    print(json.dumps(event))
+sys.exit(1)
+"""
+
+
+def login(account):
+    return json.dumps({"claudeAiOauth": {"accessToken": f"tok-{account}", "accountUuid": account}})
+
+
+def dispatched_round(*, switch_to=None, switch_before_launch=None, launch=True, stale=None):
+    """A roadmap round through dispatch(), the host launcher and a real `claude` process that refuses the
+    model: (model and account it started with, account the refusal is cached for, the next round's model)."""
     wu = tc.work_units
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         cfg = make_cfg(root)
         cfg.wid, cfg.logdir = "test", root / "logs"
+        credentials, seen, binary = cfg.home / ".claude/.credentials.json", root / "seen.json", root / "bin/claude"
+        credentials.write_text(login("acct-a"))
+        cfg.checkout.mkdir()
+        binary.parent.mkdir()
+        refusal = stream(f"There's an issue with the selected model ({OPUS_56}).", api_error_status=404)
+        binary.write_text(
+            FAKE_CLAUDE.format(
+                python=sys.executable,
+                login=str(credentials),
+                seen=str(seen),
+                switch_to=switch_to and login(switch_to),
+                events=refusal,
+            )
+        )
+        binary.chmod(0o755)
         w = SimpleNamespace(cfg=cfg, counters=SimpleNamespace(read=lambda key: 0, write=lambda *a: None))
         opts = tc.RoundOpts(only=[], agent="claude", work_model="claude", sandbox_host=True, dry_run=False)
 
-        def refused(*args):
-            tc.agents._LAST_AGENT_RUN = {
-                "provider": "claude",
-                "rc": 1,
-                "saw_work": False,
-                "terminal_failure": MODEL_NOT_FOUND,
-            }
-            return 1
+        def author(*args):
+            if not launch:
+                return 1
+            if switch_before_launch:
+                credentials.write_text(login(switch_before_launch))
+            profile = wu._effective_authoring_profile(opts)
+            return wu.run_agent_host(cfg.checkout, "prompt", profile, cfg.logdir, quota_cfg=cfg, host_caches=False)
 
+        tc.agents._LAST_AGENT_RUN = stale
+        if switch_before_launch:  # the first login already has a fallback, which this round selects
+            fp = tc.quota.Quota(cfg).claude_account_fingerprint()
+            tc.agents._record_claude_model_access(cfg, fp, make_profile(), SONNET_56)
         with (
-            patch.object(wu, "do_roadmap", side_effect=refused),
+            patch.dict(os.environ, {"PATH": f"{binary.parent}:{os.environ['PATH']}"}),
+            patch.object(wu, "do_roadmap", side_effect=author),
             patch.object(wu, "_bubble", return_value=False),
-            patch.object(wu.shutil, "which", return_value="/usr/bin/claude"),
             patch.object(wu, "_still_actionable", return_value=True),
             patch.object(wu, "_check_stage_read_quota"),
             patch.object(wu, "_progress_snapshot", return_value=None),
@@ -319,16 +371,56 @@ def dispatched_round():
             patch.object(wu, "log_round_file_changes"),
             patch.object(wu, "report_runtime"),
             patch("tauceti_worker.activity.select"),
-            patch("tauceti_worker.claude_api.api_mode", return_value=False),
         ):
             try:
                 wu.dispatch("roadmap", w, SimpleNamespace(open_prs=[]), tc.Candidate(0, "", "any"), opts)
             except tc.NoProgress:
                 pass
-        return tc.agents.resolve_claude_model_access(cfg, make_profile()).model
+        started = json.loads(seen.read_text()) if seen.exists() else None
+        cached = (tc.quota._read_json_file(cfg.quota_cache / "claude-model-access.json") or {}).get("fp")
+        names = {tc.quota.Quota._fingerprint(name): name for name in ("acct-a", "acct-b")}
+        return started, names.get(cached, cached), tc.agents.resolve_claude_model_access(cfg, make_profile()).model
 
 
-check("dispatch records a refused round", dispatched_round(), SONNET_56)
+check("dispatch records a refused round for its login", dispatched_round(), ([OPUS_56, "acct-a"], "acct-a", SONNET_56))
+check(
+    "a refusal is not charged to a login switched to during the round",
+    dispatched_round(switch_to="acct-b"),
+    ([OPUS_56, "acct-a"], None, OPUS_56),
+)
+check(
+    "a refusal of a fallback selected for the previous login does not move the new one down",
+    dispatched_round(switch_before_launch="acct-b"),
+    ([SONNET_56, "acct-b"], "acct-a", OPUS_56),
+)
+stale = {
+    "provider": "claude",
+    "account": tc.quota.Quota._fingerprint("acct-a"),
+    "rc": 1,
+    "saw_work": False,
+    "terminal_failure": MODEL_NOT_FOUND,
+}
+check(
+    "a round that launches nothing does not use an earlier refusal",
+    dispatched_round(launch=False, stale=stale),
+    (None, None, OPUS_56),
+)
+real_fingerprint, reads = tc.quota.Quota.claude_account_fingerprint, []
+
+
+def unreadable_at_launch(quota):
+    reads.append(1)
+    if len(reads) == 2:  # the first read selects the model, the second is the launch
+        raise OSError("unreadable")
+    return real_fingerprint(quota)
+
+
+with patch.object(tc.quota.Quota, "claude_account_fingerprint", unreadable_at_launch):
+    check(
+        "a launch whose login cannot be read records nothing",
+        dispatched_round(),
+        ([OPUS_56, "acct-a"], None, OPUS_56),
+    )
 
 print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} mismatch(es)")
 sys.exit(1 if fails else 0)
