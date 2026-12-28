@@ -79,7 +79,7 @@ with tempfile.TemporaryDirectory() as td:
             "saw_work": False,
             "terminal_failure": MODEL_NOT_FOUND,
         }
-        tc.agents.note_claude_round_rejection(cfg, profile, selected)
+        tc.agents.note_claude_round_rejection(cfg, profile, selected, tc.agents.take_last_agent_run())
         next_prof = tc.agents.resolve_claude_model_access(cfg, profile)
         check("Opus 5.6 rejection steps down to Sonnet 5.6", next_prof.model, SONNET_56)
         check("fallback model_source is recorded", next_prof.model_source, "subscription fallback")
@@ -94,7 +94,7 @@ with tempfile.TemporaryDirectory() as td:
             "saw_work": False,
             "terminal_failure": "Your account does not have access to model claude-sonnet-5-6",
         }
-        tc.agents.note_claude_round_rejection(cfg, profile, next_prof)
+        tc.agents.note_claude_round_rejection(cfg, profile, next_prof, tc.agents.take_last_agent_run())
         final_prof = tc.agents.resolve_claude_model_access(cfg, profile)
         check("Sonnet 5.6 rejection steps down to Opus 5.5", final_prof.model, OPUS_55)
         check("warning mentions Opus 5.5", any(OPUS_55 in w for w in warnings), True)
@@ -108,7 +108,7 @@ with tempfile.TemporaryDirectory() as td:
             "saw_work": False,
             "terminal_failure": MODEL_NOT_FOUND,
         }
-        tc.agents.note_claude_round_rejection(cfg, profile, final_prof)
+        tc.agents.note_claude_round_rejection(cfg, profile, final_prof, tc.agents.take_last_agent_run())
         check("terminal fallback rejection warns", any(OPUS_55 in w for w in warnings), True)
         check(
             "terminal fallback stays cached at Opus 5.5",
@@ -128,7 +128,7 @@ for label, run_record in (
         profile = make_profile()
         selected = tc.agents.resolve_claude_model_access(cfg, profile)
         tc.agents._LAST_AGENT_RUN = {**run_record, "account": tc.quota.Quota(cfg).claude_account_fingerprint()}
-        tc.agents.note_claude_round_rejection(cfg, profile, selected)
+        tc.agents.note_claude_round_rejection(cfg, profile, selected, tc.agents.take_last_agent_run())
         check(f"{label} does not downgrade", tc.agents.resolve_claude_model_access(cfg, profile).model, OPUS_56)
 
 
@@ -200,7 +200,7 @@ for label, events, want in (
             "terminal_failure": renderer.terminal_failure_text,
         }
         selected = tc.agents.resolve_claude_model_access(cfg, profile)
-        tc.agents.note_claude_round_rejection(cfg, profile, selected)
+        tc.agents.note_claude_round_rejection(cfg, profile, selected, tc.agents.take_last_agent_run())
         check(label, tc.agents.resolve_claude_model_access(cfg, profile).model, want)
 
 # The cached choice belongs to one account and one hour, and needs a readable login.
@@ -219,7 +219,7 @@ with tempfile.TemporaryDirectory() as td:
             "saw_work": False,
             "terminal_failure": MODEL_NOT_FOUND,
         }
-        tc.agents.note_claude_round_rejection(cfg, profile, profile)
+        tc.agents.note_claude_round_rejection(cfg, profile, profile, tc.agents.take_last_agent_run())
 
     reject()
     cache = cfg.quota_cache / "claude-model-access.json"

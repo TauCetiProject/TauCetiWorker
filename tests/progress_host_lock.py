@@ -23,9 +23,12 @@ class HostLockTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.host = Path(tmp.name) / "progress-host"
-        env = patch.dict(os.environ, {"TAUCETI_PROGRESS_HOST_DIR": str(self.host)})
-        env.start()
-        self.addCleanup(env.stop)
+        for stub in (
+            patch.dict(os.environ, {"TAUCETI_PROGRESS_HOST_DIR": str(self.host)}),
+            patch.object(wu, "me", return_value="author"),
+        ):
+            stub.start()
+            self.addCleanup(stub.stop)
 
     def test_second_worker_skips_without_touching_the_claim(self):
         held = wu._progress_host_lock()
@@ -33,7 +36,7 @@ class HostLockTests(unittest.TestCase):
         try:
             with (
                 patch.object(wu, "_do_progress_claimed") as claimed,
-                patch.object(wu.subprocess, "run") as run,
+                patch.object(wu, "_claim_call") as run,
             ):
                 self.assertIsNone(wu.do_progress(None, None, None, None, None))
             claimed.assert_not_called()
@@ -46,7 +49,7 @@ class HostLockTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"CLAIM_REPO": "fixture/claims"}),
             patch.object(wu, "_do_progress_inner") as inner,
-            patch.object(wu.subprocess, "run", return_value=subprocess.CompletedProcess([], 2)) as run,
+            patch.object(wu, "_claim_call", return_value=subprocess.CompletedProcess([], 2)) as run,
         ):
             self.assertIsNone(wu.do_progress(None, None, None, None, None))
         inner.assert_not_called()
@@ -56,7 +59,7 @@ class HostLockTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"CLAIM_REPO": "fixture/claims"}),
             patch.object(wu, "_do_progress_inner", return_value=7) as inner,
-            patch.object(wu.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run,
+            patch.object(wu, "_claim_call", return_value=subprocess.CompletedProcess([], 0)) as run,
         ):
             self.assertEqual(wu.do_progress(None, None, None, None, None), 7)
         inner.assert_called_once()
