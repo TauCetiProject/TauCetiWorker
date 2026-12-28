@@ -14,15 +14,17 @@ import time
 from .agents import resolve_authoring_profile
 from .budget import ACCOUNTING_ERRORS, Budget, BudgetError, admission_pause
 from .claude_api import api_mode
-from .config import Config, NoProgress, log, one_line
+from .config import Config, Halted, NoProgress, log, one_line
 from .constants import (
     BACKOFF_BASE,
     BACKOFF_MAX,
     DRAIN_SIGNAL,
     EX_ADMISSION_WAIT,
+    EX_AUTH_WAIT,
     EX_CLAIM_COLLISION,
     EX_DOCUMENTATION_WAIT,
     EX_GITHUB_WAIT,
+    EX_HALTED,
     EX_NOPROGRESS,
     GH_MIN_BUDGET,
     INTERROUND,
@@ -32,6 +34,7 @@ from .constants import (
 from .fleet_capacity import admission_reason as fleet_admission_reason
 from .github import github_budget
 from .github_state import enabled as github_state_enabled
+from .identity import await_credentials, halt_file, write_halt
 from .quota import Provider, Quota, _hours, _unavail_reason, claude_usage_credentials, quota_line
 from .quota_wait import QuotaWait
 from .round import run_round_subprocess
@@ -74,7 +77,7 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
     then settle (short pause if productive, escalating back-off otherwise). Ctrl-C stops the current
     round and exits. Keeps the escalating back-off that stopped ~700 no-op rounds hammering a
     rate-limited GitHub."""
-    unpaced = agent in OPENROUTER_MODELS or agent == "kiro" or api_mode()
+    unpaced = agent in OPENROUTER_MODELS or agent in ("kiro", "grok") or api_mode()
     ignore_quota = getattr(args, "ignore_quota", False)
     bubble = getattr(args, "bubble", False)
     quota_cmd = getattr(args, "quota_cmd", None)
@@ -129,7 +132,10 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
 
             rotate_console_log()
             if reason := fleet_admission_reason(cfg.wid):
-                report_runtime("waiting-capacity", detail=reason, next_action_at=time.time() + 5)
+                # Between rounds: no prepared launch is held, even if a killed round left the mark.
+                report_runtime(
+                    "waiting-capacity", detail=reason, next_action_at=time.time() + 5, launch_held_since=None
+                )
                 time.sleep(5)
                 continue
             if api_mode() and os.environ.get("TAUCETI_USE_BUDGET") == "1":
@@ -248,7 +254,7 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
                 continue
 
             # 2) Run ONE round as a child in its own process group, under the hard timeout.
-            from .worker_sources import selection_arguments
+            from .worker_sources import forgejo_identity, selection_arguments
 
             tail = ["--worker-id", cfg.wid, *selection_arguments()]
             if overlap_batch := os.environ.get("TAUCETI_OVERLAP_BATCH_COMMITS"):
@@ -284,8 +290,8 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
                 tail += ["--author-model", profile.model]
                 if profile.effort:
                     tail += ["--author-effort", profile.effort]
-                if profile.fallback_model:
-                    tail += ["--resolved-author-fallback-model", profile.fallback_model]
+                if profile.fallback_models:
+                    tail += ["--resolved-author-fallback-model", ",".join(profile.fallback_models)]
             # --account must travel to the child: the child is what actually spends, and this argv is
             # built explicitly rather than inherited, so a flag omitted here is a check that silently
             # does not happen for the entire loop.
@@ -304,6 +310,7 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
                 "surveying",
                 detail="selecting the next work unit",
                 next_action_at=None,
+                launch_held_since=None,
                 wait_dependency=None,
                 wait_reason=None,
                 wait_detail=None,
@@ -312,11 +319,51 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
             drain["in_round"] = True
             try:
                 rc = run_round_subprocess(tail)
+            except Halted as halt:
+                # The round reported its verdict directly, so a record it could not write (a full
+                # state filesystem) does not turn the halt into a retry. Try the record once more.
+                record = halt_file()
+                if record is not None and not record.exists():
+                    write_halt(record, halt)
+                log(f"round halted on a forge identity ({halt.reason}) — stopping the loop")
+                return EX_HALTED
             finally:
                 drain["in_round"] = False
+            if rc == EX_HALTED:
+                record = halt_file()
+                if record is not None and record.exists():
+                    # Another round would ask the forge the same question.
+                    log("round halted on a forge identity — stopping the loop")
+                    return EX_HALTED
+                # A round's agent or review engine can exit with this status too; only a round's own
+                # halt, reported above or recorded, stops the loop.
+                log(f"round exited {rc} without a halt record; treating it as a failed round")
+                rc = 1
             if drain["requested"]:
                 log(f"round finished (rc={rc}); restart requested, exiting at the round boundary")
                 raise _LoopDrained
+            if rc == EX_AUTH_WAIT and (github_account or forgejo_identity()):
+                # An agent's own status 85 costs one wait and one fresh identity check, nothing more.
+                from .config import AuthenticationWait
+
+                streak = 0
+                paused = runtime_snapshot()
+                fallback = "github:invalid-credentials" if github_account else "forgejo:invalid-credentials"
+                reason = str(paused.get("auth_reason") or fallback)
+                forge, _, verdict = reason.partition(":")
+                # The round's pinned credential was rejected; look it up afresh in this process, so
+                # the next round inherits a credential the forge accepts.
+                login = await_credentials(
+                    github_account,
+                    AuthenticationWait(
+                        verdict,
+                        str(paused.get("detail") or f"the round's {forge} credential was rejected"),
+                        forge=forge,
+                    ),
+                )
+                if github_account:
+                    args.github_account = login
+                continue
             # Off the next round's critical path: that round stops it before touching a checkout.
             if getattr(cfg, "state", None) is not None:
                 relinking = background_relink.start(cfg.state, relinking)
@@ -364,6 +411,7 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
                     state,
                     detail=reason or (paused.get("detail") if waiting else None) or "rechecking local API admission",
                     next_action_at=time.time() + nap,
+                    launch_held_since=None,
                     failure_reason=None,
                     failure_code=None,
                     failure_log=None,
@@ -580,7 +628,7 @@ def resolve_work_model(
     `already_paced` carries only the parent's soft pacing decision, never outage permission."""
     if dry:
         return agent
-    if agent in OPENROUTER_MODELS or agent == "kiro":
+    if agent in OPENROUTER_MODELS or agent in ("kiro", "grok"):
         return agent
     if ignore_quota and not quota_cmd and agent == "auto":
         raise SystemExit(

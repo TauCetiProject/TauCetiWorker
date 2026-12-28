@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import fcntl
 import functools
 import json
@@ -20,6 +21,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,12 +34,14 @@ from . import build_caches, claim_outage
 from .agy_oauth_proxy import AGY_OAUTH_NO_PROXY, AgyOAuthMailboxProxy, AgyOAuthProxy, start_agy_oauth_proxy
 from .config import Config, Die, GitHubUnavailable, NoProgress, log, warn_red
 from .constants import (
+    AGY_AUTHORING_FALLBACK_MODELS,
     AGY_CMD,
     AUTHORING_DEFAULTS,
     CLAUDE_CMD,
     CODEX_AUTHORING_FALLBACK_MODEL,
     CODEX_MODEL_ACCESS_TTL,
     EX_CLAIM_COLLISION,
+    GROK_CMD,
     OPENROUTER_MODELS,
     PI_RUN,
     REVIEW,
@@ -80,7 +84,11 @@ class AuthoringProfile:
     effort: str | None
     model_source: str
     effort_source: str
-    fallback_model: str | None = None
+    fallback_models: tuple[str, ...] = ()
+
+    @property
+    def fallback_model(self) -> str | None:
+        return self.fallback_models[0] if self.fallback_models else None
 
 
 def _validate_kiro_model_pin(model: str, source: str) -> str:
@@ -99,12 +107,19 @@ def _validate_agy_model_pin(model: str, source: str) -> str:
     return model
 
 
+def _validate_grok_model_pin(model: str, source: str) -> str:
+    """Reject empty or OpenRouter-scoped ids for native Grok Build CLI."""
+    if "/" in model:
+        raise Die(f"Grok model from {source} must be a native Grok Build model id, not an OpenRouter id: {model!r}")
+    return model
+
+
 def _reject_retired_opus(model: str, source: str) -> None:
     """Keep direct Claude and Kiro dispatches off the replaced Opus generation."""
     if model.lower() in {"claude-opus-4.8", "claude-opus-4-8"}:
         raise Die(
             f"Claude Opus 4.8 from {source} is retired; use a current exact Opus model "
-            "(claude-opus-5-5 for Claude, claude-opus-5 on Kiro)"
+            "(claude-opus-5-6 for Claude, claude-opus-5 on Kiro)"
         )
 
 
@@ -123,7 +138,11 @@ def resolve_authoring_profile(
 
     cli_model = cli_model.strip() if cli_model else None
     cli_effort = cli_effort.strip() if cli_effort else None
-    resolved_fallback_model = resolved_fallback_model.strip() if resolved_fallback_model else None
+    resolved_fallbacks = (
+        tuple(part.strip() for part in resolved_fallback_model.split(",") if part.strip())
+        if resolved_fallback_model
+        else ()
+    )
     key = provider.upper()
     model_env = f"TAUCETI_AUTHORING_{key}_MODEL"
     effort_env = f"TAUCETI_AUTHORING_{key}_EFFORT"
@@ -162,20 +181,24 @@ def resolve_authoring_profile(
         _validate_kiro_model_pin(model, model_source)
     elif provider == "agy":
         _validate_agy_model_pin(model, model_source)
+    elif provider == "grok":
+        _validate_grok_model_pin(model, model_source)
     elif provider == "claude":
         _reject_retired_opus(model, model_source)
     if effort and not re.fullmatch(r"[A-Za-z0-9._-]+", effort):
         raise Die(f"authoring effort for {provider} contains unsupported characters: {effort!r}")
-    fallback_model = None
-    if provider == "codex":
-        if resolved_fallback_model:
+    fallback_models: tuple[str, ...] = ()
+    if provider in ("codex", "agy"):
+        if resolved_fallbacks:
             # Internal loop-child handoff: the parent already resolved whether its model was a default
             # (eligible for fallback) or an operator pin. Without this provenance, pinning the resolved
-            # Sol model into the child would accidentally turn the default into an explicit override.
-            fallback_model = resolved_fallback_model
-        elif model_source == "repository default" and model == AUTHORING_DEFAULTS["codex"][0]:
-            fallback_model = CODEX_AUTHORING_FALLBACK_MODEL
-    return AuthoringProfile(provider, model, effort, model_source, effort_source, fallback_model)
+            # model into the child would accidentally turn the default into an explicit override.
+            fallback_models = resolved_fallbacks
+        elif model_source == "repository default" and model == AUTHORING_DEFAULTS[provider][0]:
+            fallback_models = (
+                (CODEX_AUTHORING_FALLBACK_MODEL,) if provider == "codex" else AGY_AUTHORING_FALLBACK_MODELS
+            )
+    return AuthoringProfile(provider, model, effort, model_source, effort_source, fallback_models)
 
 
 def _authoring_profile(value: AuthoringProfile | str) -> AuthoringProfile:
@@ -370,9 +393,9 @@ def resolve_codex_model_access(cfg: Config, profile: AuthoringProfile) -> Author
             _record_codex_model_access(cfg, fp, profile, available)
 
     if available:
-        return replace(profile, fallback_model=None)
+        return replace(profile, fallback_models=())
     log(f"codex: {profile.model} is unavailable to this subscription; using {fallback}")
-    return replace(profile, model=fallback, model_source="subscription fallback", fallback_model=None)
+    return replace(profile, model=fallback, model_source="subscription fallback", fallback_models=())
 
 
 def _record_codex_model_access(cfg: Config, fp: str, profile: AuthoringProfile, available: bool) -> None:
@@ -553,6 +576,141 @@ def _ensure_isolated_agy_auth(home: Path) -> None:
                     pass
 
 
+GROK_ENV = {
+    "GROK_TELEMETRY_TRACE_UPLOAD": "0",
+    "GROK_TELEMETRY_ENABLED": "0",
+    "DISABLE_TELEMETRY": "1",
+    "DISABLE_ERROR_REPORTING": "1",
+    "GROK_FEEDBACK_ENABLED": "0",
+    "GROK_DISABLE_AUTOUPDATER": "1",
+    "GROK_DISABLE_EXPERIMENTS": "1",
+    "GROK_MEMORY": "0",
+    # `off` is the built-in name. $GROK_SANDBOX reads `disabled` as a custom profile, which does not exist.
+    "GROK_SANDBOX": "off",
+    **{
+        f"GROK_{tool}_{kind}_ENABLED": "false"
+        for tool in ("CLAUDE", "CURSOR")
+        for kind in ("AGENTS", "RULES", "SKILLS", "MCPS", "HOOKS")
+    },
+}
+
+
+# The only inherited GROK_* variables a round keeps: which gateway and sign-in service the operator uses,
+# and limits on what may be used. Any other could replace the selected login, billing, model or agent:
+# GROK_AUTH and GROK_AUTH_PATH, GROK_CODE_XAI_API_KEY, GROK_DEPLOYMENT_KEY, GROK_CONFIG, GROK_AGENT, ...
+GROK_INHERITED = (
+    "GROK_CLI_CHAT_PROXY_BASE_URL",
+    "GROK_XAI_API_BASE_URL",
+    "GROK_MODELS_BASE_URL",
+    "GROK_MODELS_LIST_URL",
+    "GROK_EXTRA_CA_BUNDLE",
+    "GROK_OIDC_",
+    "GROK_OAUTH2_",
+    "GROK_FORCE_LOGIN_TEAM_ID",
+    "GROK_DISABLE_API_KEY_AUTH",
+)
+
+
+def _grok_path(env: Mapping[str, str], name: str) -> Path | None:
+    """The path in ``name``, or None when it is blank. `~` is expanded: no shell does it for `workers.toml`."""
+    value = (env.get(name) or "").strip()
+    return Path(os.path.expanduser(value)).absolute() if value else None
+
+
+def _grok_home(env: Mapping[str, str]) -> Path:
+    default = Path(env.get("HOME") or os.path.expanduser("~")) / ".grok"
+    return _grok_path(env, "TAUCETI_GROK_HOME") or _grok_path(env, "GROK_HOME") or default.absolute()
+
+
+def grok_auth_file(env: Mapping[str, str]) -> Path:
+    """The login file for Grok: ``TAUCETI_GROK_HOME``'s (the worker's own copy once isolate_home has run),
+    else the one the operator's own `grok` reads, where ``GROK_AUTH_PATH`` outranks ``GROK_HOME``."""
+    override = None if _grok_path(env, "TAUCETI_GROK_HOME") else _grok_path(env, "GROK_AUTH_PATH")
+    return override or _grok_home(env) / "auth.json"
+
+
+def _has_grok_login(auth: Path) -> bool:
+    """Whether ``auth`` holds a login. An empty file holds none, nor does one with only the plain API
+    key that Grok can store there. Raises OSError for a file that cannot be read."""
+    try:
+        return bool(json.loads(auth.read_text(encoding="utf-8").strip() or "{}").keys() - {"xai::api_key"})
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (ValueError, AttributeError):
+        raise OSError(errno.EINVAL, "it is not a JSON object") from None
+
+
+def grok_credential(env: Mapping[str, str]) -> Path | None:
+    """The login file a Grok round uses, or None for ``XAI_API_KEY``: without a login, or when API billing
+    was asked for.
+
+    Raises Die when neither can be used. That includes a login that exists but is unusable: the key must
+    not replace it, because nobody chose to pay.
+    """
+    billing = (env.get("TAUCETI_GROK_BILLING") or "").strip()
+    if billing not in ("", "api"):
+        raise Die("TAUCETI_GROK_BILLING must be `api`, or unset to use the `grok login`.")
+    auth = grok_auth_file(env)
+    if not billing:
+        problem = env.get("TAUCETI_GROK_LOGIN_ERROR")  # isolate_home could not copy the operator's login
+        try:
+            if not problem and _has_grok_login(auth):
+                return auth
+        except OSError as error:
+            problem = f"cannot read the Grok login {auth}: {error.strerror}"
+        other = next((name for name in ("GROK_AUTH", "GROK_AUTH_PROVIDER_COMMAND") if env.get(name)), None)
+        if not problem and other:
+            problem = f"there is no Grok login {auth}, and rounds do not use ${other}"
+        if problem:
+            raise Die(
+                f"{problem}. Fix that and restart the worker, or set TAUCETI_GROK_BILLING=api to bill "
+                "$XAI_API_KEY instead."
+            )
+    if not (env.get("XAI_API_KEY") or "").strip():
+        why = "TAUCETI_GROK_BILLING is `api`" if billing else f"there is no Grok login in {auth}"
+        legacy = "; rounds do not read $GROK_CODE_XAI_API_KEY" if env.get("GROK_CODE_XAI_API_KEY") else ""
+        fix = "Set the key" if billing else "Run `grok login`, or set the key"
+        raise Die(f"{why}, and $XAI_API_KEY is not set{legacy}. {fix}.")
+    # Grok refuses every API key under either of these restrictions, which are the operator's to lift.
+    disabled = (env.get("GROK_DISABLE_API_KEY_AUTH") or "").strip().lower() not in ("", "0", "false", "off", "no")
+    if disabled or (env.get("GROK_FORCE_LOGIN_TEAM_ID") or "").strip():
+        name = "GROK_DISABLE_API_KEY_AUTH" if disabled else "GROK_FORCE_LOGIN_TEAM_ID"
+        raise Die(f"Grok would have to use $XAI_API_KEY, which ${name} forbids. Run `grok login`, or unset ${name}.")
+    return None
+
+
+def grok_process_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment for `grok` subprocesses: telemetry and compat loaders off, and one chosen credential.
+
+    That is ``grok_credential``'s, which may raise Die. With a login, ``XAI_API_KEY`` is removed and Grok's
+    own switch against API keys is set, which also covers a key in ``auth.json`` and an xAI key in
+    ``config.toml``. Grok itself prefers a login to the key, so ``TAUCETI_GROK_BILLING=api`` moves
+    ``GROK_HOME`` to a subdirectory without one.
+    Inherited ``GROK_*`` variables are dropped, except ``GROK_INHERITED``.
+    """
+    source = _without_usage_credentials(dict(os.environ if env is None else env))
+    out = {k: v for k, v in source.items() if not k.startswith("GROK_") or k.startswith(GROK_INHERITED)}
+    for provider in ("ANTHROPIC", "OPENAI", "KIRO", "OPENROUTER"):
+        out.pop(f"{provider}_API_KEY", None)
+    out.pop("OPENROUTER_MANAGEMENT_KEY", None)
+    out.update(GROK_ENV)
+    login = grok_credential(source)
+    grok_home = _grok_home(source)
+    if login:
+        out.pop("XAI_API_KEY", None)
+        out["GROK_DISABLE_API_KEY_AUTH"] = "1"
+    if (source.get("TAUCETI_GROK_BILLING") or "").strip():
+        grok_home /= "tauceti-api"
+        try:
+            grok_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as error:
+            raise Die(f"cannot create the Grok API home {grok_home}: {error.strerror}") from error
+    else:
+        out["GROK_AUTH_PATH"] = str(grok_auth_file(source))
+    out["GROK_HOME"] = str(grok_home)
+    return out
+
+
 def agy_process_env(env: dict[str, str] | None = None) -> dict[str, str]:
     """Environment for `agy` subprocesses, keeping isolated worker HOMEs clean."""
     out = _without_usage_credentials(dict(os.environ if env is None else env))
@@ -625,11 +783,15 @@ def validate_agy_model_access(cfg: Config, profile: AuthoringProfile) -> Authori
     if not models:
         raise NoProgress("Antigravity returned no model ids from `agy models`; not risking Auto")
     if profile.model not in models:
+        for fallback in profile.fallback_models:
+            if fallback in models:
+                log(f"agy: {profile.model} is not available to this account; using {fallback}")
+                return replace(profile, model=fallback, model_source="subscription fallback", fallback_models=())
         available = ", ".join(sorted(models))
         raise NoProgress(
             f"Antigravity model {profile.model!r} is not available to this account (available: {available})"
         )
-    return profile
+    return replace(profile, fallback_models=()) if profile.fallback_models else profile
 
 
 # Agents — prompt filling, the host checkout, and the agent launch. The host argv lists are a frozen
@@ -1168,6 +1330,16 @@ def _foreground_shell_env(deadline: float, limit_seconds: float | None = None) -
     }
 
 
+# Claude Code's Bash startup file (``CLAUDE_ENV_FILE``) for unattended agents: it keeps every command's
+# stdin at EOF, so a command that reads stdin by mistake (``grep pattern $(cat empty-list)``,
+# ``cat > file`` with no heredoc) ends at once instead of waiting out the shell limit. Claude's own
+# redirect misses compound commands (anthropics/claude-code#84424); explicit redirections and heredocs
+# still win. A CLAUDE_ENV_FILE the worker inherited is still sourced after it
+# (``TAUCETI_INHERITED_CLAUDE_ENV_FILE``). The queue's repair agents supply their own file (``repair.prepare_claude_shell_env``),
+# which does the same and also sources their shell guard.
+AGENT_BASH_ENV = Path(__file__).with_name("agent-bash-env.sh")
+
+
 # Linux rejects any single argv string above MAX_ARG_STRLEN (128 KiB) with E2BIG, so a prompt longer
 # than this many UTF-8 bytes leaves argv and is written to the agent's stdin instead. Half the kernel
 # limit keeps a wide margin for multi-byte text and for wrapper commands that re-quote their arguments.
@@ -1257,6 +1429,27 @@ def host_agent_argv(
         if profile.effort:
             argv += ["--effort", profile.effort]
         argv += ["--dangerously-skip-permissions"]
+    elif profile.provider == "grok":
+        env = grok_process_env(env)
+        raw_cmd = os.environ.get("TAUCETI_GROK_CMD")
+        base = shlex_split(raw_cmd if raw_cmd is not None else GROK_CMD) or ["grok"]
+        argv = [
+            *base,
+            "-p",
+            prompt,
+            "-m",
+            profile.model,
+            "--output-format",
+            "streaming-json",
+            "--permission-mode",
+            "bypassPermissions",
+            "--sandbox",
+            "off",
+            "--no-memory",
+            "--verbatim",  # otherwise Grok cuts a prompt over 100 kB down to an excerpt
+        ]
+        if profile.effort:
+            argv += ["--reasoning-effort", profile.effort]
     elif profile.provider in OPENROUTER_MODELS:
         argv = [PI_RUN, "openrouter", profile.model, "--prompt", prompt]
     else:  # claude (Opus); ANTHROPIC_API_KEY unset so it bills the Max plan
@@ -1275,10 +1468,14 @@ def host_agent_argv(
         if profile.effort:
             argv += ["--effort", profile.effort]
         argv += ["--dangerously-skip-permissions"]
-        if shell_env := env.get("TAUCETI_REPAIR_CLAUDE_ENV_FILE"):
-            # Queue-owned startup configuration must beat project/user env settings.
-            # Explicit command redirections still override this default Bash stdin.
-            argv += ["--settings", json.dumps({"env": {"CLAUDE_ENV_FILE": shell_env}})]
+        # The worker's startup file must beat project/user env settings and an inherited
+        # CLAUDE_ENV_FILE, so it goes in --settings (AGENT_BASH_ENV).
+        shell_env = env.get("TAUCETI_REPAIR_CLAUDE_ENV_FILE")
+        if not shell_env:
+            shell_env = str(AGENT_BASH_ENV)
+            if inherited := env.get("CLAUDE_ENV_FILE"):
+                env["TAUCETI_INHERITED_CLAUDE_ENV_FILE"] = inherited
+        argv += ["--settings", json.dumps({"env": {"CLAUDE_ENV_FILE": shell_env}})]
     return argv, env
 
 
@@ -1392,24 +1589,38 @@ def run_agent_host(
 
         defaults(env)
         env.pop(PR_CACHE_INSTALLED, None)  # nothing was installed for this round's agent
+        env.pop(PR_CACHE_PREPARED, None)
         caches = contextlib.nullcontext(None)
+    grok_prompt_file: Path | None = None
     with caches as prefix:
         if not cache_note:
             env.pop("TAUCETI_PR_CACHE_MISS", None)  # the convention belongs to the appendix left out
-        rc = run_agent_proc(
-            [*(prefix or []), *argv],
-            env=env,
-            cwd=cwd,
-            logdir=logdir,
-            label=f"agent-{profile.provider}",
-            provider=profile.provider,
-            cancel_event=cancel_event,
-            session_path=session_path,
-            quota_cfg=quota_cfg,
-            stdin_text=stdin_text,
-            # Before launch, after preparation: the baseline is the build state the round inherits.
-            storage=round_storage.start(cwd, env, quota_cfg),
-        )
+        try:
+            if profile.provider == "grok" and len(prompt.encode("utf-8", errors="replace")) > PROMPT_ARGV_LIMIT:
+                logdir.mkdir(parents=True, exist_ok=True)
+                fd, raw_path = tempfile.mkstemp(prefix="grok-prompt-", suffix=".md", dir=logdir)
+                grok_prompt_file = Path(raw_path)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(prompt)
+                idx = argv.index(prompt) - 1  # the `-p` before the prompt, not one in $TAUCETI_GROK_CMD
+                argv[idx : idx + 2] = ["--prompt-file", str(grok_prompt_file)]
+            rc = run_agent_proc(
+                [*(prefix or []), *argv],
+                env=env,
+                cwd=cwd,
+                logdir=logdir,
+                label=f"agent-{profile.provider}",
+                provider=profile.provider,
+                cancel_event=cancel_event,
+                session_path=session_path,
+                quota_cfg=quota_cfg,
+                stdin_text=stdin_text,
+                # Before launch, after preparation: the baseline is the build state the round inherits.
+                storage=round_storage.start(cwd, env, quota_cfg),
+            )
+        finally:
+            if grok_prompt_file is not None:
+                grok_prompt_file.unlink(missing_ok=True)
         if env.get("TAUCETI_SHARED_MATHLIB_KEY"):
             from .shared_mathlib import record_result
 
@@ -1419,14 +1630,9 @@ def run_agent_host(
         if host_caches and rc == 70:
             log("canonical store (round-end): agent cleanup incomplete; relinking left for the next round")
         elif host_caches:
-            report = relink_build_outputs(cwd, env, phase="round-end")
-            if not (report or {}).get("deferred"):
-                from . import background_relink
+            from . import background_relink
 
-                # A pass that ran resets the deferral count; one that failed or found the tree busy
-                # counts as deferred, so the next round end relinks itself sooner.
-                ran = report is not None and not report.get("skipped")
-                background_relink.request(cwd, env, deferred=not ran)
+            background_relink.after_round_end(cwd, env, relink_build_outputs(cwd, env, phase="round-end"))
     if rc == 75:
         from .claude_api import blocked_reason
 
@@ -1450,7 +1656,8 @@ _TRANSIENT_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 529})
 # (kim-em/TauCetiWorker, the #1434 casualty) shows the same shape carrying 529 Overloaded. The colon
 # is required: both observed samples have it, and making it optional would match prose like
 # "API Error529" or an agent quoting a status number.
-_API_ERROR_RE = re.compile(r"API Error:\s*(\d{3})\b", re.I)
+# Grok Build 1.0.116 writes `API error (status 503 Service Unavailable): <text>`.
+_API_ERROR_RE = re.compile(r"API Error(?::\s*| \(status )(\d{3})\b", re.I)
 
 # Antigravity (agy) runs on Google's Cloud Code backend, whose quota refusals use Google's API error
 # model: gRPC status RESOURCE_EXHAUSTED (HTTP 429), written `RESOURCE_EXHAUSTED` in JSON errors and
@@ -1475,6 +1682,16 @@ _AGY_QUOTA_RE = re.compile(
 # went wrong", and it is the claim the refund actually makes.
 _INFRA_MAX_LINES = 6
 
+# Grok Build's own texts for a 429 without a server message, a used-up free allowance, and an overload
+# (sampling/error.rs in xai-org/grok-build). It shows a 429 that has a server message as only that text,
+# which stays charged.
+_GROK_LIMIT_RE = re.compile(
+    r"^You\u2019ve hit the rate limit for your plan\."
+    r"|^You\u2019ve hit your team\u2019s API rate limit\."
+    r"|^You\u2019ve reached your free Grok Build usage limit\b"
+    r"|^Model is temporarily overloaded\. Try again in a moment\."
+)
+
 # Transport failures that never reach a status line at all. Kept deliberately short and literal:
 # over-matching here refunds a real task failure, and the whole point of the budget is that a PR the
 # agent genuinely cannot fix stops consuming rounds. Anything not listed simply stays charged, which
@@ -1483,7 +1700,8 @@ _TRANSPORT_RE = re.compile(
     r"\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENETUNREACH|EAI_AGAIN)\b"
     r"|\bsocket hang up\b"
     r"|\bConnection (?:error|reset by peer)\b"
-    r"|\bTLS handshake timeout\b",
+    r"|\bTLS handshake timeout\b"
+    r"|\berror sending request for url\b",  # Grok Build (reqwest) on a refused connection
     re.I,
 )
 
@@ -1527,6 +1745,8 @@ def classify_agent_failure(text: str) -> str | None:
         for line in lines
     ):
         return "provider subscription limit reached"
+    if any(_GROK_LIMIT_RE.search(line) for line in lines):
+        return "provider rate limited or overloaded"
     if _AGY_QUOTA_RE.search(hay):
         return "provider subscription limit reached"
     return None
@@ -1733,6 +1953,8 @@ def run_agent_proc(
                 if rendered:
                     write_rendered(destination, rendered)
             rc = proc.wait()
+            if rendered := renderer.finish(rc):
+                write_rendered(destination, rendered)
         finally:
             try:
                 stack.close()
@@ -1746,6 +1968,9 @@ def run_agent_proc(
                     # The group is reaped. Also on an exceptional exit, so a killed round is
                     # still abandoned; past the cap this raises RoundAbandoned.
                     storage.conclude(proc.returncode)
+        # Grok can exit 0 after a turn that was cancelled, refused or cut off; only its `end` event tells.
+        if provider == "grok" and rc == 0 and renderer.terminal_failure_final:
+            rc = 1
         from .overlap_support import atomic
 
         telemetry = {
@@ -1768,7 +1993,7 @@ def run_agent_proc(
             "final_text": (renderer.final_text or "")[:4000] or None,  # the agent's own last word
             "last_message": renderer.final_text,
         }
-        if provider in {"codex", "claude", "agy"} and not renderer.active:
+        if provider in {"codex", "claude", "agy", "grok"} and not renderer.active:
             write_rendered(destination, f"[warning] no structured {provider} events were recognized\n")
         return rc
 
@@ -1776,7 +2001,7 @@ def run_agent_proc(
         # A refund asserts that the agent never ran. Structured work events are stronger evidence
         # than transcript length, while a final structured provider diagnostic is stronger evidence
         # than Bubble prelude lines. A retry event alone is deliberately not terminal evidence.
-        if provider in {"codex", "claude", "agy"} and renderer.saw_work:
+        if provider in {"codex", "claude", "agy", "grok"} and renderer.saw_work:
             return None
         classification_text = "\n".join(tail)
         if renderer.terminal_failure_final and renderer.terminal_failure_text:
@@ -1907,7 +2132,6 @@ KIRO_BUBBLE_MIN_VERSION = "0.7.31"
 # cache miss is non-fatal here. The custom domain is also what TauCeti's own CI publishes and reads
 # through (the LAKE_CACHE_*_PUBLIC repo variables). Keep the two in step.
 TAUCETI_CACHE_DOMAIN = os.environ.get("TAUCETI_CACHE_DOMAIN", "cache.taucetiproject.org")
-CACHE_PROBE_USER_AGENT = "tauceti-worker (+https://github.com/kim-em/TauCetiWorker)"
 TAUCETI_CACHE_SERVICE = os.environ.get("TAUCETI_CACHE_SERVICE", "tauceti-public")
 TAUCETI_CACHE_ARTIFACT_URL = os.environ.get("TAUCETI_CACHE_ARTIFACT_URL", f"https://{TAUCETI_CACHE_DOMAIN}/artifacts")
 TAUCETI_CACHE_REVISION_URL = os.environ.get("TAUCETI_CACHE_REVISION_URL", f"https://{TAUCETI_CACHE_DOMAIN}/revisions")
@@ -1950,6 +2174,10 @@ _LAKE_FALSE = {"0", "false", "no", "off", "n", "f"}
 # Set (to "1") for an agent once the worker has fetched and installed TauCeti's outputs for this
 # round; scripts/lake-guard.py reads it. `finish` in expanded_cache copies TAUCETI_PR_CACHE_* back.
 PR_CACHE_INSTALLED = "TAUCETI_PR_CACHE_INSTALLED"
+# The commits (HEAD, then the base branch's tip) whose outputs that installation covers, space
+# separated. `tauceti-verify` prepares again when the checkout's merge base is neither of them nor
+# an ancestor of one: the agent rebased onto a newer main whose outputs the round never fetched.
+PR_CACHE_PREPARED = "TAUCETI_PR_CACHE_PREPARED"
 
 
 def lake_cache_max_revs(env: dict) -> str:
@@ -1969,6 +2197,7 @@ def host_build_cache_context(cwd: Path, env: dict, logdir: Path, *, cache_wait: 
 
     defaults(env)
     env.pop(PR_CACHE_INSTALLED, None)  # set again only by this round's own successful fetch
+    env.pop(PR_CACHE_PREPARED, None)
     if not any((cwd / name).is_file() for name in ("lakefile.toml", "lakefile.lean")):
         yield
         return
@@ -2110,19 +2339,22 @@ def relink_build_outputs(cwd: Path, env: dict, *, phase: str, prefix=()) -> dict
         return None
 
 
-def prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -> None:
-    """Fetch and hydrate shared artifacts before either normal work or recovery verification."""
+def prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None, runner=None) -> None:
+    """Fetch and hydrate shared artifacts before either normal work or recovery verification.
+
+    ``runner`` is the argv prefix for Lake's fetches; by default the shared Mathlib view's. A caller
+    already inside that view (`tauceti-verify` under an agent) passes ``[]``."""
     from .round_phases import timed
 
     # Failed preparations count too: their time is as lost as a successful one's.
     with timed("cache_preparation"):
-        _prepare_host_build_caches(cwd, env, logdir, report=report)
+        _prepare_host_build_caches(cwd, env, logdir, report=report, runner=runner)
 
 
-def _prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -> None:
+def _prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None, runner=None) -> None:
     from . import expanded_cache
 
-    prefix = json.loads(env.get("TAUCETI_SHARED_MATHLIB_VIEW", "[]"))
+    prefix = json.loads(env.get("TAUCETI_SHARED_MATHLIB_VIEW", "[]")) if runner is None else runner
     wait = None
     with expanded_cache.preparation(
         cwd,
@@ -2147,7 +2379,7 @@ def _prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=Non
         ),
     ) as warm_env:
         try:
-            warm_host_build_caches(cwd, warm_env, logdir, report=report)
+            warm_host_build_caches(cwd, warm_env, logdir, report=report, runner=runner)
         except BuildCacheWait as error:
             wait = error  # finish preparation first: a later round keeps what was downloaded and hydrated
     if wait is not None:
@@ -2207,7 +2439,7 @@ def _cache_fetch(command: list[str], cwd: Path, env: dict, output, timeout: floa
             reap_round_group(proc.pid)
 
 
-def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -> None:
+def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None, runner=None) -> None:
     """Fetch both caches on the selected branch; warm main too for subsequent rebases.
 
     Genuine workspace errors must reach repair agents. Transport, publication and partial-download
@@ -2217,7 +2449,7 @@ def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -
     """
     from . import shared_mathlib
 
-    prefix = json.loads(env.get("TAUCETI_SHARED_MATHLIB_VIEW", "[]"))
+    prefix = json.loads(env.get("TAUCETI_SHARED_MATHLIB_VIEW", "[]")) if runner is None else runner
     max_revs = lake_cache_max_revs(env)
     has_mathlib = shared_mathlib._names_mathlib(cwd)
     logdir.mkdir(parents=True, exist_ok=True)
@@ -2256,7 +2488,7 @@ def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -
                 output.seek(offset)
                 detail = output.read().decode(errors="replace")
             if rc == 0:
-                record_fetch(command, cwd, env)
+                record_fetch(command, cwd, env, detail)
                 log(f"host build caches: {label} cache ready")
                 return "ready"
             if attempt == 1 and re.search(r"(?i)no space left on device|disk quota exceeded|\bENOSPC\b", detail):
@@ -2413,6 +2645,7 @@ def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -
     # on. Run with this round's private LAKE_CACHE_DIR, that fetch would rewrite every mapping the
     # preparation expanded back to an archive, and Lake would unpack a private copy of each module.
     env[PR_CACHE_INSTALLED] = "1"
+    env[PR_CACHE_PREPARED] = " ".join(dict.fromkeys(commit for commit in (head, main) if commit))
 
 
 def bubble_cmd() -> list[str]:
@@ -2486,17 +2719,16 @@ def tauceti_cache_unreachable_reason() -> str | None:
     where it is one loud line, not 30 minutes into a build the cache existed to avoid.
     """
     import urllib.error
-    import urllib.request
+
+    from . import cache_http
 
     if not TAUCETI_CACHE_REVISION_URL:
         return None
     url = f"{TAUCETI_CACHE_REVISION_URL}/"
     try:
-        # Cloudflare fronts the cache and answers 403 to Python's default `Python-urllib/x.y` user
-        # agent (a bot rule), which this probe would then report as "bucket not publicly readable"
-        # and stop every round. curl and Lake, which identify themselves, get the healthy 404.
-        req = urllib.request.Request(url, headers={"User-Agent": CACHE_PROBE_USER_AGENT})
-        with urllib.request.urlopen(req, timeout=30):
+        # cache_http identifies the client: the CDN answers urllib's default User-Agent 403, which
+        # this probe would report as "bucket not publicly readable" and stop every round.
+        with cache_http.urlopen(url, timeout=30):
             return None
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
@@ -2762,7 +2994,7 @@ def claude_review_file_flags(reviewers: str) -> list[str]:
 def _uses_claude_credentials(work_model: str) -> bool:
     """Keep Bubble's Claude credential flag and macOS private-seed decision on one predicate."""
     models = {m.strip() for m in work_model.split(",")}
-    known_non_claude = {"codex", "agy", "kiro", *OPENROUTER_MODELS}
+    known_non_claude = {"codex", "agy", "kiro", "grok", *OPENROUTER_MODELS}
     return bool(models & {"claude", "sonnet"}) or not models <= known_non_claude
 
 
@@ -4259,6 +4491,11 @@ _WORKER_CLAUDE_SETTINGS = {
     "permissions": {"defaultMode": "bypassPermissions"},
     # An unattended round has no one to show an artifact to, and publishing one is outward-facing.
     "enableArtifact": False,
+    # The task prompts give the PR sign-off and the commit trailer (`__AGENT__`, which names the
+    # model). Claude Code's own versions would be added beside them, or used in their place. Empty
+    # strings rather than `"attribution": false`: Claude Code before 2.1.281 rejects the latter and
+    # then ignores this whole file.
+    "attribution": {"commit": "", "pr": "", "sessionUrl": False},
     "alwaysThinkingEnabled": True,
     # host_agent_argv already passes --dangerously-skip-permissions, and a clean home was verified to
     # run a tool-using headless round without this. Set anyway: it is the documented setting for
@@ -4269,7 +4506,11 @@ _WORKER_CLAUDE_SETTINGS = {
 }
 # Earlier generated versions. A settings.json still exactly equal to one of them was never edited
 # by the operator, so it is upgraded in place (and discarded like the current one).
-_PREVIOUS_WORKER_CLAUDE_SETTINGS = ({**_WORKER_CLAUDE_SETTINGS, "cleanupPeriodDays": 36500},)
+_WORKER_CLAUDE_SETTINGS_BEFORE_ATTRIBUTION = {k: v for k, v in _WORKER_CLAUDE_SETTINGS.items() if k != "attribution"}
+_PREVIOUS_WORKER_CLAUDE_SETTINGS = (
+    _WORKER_CLAUDE_SETTINGS_BEFORE_ATTRIBUTION,
+    {**_WORKER_CLAUDE_SETTINGS_BEFORE_ATTRIBUTION, "cleanupPeriodDays": 36500},
+)
 
 
 def _config_sources(real_claude: Path | None, iso_claude: Path) -> tuple[Path, ...]:
@@ -4445,6 +4686,7 @@ def isolate_home(wid: str) -> Path:
     iso_claude, iso_codex = home / ".claude", home / ".codex"
     iso_kiro_home, iso_kiro_data = home / ".kiro", kiro_data_dir(home, {})
     iso_agy = _agy_auth_dir(home)
+    iso_grok = home / ".grok"
     # Idempotence: a loop child inherits its parent's isolation and must not re-copy or re-warn. The
     # signal is one sentinel naming the isolation root, not any individual redirect: keying on
     # $CLAUDE_CONFIG_DIR alone would return early for an operator who happens to export that path,
@@ -4466,6 +4708,8 @@ def isolate_home(wid: str) -> Path:
         os.environ["CLAUDE_CONFIG_DIR"] = str(iso_claude)
         os.environ["CODEX_HOME"] = str(iso_codex)
         os.environ["TAUCETI_AGY_HOME"] = str(home)
+        os.environ["TAUCETI_GROK_HOME"] = str(iso_grok)
+        os.environ["GROK_HOME"] = str(iso_grok)
         os.environ["TAUCETI_KIRO_HOME"] = str(iso_kiro_home)
         os.environ["TAUCETI_KIRO_DATA_DIR"] = str(iso_kiro_data)
         if sys.platform == "darwin":
@@ -4484,6 +4728,31 @@ def isolate_home(wid: str) -> Path:
     os.chmod(home / ".gemini", 0o700)
     iso_agy.mkdir(mode=0o700, exist_ok=True)
     os.chmod(iso_agy, 0o700)
+    iso_grok.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(iso_grok, 0o700)
+    grok_auth_src, grok_auth_dst = grok_auth_file(os.environ), iso_grok / "auth.json"
+    os.environ.pop("TAUCETI_GROK_LOGIN_ERROR", None)
+    grok_marker = iso_grok / ".tauceti-creds-source"
+    if not grok_auth_dst.exists():
+        try:
+            if _has_grok_login(grok_auth_src):
+                shutil.copyfile(grok_auth_src, grok_auth_dst)
+                os.chmod(grok_auth_dst, 0o600)
+                grok_marker.write_text(str(grok_auth_src))
+        except OSError as error:
+            # Only a Grok round needs it, so grok_process_env reports this, not every worker here.
+            with contextlib.suppress(OSError):
+                grok_auth_dst.unlink(missing_ok=True)  # a partial copy would pass for a login next time
+            os.environ["TAUCETI_GROK_LOGIN_ERROR"] = (
+                f"cannot copy the Grok login {grok_auth_src} to {grok_auth_dst}: {error.strerror or error}"
+            )
+    elif grok_marker.exists() and grok_marker.read_text().strip() != str(grok_auth_src):
+        log(
+            f"WARNING: worker '{wid}' keeps the Grok login first copied from {grok_marker.read_text().strip()} "
+            f"(not {grok_auth_src}); use a fresh --worker-id to switch accounts."
+        )
+    os.environ["TAUCETI_GROK_HOME"] = str(iso_grok)
+    os.environ["GROK_HOME"] = str(iso_grok)
     iso_kiro_home.mkdir(parents=True, exist_ok=True)
     iso_kiro_data.mkdir(parents=True, exist_ok=True)
     seed_worker_claude_config(real_claude, iso_claude)

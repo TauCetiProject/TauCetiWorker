@@ -85,6 +85,7 @@ with tempfile.TemporaryDirectory() as root:
             "OPENAI_API_KEY": "must-not-leak",
             "OPENROUTER_API_KEY": "must-not-leak",
             "OPENROUTER_MANAGEMENT_KEY": "must-not-leak",
+            "XAI_API_KEY": "must-not-leak",
         },
         private_root=root / "private",
     )
@@ -92,7 +93,7 @@ with tempfile.TemporaryDirectory() as root:
     check("API key cannot be shadowed by browser auth", env["XDG_DATA_HOME"], str(root / "private" / "data"))
     check(
         "Kiro receives no unrelated provider keys",
-        any(key in env for key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY")),
+        any(key in env for key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "XAI_API_KEY")),
         False,
     )
     blank_env = tc.kiro_process_env({"HOME": str(root), "KIRO_API_KEY": "   "})

@@ -162,6 +162,103 @@ class LeanPressure(unittest.TestCase):
             with patch.object(gate, "Path", side_effect=lambda path: root / str(path).lstrip("/")):
                 self.assertEqual(gate.memory(), (64 * gib, 48 * gib))
 
+    def slab_fixture(self, root, stat_extra, current, maximum, host_available_kib=10800332):
+        """Host and cgroup files shaped like this box: /agent unlimited, /agent/workload capped."""
+        proc = root / "proc"
+        (proc / "self").mkdir(parents=True)
+        (proc / "meminfo").write_text(
+            f"MemTotal: 16386408 kB\nMemAvailable: {host_available_kib} kB\nSReclaimable: 7340032 kB\n"
+        )
+        (proc / "self/cgroup").write_text("0::/agent/workload\n")
+        cg = root / "sys/fs/cgroup"
+        (cg / "agent/workload").mkdir(parents=True)
+        (cg / "agent/memory.max").write_text("max\n")
+        (cg / "agent/memory.high").write_text("max\n")
+        workload = cg / "agent/workload"
+        (workload / "memory.max").write_text(f"{maximum}\n")
+        (workload / "memory.high").write_text("max\n")
+        (workload / "memory.current").write_text(f"{current}\n")
+        (workload / "memory.stat").write_text(
+            "anon 2131193856\nfile 1212928000\nshmem 0\nfile_dirty 344064\nfile_writeback 0\n" + stat_extra
+        )
+        return workload
+
+    def test_reclaimable_slab_is_not_counted_as_used_cgroup_memory(self):
+        # 2026-12-21: /agent/workload held about 6.9 GiB of reclaimable dentry/inode slab and no Lean
+        # was running, yet every wrapper computed over 60% used and waited indefinitely.
+        maximum, current = 15169069056, 10372546560
+        host_available = 10800332 * 1024
+        slab = "kernel 7009714176\nslab_reclaimable 6935440816\nslab_unreclaimable 74273360\n"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workload = self.slab_fixture(root, slab, current, maximum)
+            with patch.object(gate, "Path", side_effect=lambda path: root / str(path).lstrip("/")):
+                total, available = gate.memory()
+                headroom = gate.limit_headroom()
+            self.assertEqual(total, maximum)
+            clean_file = 1212928000 - 344064
+            cgroup_available = maximum - (current - clean_file - 6935440816)
+            # The host figure (MemAvailable about 10.3 GiB) is the tighter bound here, and it is fine.
+            self.assertEqual(available, min(host_available, cgroup_available))
+            self.assertLessEqual(100 * (1 - available / total), gate.memory_limit(total))
+            self.assertEqual(headroom, cgroup_available)
+            # Without the slab figure (older kernels), the same cgroup reads as over the 60% floor.
+            (workload / "memory.stat").write_text(
+                "anon 2131193856\nfile 1212928000\nshmem 0\nfile_dirty 344064\nfile_writeback 0\n"
+            )
+            with patch.object(gate, "Path", side_effect=lambda path: root / str(path).lstrip("/")):
+                total, available = gate.memory()
+            self.assertEqual(available, maximum - (current - clean_file))
+            self.assertLess(available, host_available)
+            used = 100 * (1 - available / total)
+            self.assertGreater(used, 60)
+            self.assertGreater(used, gate.memory_limit(total))
+
+    def test_slab_stalled_wrapper_starts_once_reclaimable_slab_counts_as_free(self):
+        maximum, current = 15169069056, 10372546560
+        slab = "slab_reclaimable 6935440816\nslab_unreclaimable 74273360\n"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.slab_fixture(root, slab, current, maximum)
+            with (
+                tempfile.TemporaryDirectory() as cache,
+                patch.dict(os.environ, XDG_CACHE_HOME=cache),
+                patch.object(gate, "Path", side_effect=lambda path: root / str(path).lstrip("/")),
+                patch.object(gate, "cpu_sample", return_value=(100, 20)),
+                patch.object(gate.time, "sleep", side_effect=AssertionError("waited on reclaimable slab")),
+            ):
+                gate.wait_for_capacity()
+
+    def test_unreclaimable_slab_and_anonymous_memory_still_count_as_used(self):
+        maximum = 15169069056
+        # Mostly anonymous memory plus unreclaimable slab: genuinely over the floor, so Lean waits.
+        current = 12 * 1024**3
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workload = self.slab_fixture(root, "", current, maximum)
+            (workload / "memory.stat").write_text(
+                f"anon {10 * 1024**3}\nfile {1024**3}\nshmem 0\nfile_dirty 0\nfile_writeback 0\n"
+                f"slab_reclaimable {256 * 1024**2}\nslab_unreclaimable {1024**3}\n"
+            )
+            with patch.object(gate, "Path", side_effect=lambda path: root / str(path).lstrip("/")):
+                total, available = gate.memory()
+            self.assertEqual(available, maximum - (current - 1024**3 - 256 * 1024**2))
+            self.assertGreater(100 * (1 - available / total), gate.memory_limit(total))
+
+    def test_host_meminfo_path_uses_mem_available_without_adding_slab_again(self):
+        # MemAvailable already includes SReclaimable; with no cgroup-v2 hierarchy nothing is added.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            proc = root / "proc"
+            (proc / "self").mkdir(parents=True)
+            (proc / "meminfo").write_text(
+                "MemTotal: 16386408 kB\nMemAvailable: 10800332 kB\nSReclaimable: 7340032 kB\n"
+            )
+            (proc / "self/cgroup").write_text("1:memory:/legacy\n")
+            with patch.object(gate, "Path", side_effect=lambda path: root / str(path).lstrip("/")):
+                self.assertEqual(gate.memory(), (16386408 * 1024, 10800332 * 1024))
+                self.assertIsNone(gate.limit_headroom())
+
     def test_waits_for_either_pressure_source_then_exec_can_proceed(self):
         # First interval is CPU-bound; the next is memory-bound; the third is safe.
         with (

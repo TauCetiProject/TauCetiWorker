@@ -81,6 +81,7 @@ def classify(repository=None, counters=None):
         observe=lambda _prs: None,
         gh_meta=lambda number: Meta({"head_sha": f"head-{number}" if number > 2 else ""}, "fresh"),
         ledger_blocking=lambda number, _head: number > 2,
+        ledger_approved=lambda _number, _head: False,
         newest_contest_reply=lambda _number: None,
     )
     with patch.object(survey_mod, "me", lambda: "me"):
@@ -336,7 +337,7 @@ def test_round(root, tmp):
             agent = "claude"
             if codex:
                 agent = "codex"
-                profile = tc.AuthoringProfile("codex", "sol", "high", "default", "default", fallback_model="luna")
+                profile = tc.AuthoringProfile("codex", "sol", "high", "default", "default", fallback_models=("luna",))
                 stack.enter_context(patch.object(work_units, "_effective_authoring_profile", return_value=profile))
                 stack.enter_context(patch.object(work_units, "resolve_codex_model_access", return_value=profile))
                 stack.enter_context(

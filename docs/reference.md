@@ -12,9 +12,9 @@ list is in `tauceti work -h`. For persistent workers, see
 | `--only TASKS` | Restrict the round to a comma list of `rebase,bump,progress,fix-ci,fix,review,roadmap,lint-repair` (default: the whole cascade). |
 | `--skip TASKS` | Drop a comma list of tasks from the cascade. Combines with `--only` by subtraction. |
 | `--pr N[,N...]` | Work only on these pull requests (comma list or repeated flag; a leading `#` is accepted). A filter over what the round would already have done: it can never make a PR actionable that the survey passed over, and never bypasses branch claims, attempt budgets or a peer's in-progress review. Intersects with `--only`; `progress` and `roadmap` name no existing PR, so a targeted round drops them rather than falling through to unrelated work, and it makes no GitHub writes about PRs you did not name. When none of the named PRs are actionable the round reports why for each one and exits without progress. An empty or unreadable value (`--pr ""`, `--pr ,,`) is an error rather than silently no targeting. |
-| `--agent AGENT` | `auto` (default), `codex`, `claude`, `agy`, `kiro`, `deepseek`, or `minimax`. `agy` is explicit-only and subscription-paced; Kiro and OpenRouter providers are explicit-only and unpaced. |
+| `--agent AGENT` | `auto` (default), `codex`, `claude`, `agy`, `kiro`, `grok`, `deepseek`, or `minimax`. `agy` is explicit-only and subscription-paced; Kiro, Grok (host-mode authoring only), and OpenRouter providers are explicit-only and unpaced. |
 | `--author-model MODEL` | Exact authoring model for an explicit provider (CLI > provider environment > committed default). |
-| `--author-effort EFFORT` | Authoring reasoning effort for an explicit Codex, Claude, or Kiro provider. |
+| `--author-effort EFFORT` | Authoring reasoning effort for an explicit Codex, Claude, Kiro, or Grok provider. |
 | `--account EMAIL_OR_ID` | Require the Codex credential to be this account (email, or the workspace UUID `tauceti doctor` prints) and refuse to run otherwise. Checks only; never switches. Needs an explicit `--agent codex`. |
 | `--github-account LOGIN` | Select the GitHub login for this process and its children; verifies the credential before work and leaves gh's active account unchanged. Also accepted by the dashboard, `status`, and `doctor`. |
 | `--bubble` | Run code and review agents inside the Bubble sandbox instead of directly on the host. The outer survey and coordination, plus all progress-report rounds, remain on the host. |
@@ -24,20 +24,23 @@ list is in `tauceti work -h`. For persistent workers, see
 | `--roadmap-skip AREA[,AREA...]` | Roadmap areas to exclude from selection (`--roadmap-only` wins on overlap; an umbrella loses the skipped members). An entry that names no area draws a warning at startup. |
 | `--all-roadmaps` | Let rounds that choose their own area (no `--roadmap-only`, or an empty one) choose among every roadmap. Without it they choose among the core roadmaps, those whose `metadata.toml` sets `core = true`, or among every roadmap when the repository marks none. A pinned area, umbrella, target list or fleet focus is used as given either way. `--no-all-roadmaps` overrides `TAUCETI_ALL_ROADMAPS=1`. |
 | `--roadmap-targets FILE` | Author only from an operator [target list](target-lists.md): each roadmap round takes one open item whose prerequisites have landed, claims it, and assigns it to the agent; with nothing eligible the round authors nothing. `--roadmap-only` and `--roadmap-skip` narrow the areas it draws from (an umbrella to its members that are roadmap areas now). Re-read every round; an empty value means no list. |
+| `--roadmap-targets-fallback` | With `--roadmap-targets`: a round the list offers nothing [authors open work](target-lists.md#open-work-when-the-list-offers-nothing), as a worker without a list would, under `--max-open-prs`. An unreadable list or pull request listing still authors nothing. |
 | `--goal NAME` | Author from the [goal](target-lists.md#goals) `goals/NAME-items.md` of the roadmap repository, read each round from that round's roadmap checkout and taken like `--roadmap-targets`. With no eligible item the round authors as under `--roadmap-only` in one of the goal's areas outside `--roadmap-skip`. A missing or unmarked file stops the round. Exclusive with `--roadmap-targets`. |
 | `--goal-only` | With `--goal`, a round with no eligible item authors nothing. |
 | `--extra-roadmap-prompt TEXT` | Operator guidance rendered into the roadmap prompt as its own section, steering the choice of target within the designated roadmap (and of area under `--roadmap-only ""`; an unpinned worker still draws its area at random first). It cannot override `--roadmap-skip`, others' claims, or the repository's rules; other phases ignore it. At most 4096 characters, not blank. |
 | `--source PATH_OR_URL` | Supplementary local Git repository directory or Git repository URL (checked-out/default `HEAD`) for authoring a PR. A shallow snapshot is stored in worker state, refreshed on later rounds, and mounted read-only in Bubble mode. Requires the roadmap phase to be enabled and one specific `--roadmap-only AREA` (an umbrella is refused); other enabled phases ignore it, and the roadmap and review quality remain authoritative. |
 | `--roadmap-extra-identities LOGIN[,LOGIN...]` | Extra GitHub logins, beyond your `gh auth` identity, whose claimed intentions the worker treats as its own (won't avoid). |
 | `--ignore-claims` | Don't avoid targets others have claimed on the intentions board (claim-respect is on by default). |
+| `--no-reactions` | Keep the claim on an author contest off GitHub. A reviewer marks the contesting reply with a 👀 while it re-reviews, so that no second worker starts the same re-review, and also records the claim in a file under `TAUCETI_GITHUB_SHARED_DIR`, which every worker sharing that directory honours whatever its own setting. With this flag the file is the whole claim: workers elsewhere do not see it and may review the contest a second time. Reactions left by other workers are still read and honoured. A 👀 this worker queued for retry before the flag was set is dropped rather than sent. On a Forgejo source the flag changes nothing: no reaction is posted and no local claim is written there, because the source's Git leases keep a second worker off the same review. |
 | `--auto-refresh` | Renew this worker's Claude access token when it expires, instead of reporting Claude unavailable until a human runs `claude` again. Off by default, and only safe when nothing else uses the same credential file — the refresh token is single-use, so the rotation logs out an interactive `claude`, a second refresher, or a copy of the credential elsewhere. Codex has its own opt-in, `TAUCETI_CODEX_AUTO_REFRESH`. See [quota and pacing](quota.md). |
-| `--ignore-quota` | Ignore soft pacing for an explicit `--agent codex\|claude\|agy`; unreadable usage and provider hard limits still stop the round. Kiro and OpenRouter agents do not use the subscription pacer. |
+| `--ignore-quota` | Ignore soft pacing for an explicit `--agent codex\|claude\|agy`; unreadable usage and provider hard limits still stop the round. Kiro, Grok and OpenRouter agents do not use the subscription pacer. |
 | `--quota-cmd CMD` | External pacer, run as `<cmd> <agent>`: first stdout token = model to run, empty output or nonzero exit = wait. |
 | `--pace T:B[,T:B...]` | Pacing curve as `time%:budget%` points (e.g. `0:10,50:70,90:90`): usage must remain below the interpolated budget; time 0/100 default to 0/100. Default is `60:40`; `0:0,100:100` gives the plain `used% < elapsed%` rule. |
 | `--pace-claude T:B[,T:B...]`, `--pace-codex T:B[,T:B...]`, `--pace-agy T:B[,T:B...]` | Pacing curve for that provider's session and weekly windows only, in the form `--pace` takes. A provider without one follows `--pace`. A provider's own curve, from its flag or its variable, applies whatever `--pace` says; an empty value returns the provider to `--pace`. |
 | `--worker-id ID` | Run an independent worker under this name; any id but `default` also isolates its credential directories (`$HOME` on Linux; provider-specific Claude, Codex, and Kiro directories on macOS). |
 | `--isolate-home` | Force that per-worker isolation even for the `default` id (a distinct id already implies it). |
 | `--dry-run` | Survey and print the picker's decision; act on nothing. |
+| `--clear-halt` | Print and remove this worker's `halt.json`, then exit. Needs `--worker-id` or `TAUCETI_WORKER_ID`. See [identity halt](workers.md#identity-halt). |
 
 ## Roadmap backpressure
 
@@ -200,6 +203,14 @@ removed, then verifies the resulting credential against GitHub's `/user` API.
 When no named credential is stored, an inherited `GH_TOKEN` or `GITHUB_TOKEN`
 may be used, with the same identity check. Missing, rejected, or mismatched
 credentials stop the command; TauCeti never switches to another account.
+`work` repeats the check at the start of every round, and a mismatched login
+or a suspended account stops the worker until
+`tauceti work --worker-id ID --clear-halt` (`tauceti workers clear-halt ID`
+for a managed worker), while an HTTP 401 makes it wait and recheck with
+backoff until the credential is fixed; see
+[identity halt](workers.md#identity-halt). A worker with `--forgejo` and
+`TAUCETI_FORGEJO_USER_ID` is checked the same way on its Forgejo
+source.
 
 The selected token lives in the worker's environment and is inherited by loop
 rounds, review tools, host agents, and Git's `gh auth git-credential` helper.
@@ -440,13 +451,16 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_ROADMAP_SKIP` | _(unset)_ | Comma-separated roadmap areas to exclude, for `--roadmap-skip`. |
 | `TAUCETI_ALL_ROADMAPS` | `0` | `1` for `--all-roadmaps`. |
 | `TAUCETI_ROADMAP_TARGETS` | _(unset)_ | Path of the operator target list, for `--roadmap-targets`; blank means no list. |
+| `TAUCETI_ROADMAP_TARGETS_FALLBACK` | `0` | `1` is the same as `--roadmap-targets-fallback`. |
 | `TAUCETI_GOAL` | _(unset)_ | The goal name, for `--goal`; blank means no goal. |
 | `TAUCETI_GOAL_ONLY` | _(unset)_ | `1` for `--goal-only`. |
 | `TAUCETI_ROADMAP_LISTS_REF` | _(unset)_ | Branch of the roadmap repository to read the roadmap checkout from instead of its default branch, typically `lists` (see [goals](target-lists.md#goals)). A plain branch name; unset, blank or anything else means the default branch. A remote that does not list the branch means the default branch; a failed refresh keeps the last snapshot, and with none kept, goal rounds assign nothing until one is fetched. |
 | `TAUCETI_CREDIT_FORGE` | `github` | Whose shared claims repository holds [credits](credits.md): `github` or `forgejo`. |
+| `TAUCETI_AUDITS_PER_DAY` | `30` | Section audits one auditor account records in a day; `0` turns audits off. See [the audit queue](audit-queue.md#daily-budget). |
 | `TAUCETI_EXTRA_ROADMAP_PROMPT` | _(unset)_ | Operator guidance for roadmap rounds, for `--extra-roadmap-prompt`. |
 | `TAUCETI_ROADMAP_EXTRA_IDENTITIES` | _(unset)_ | Comma-separated extra GitHub logins whose claimed intentions count as the worker's own. |
 | `TAUCETI_RESPECT_CLAIMS` | `true` | Whether roadmap workers avoid others' claimed intentions; `false` is the same as `--ignore-claims`. |
+| `TAUCETI_REACTIONS` | `1` | `0` is the same as `--no-reactions`. |
 | `TAUCETI_ROADMAP_REPORT_LABEL` | _(unset)_ | Label of the open library issue, on the round's own forge (GitHub or Forgejo), that collects [roadmap reports](roadmap-reports.md) from authoring rounds that open no PR. A short plain name (letters, digits, `.`, `_`, `:`, `-`; at most 50 characters); unset, empty or anything else, the prompt does not mention it and nothing is posted. |
 | `TAUCETI_FORGEJO_CLAIM_REPO` | per content repository | Testing override (`owner/name`) for where native Forgejo leases, review and branch, live; read by TauCetiTools, so the review engine follows it too. By default leases on TauCetiProject/TauCeti pull requests live in TauCetiProject/tauceti-claims on the same Forgejo, and other content repositories lease in themselves; naming the content repository keeps leases there. Leases elsewhere do not exclude each other, so production leaves it unset. A malformed value, or a lease repository that cannot be read, makes leases unavailable rather than moving them. |
 | `TAUCETI_FORGE_LEASE_SLOTS` | `4` | Most lease attempts the host runs at once on a native forge (Forgejo), review and branch leases together; a review holds its slot only until the review engine reports the lease outcome, a branch lease only while it is being taken. Anything but a positive integer means the default. GitHub leases are not limited. See the README, "review lease" back-off. |
@@ -478,13 +492,17 @@ Most variables are tuning knobs with sane defaults.
 | `LAKE_RESTORE_ARTIFACTS` | `1` | Copy artifact-store hits into the build directory for TauCeti's post-build audits. |
 | `TAUCETI_CLAUDE_CMD` | `claude` | The `claude` executable for host rounds; split as a shell word list, the usual flags appended. |
 | `TAUCETI_AGY_CMD` | `agy` | The `agy` executable for host rounds and usage queries; split as a shell word list, the usual flags appended. |
+| `TAUCETI_GROK_CMD` | `grok` | The `grok` executable for host authoring rounds; split as a shell word list, the usual flags appended. |
+| `TAUCETI_GROK_HOME` | login user's `~/.grok` | Grok Build CLI home to take the login from; otherwise `GROK_AUTH_PATH` or `GROK_HOME` locates it, as for `grok` itself. A leading `~` is expanded in all three. An isolated worker copies only its `auth.json`, once, into its own home; after signing in to another account, use a fresh `--worker-id`. An `auth.json` that is empty or holds only an API key is not a login. |
+| `TAUCETI_GROK_BILLING` | _(unset)_ | `api` makes Grok use `XAI_API_KEY` even when a `grok login` is present. Any other value is an error. Otherwise the key is ignored then, so that a subscription worker cannot bill it, and Grok's own `GROK_DISABLE_API_KEY_AUTH` is set, which also blocks an xAI key in `auth.json` or `config.toml`. A login that exists but cannot be read, or copied for an isolated worker, stops Grok rounds. Without a login the key is always used; if it is unset too, or `GROK_DISABLE_API_KEY_AUTH` or `GROK_FORCE_LOGIN_TEAM_ID` forbids it, rounds stop before claiming work. Grok rounds keep only these inherited `GROK_*` variables: the gateway URLs `GROK_CLI_CHAT_PROXY_BASE_URL`, `GROK_XAI_API_BASE_URL`, `GROK_MODELS_BASE_URL` and `GROK_MODELS_LIST_URL`, `GROK_EXTRA_CA_BUNDLE`, `GROK_OIDC_*`, `GROK_OAUTH2_*`, `GROK_FORCE_LOGIN_TEAM_ID` and `GROK_DISABLE_API_KEY_AUTH`. |
 | `TAUCETI_AGY_HOME` | login user's `$HOME` | Antigravity config/credential source home (preserves access across isolated worker homes; checked file-first for `.gemini/antigravity-cli/antigravity-oauth-token`). |
 | `TAUCETI_AGY_LINUX_BIN` | resolved `agy` binary | Override path to a Linux ELF `agy` binary mounted read-only into Bubble when the host CLI is not directly usable inside Linux containers. |
 | `TAUCETI_INHERIT_CLAUDE_CONFIG` | _(unset)_ | `1` gives an isolated worker your own `CLAUDE.md`, `settings.json`, and skills instead of its own. Off by default: a round should not depend on whose config dir it ran from, and personal instructions can contradict the task prompt. |
 | `TAUCETI_AUTHORING_CODEX_MODEL` / `TAUCETI_AUTHORING_CODEX_EFFORT` | `gpt-6.1-sol` (Luna fallback) / `high` | Codex authoring profile. An explicit model disables automatic fallback; unrelated host configuration remains available. |
-| `TAUCETI_AUTHORING_CLAUDE_MODEL` / `TAUCETI_AUTHORING_CLAUDE_EFFORT` | `claude-opus-5-5` / `high` | Claude authoring profile; the default is an exact model rather than the moving `opus` alias. |
-| `TAUCETI_CLAUDE_MODEL` | `claude-opus-5-5` | Claude review-model override. Host and Bubble reviews explicitly pass the same default model as authoring; authoring overrides remain independent. |
+| `TAUCETI_AUTHORING_CLAUDE_MODEL` / `TAUCETI_AUTHORING_CLAUDE_EFFORT` | `claude-opus-5-6` / `high` | Claude authoring profile; the default is an exact model rather than the moving `opus` alias. |
+| `TAUCETI_CLAUDE_MODEL` | `claude-opus-5-6` | Claude review-model override. Host and Bubble reviews explicitly pass the same default model as authoring; authoring overrides remain independent. |
 | `TAUCETI_AUTHORING_KIRO_MODEL` / `TAUCETI_AUTHORING_KIRO_EFFORT` | `gpt-5.6-sol` / `high` | Exact Kiro authoring profile. `claude-opus-5` selects Opus; Kiro Auto is never used. |
+| `TAUCETI_AUTHORING_GROK_MODEL` / `TAUCETI_AUTHORING_GROK_EFFORT` | `grok-4.7` / `high` | Grok Build authoring profile. |
 | `TAUCETI_REVIEW_CODEX_MODEL` | engine policy | Optional Codex review-model pin, independent of the authoring model. Unset preserves the review engine's own default and fallback. |
 | `TAUCETI_REVIEW_KIRO_MODEL` | `gpt-5.6-sol` | Exact Kiro review-model pin, independent of authoring. |
 | `TAUCETI_CODEX_MODEL` | _(deprecated)_ | Legacy fallback for the Codex authoring model only. Prefer `TAUCETI_AUTHORING_CODEX_MODEL`. |

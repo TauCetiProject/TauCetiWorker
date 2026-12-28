@@ -809,7 +809,9 @@ def do_fix(w, sv, c, opts, bubble):
         with environment(
             {
                 "TAUCETI_VERIFY_POLICY": "ordinary",
-                "TAUCETI_WORKER_ID": lease.owner,
+                # The wrappers check the lease as its own owner; TAUCETI_WORKER_ID stays the
+                # worker, which the shared Mathlib allowlist and per-worker state are keyed on.
+                "TAUCETI_CLAIM_OWNER": lease.owner,
                 "CLAIM_REPO": CLAIMS,
                 "TAUCETI_CLAIM_REPO": CLAIMS,
                 "TAUCETI_CLAIM_KEY": lease.key,

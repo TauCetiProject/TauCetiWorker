@@ -1116,6 +1116,23 @@ ci="one/project"
         self.assertIn("--post", command)
         self.assertIn("--no-sync", command)
 
+    def test_contest_claims_on_forgejo(self):
+        from tauceti_worker.forgejo_worker import ForgejoWorkerSource
+
+        source = ForgejoWorkerSource(
+            self.identity, Mock(forge=self.repo.forge, _token="t"), token_file=self.root / "token"
+        )
+        # Leases coordinate contests here: no reaction and no local claim with either setting.
+        for value in ("1", "0"):
+            with (
+                tempfile.TemporaryDirectory() as shared,
+                patch.dict(os.environ, {"TAUCETI_REACTIONS": value, "TAUCETI_GITHUB_SHARED_DIR": shared}),
+            ):
+                self.assertIs(source.add_reaction(5), False)
+                self.assertIsNone(source.fresh_claim_age(5))
+                self.assertEqual(list(Path(shared).rglob("*")), [])
+        source.api.request.assert_not_called()
+
     def test_numeric_target_with_inherited_both_still_defaults_to_github(self):
         with patch.dict(os.environ, {"TAUCETI_WORKER_FORGES": "both"}, clear=True):
             configure(SimpleNamespace(pr=["1"]))
@@ -2093,10 +2110,9 @@ ci="one/project"
             patch("tauceti_worker.account_pressure.github_open", return_value=589) as github,
             patch("tauceti_worker.runtime_status.report_runtime") as report,
             patch("tauceti_worker.work_units.run_round", side_effect=AssertionError("authored")) as ordinary,
-            self.assertRaises(Exception) as raised,
+            self.assertRaisesRegex(NoEligibleWork, r"^roadmap: 1505 open PRs in selected scope \(>= 1024\)"),
         ):
             run_round(worker, options)
-        self.assertNotIsInstance(raised.exception, AssertionError)
         ordinary.assert_not_called()
         github.assert_called_once()
         authoring = report.call_args.kwargs["authoring"]
@@ -2113,7 +2129,7 @@ ci="one/project"
             patch("tauceti_worker.runtime_status.report_runtime") as report,
             patch("tauceti_worker.work_units.run_round", side_effect=AssertionError("authored")) as ordinary,
             patch("tauceti_worker.multi_source.log") as logged,
-            self.assertRaises(NoEligibleWork),
+            self.assertRaisesRegex(NoEligibleWork, r"open PR count incomplete .*\(10 known, limit 1024\)"),
         ):
             run_round(worker, options)
         ordinary.assert_not_called()
@@ -2121,6 +2137,18 @@ ci="one/project"
         authoring = report.call_args.kwargs["authoring"]
         self.assertEqual((authoring["count"], authoring["blocked"], authoring["complete"]), (10, True, False))
         self.assertTrue(observations[0][2].roadmap_backpressure)
+
+        worker, observations = self.forgejo_only(2000)  # GitHub is unknown, but the limit is reached
+        with (
+            patch.dict(os.environ, {"TAUCETI_NEW_PR_FORGE": "forgejo"}),
+            patch("tauceti_worker.multi_source.collect", return_value=observations),
+            patch("tauceti_worker.account_pressure.github_open", return_value=None),
+            patch("tauceti_worker.runtime_status.report_runtime"),
+            patch("tauceti_worker.work_units.run_round", side_effect=AssertionError("authored")) as ordinary,
+            self.assertRaisesRegex(NoEligibleWork, r"at least 2000 open PRs in selected scope \(>= 1024\)"),
+        ):
+            run_round(worker, options)
+        ordinary.assert_not_called()
 
     def test_a_fallback_forgejo_listing_never_admits_authoring(self):
         import time

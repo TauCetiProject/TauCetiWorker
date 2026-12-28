@@ -100,6 +100,20 @@ def main():
         1,
     )
 
+    # A roadmap name too long for GitHub's 50-character label limit is labelled by a shortened key
+    # (TauCetiTools' roadmap_labels.py); every scope still finds its PRs by the full name.
+    long = "PadicHodgeParametersInLocallyAnalyticRepresentations"
+    long_prs = [pr(30, "roadmap/PadicHodgeParametersInLocallyAnal-bfc80791"), pr(31, "roadmap/PDE")]
+    check("a shortened label counts for its pinned roadmap", tc.roadmap_open_count(long_prs, long, []), 1)
+    check("a shortened label is skipped by its name", tc.roadmap_open_count(long_prs, "any", [long]), 1)
+    check("a shortened label counts inside its umbrella", tc.roadmap_open_count(long_prs, "U", [], within={long}), 1)
+    long_marker = '<!--tauceti-target:v1 {"focus":"' + long + '"}-->'
+    check(
+        "a long target focus and its shortened label agree",
+        tc.roadmap_open_count([pr(32, body=long_marker)], long, []),
+        1,
+    )
+
     # Exercise survey() as well as the pure scope counter: only our non-draft PRs feed it, and the
     # scoped count is what drives the threshold boolean used by run_round and the dashboard.
     raw = []

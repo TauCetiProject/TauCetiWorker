@@ -153,6 +153,125 @@ class Resources(unittest.TestCase):
                 self.assertEqual(v.verify_shared(["verify"]), 1)
             self.assertIsNone(v.wait_reason())
 
+    def test_output_ends_with_summary_exit_status_and_full_log(self):
+        real = subprocess.Popen
+        script = (
+            "print('scope: scoped: against abc'); print('local-sources: PASS');"
+            "print('local-axioms: TauCeti.A: checked 3 compiled declaration(s)');"
+            "print('local-axioms: checked 1 changed module(s), 3 declaration(s); 0 violation(s).');"
+            "[print('header-style: noise') for _ in range(100)];"
+            "print('error: unsolved goals'); raise SystemExit(1)"
+        )
+
+        def start(*args, **kw):
+            return real([sys.executable, "-c", script], **kw)
+
+        with (
+            patch.dict(os.environ, {"TMPDIR": str(self.root)}),
+            patch.object(v.tempfile, "tempdir", None),
+            patch.object(v.subprocess, "Popen", start),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(v.verify_shared(["verify"]), 1)
+        tail = out.getvalue().splitlines()[-4:]
+        self.assertEqual(
+            tail[:3],
+            [
+                "--- local-checks summary ---",
+                "scope: scoped: against abc",
+                "local-axioms: checked 1 changed module(s), 3 declaration(s); 0 violation(s).",
+            ],
+        )
+        self.assertRegex(tail[3], r"^local-checks: exit 1 \(failed\); full output: (.+)$")
+        log = Path(tail[3].split("full output: ")[1])
+        self.assertEqual(log.parent, self.root)
+        self.assertIn("error: unsolved goals", log.read_text())
+        self.assertIn("header-style: noise", log.read_text())
+
+    def test_shared_checks_stop_themselves_before_the_shell_budget(self):
+        self.assertEqual(v.stop_plan({"BASH_MAX_TIMEOUT_MS": "3600000"}, now=0), (3480, 30))
+        self.assertEqual(v.stop_plan({"TAUCETI_VERIFY_DEADLINE_S": "30"}, now=5), (35, v.STOP_GRACE_S))
+        # A budget near the round's end still leaves the interrupt and the grace inside it.
+        deadline, grace = v.stop_plan({"BASH_MAX_TIMEOUT_MS": "30000"}, now=0)
+        self.assertEqual((deadline, grace), (15, 5))
+        self.assertIsNone(v.stop_plan({"BASH_MAX_TIMEOUT_MS": "soon"}, now=0))
+        self.assertIsNone(v.stop_plan({}, now=0))
+        real = subprocess.Popen
+        # The checks print their scope and their build's pid, then wait on the silent build.
+        script = (
+            "import subprocess, sys; print('scope: scoped: against abc', flush=True);"
+            "build = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']);"
+            "print('build pid', build.pid, flush=True); build.wait()"
+        )
+
+        def start(*args, **kw):
+            return real([sys.executable, "-c", script], **kw)
+
+        with (
+            patch.dict(os.environ, {"TMPDIR": str(self.root), "TAUCETI_VERIFY_DEADLINE_S": "5"}),
+            patch.object(v.tempfile, "tempdir", None),
+            patch.object(v, "STOP_GRACE_S", 5.0),
+            patch.object(v.subprocess, "Popen", start),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            started = time.monotonic()
+            self.assertEqual(v.verify_shared(["verify"]), v.INCOMPLETE)
+            self.assertLess(time.monotonic() - started, 30)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(lines[-3:-1], ["--- local-checks summary ---", "scope: scoped: against abc"])
+        self.assertRegex(lines[-1], r"^local-checks: exit 124 \(incomplete; rerun to continue\); full output: ")
+        self.assertIn("stopped before the agent's command limit", out.getvalue())
+        self.assertIsNone(v.wait_reason())
+        build = int(next(line.split()[-1] for line in lines if line.startswith("build pid ")))
+        for _ in range(50):  # The group's SIGKILL is asynchronous; an orphan may linger as a zombie.
+            try:
+                state = Path(f"/proc/{build}/stat").read_text().rsplit(")", 1)[1].split()[0]
+            except OSError:
+                break
+            if state in ("Z", "X"):
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("the build the checks started outlived the deadline")
+
+    def test_a_descendant_holding_the_pipe_cannot_outlast_the_deadline(self):
+        real = subprocess.Popen
+        # The checks exit at once, leaving a silent child that keeps their output pipe open.
+        script = (
+            "import subprocess, sys; print('scope: scoped: against abc', flush=True);"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])"
+        )
+
+        def start(*args, **kw):
+            return real([sys.executable, "-c", script], **kw)
+
+        with (
+            patch.dict(os.environ, {"TMPDIR": str(self.root), "TAUCETI_VERIFY_DEADLINE_S": "3"}),
+            patch.object(v.tempfile, "tempdir", None),
+            patch.object(v, "STOP_GRACE_S", 2.0),
+            patch.object(v.subprocess, "Popen", start),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            started = time.monotonic()
+            self.assertEqual(v.verify_shared(["verify"]), v.INCOMPLETE)
+            self.assertLess(time.monotonic() - started, 20)
+        self.assertIn("scope: scoped: against abc", out.getvalue())
+
+    def test_shared_checks_finishing_before_the_deadline_keep_their_exit(self):
+        real = subprocess.Popen
+
+        def start(*args, **kw):
+            return real([sys.executable, "-c", "print('scope: scoped: against abc'); raise SystemExit(1)"], **kw)
+
+        with (
+            patch.dict(os.environ, {"TMPDIR": str(self.root), "TAUCETI_VERIFY_DEADLINE_S": "60"}),
+            patch.object(v.tempfile, "tempdir", None),
+            patch.object(v.subprocess, "Popen", start),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(v.verify_shared(["verify"]), 1)
+        self.assertRegex(out.getvalue().splitlines()[-1], r"^local-checks: exit 1 \(failed\); full output: ")
+
     def test_queue_ownership_and_closed_pr_stop_active_work_from_shared_state_only(self):
         for live in [{"state": "OPEN", "labels": [{"name": "bors-staging"}]}, {"state": "CLOSED"}]:
             with self.assertRaises(b.QueueOwned), b.MaintenanceStop(self.worker, self.candidate) as stop:

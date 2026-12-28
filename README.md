@@ -61,6 +61,7 @@ gh auth login --scopes workflow
 codex login            # for --agent codex, or auto
 claude auth login      # for --agent claude, or auto
 kiro-cli login         # for explicit --agent kiro
+grok login             # for explicit --agent grok
 ```
 
 Without the `workflow` scope GitHub rejects any push that changes `.github/workflows/`,
@@ -82,7 +83,7 @@ Install it as a tool, no clone needed:
 ```bash
 uv tool install git+https://github.com/TauCetiProject/TauCetiWorker
 
-tauceti doctor                     # report the tools and credentials this host can use
+tauceti doctor --host              # report the tools and credentials this host can use
 tauceti                            # the dashboard: see the available work, launch it
 tauceti status                     # the same survey, non-interactive (--json for scripts)
 tauceti verify --json              # synchronous local verification receipts, from a TauCeti checkout
@@ -92,6 +93,9 @@ tauceti work --only roadmap        # one round of a specific kind of work, then 
 tauceti work --loop --only fix     # a focused worker: keep fixing (or fix-ci / roadmap / ...)
 tauceti work --loop                # fully automatic: keep picking the most useful job
 ```
+
+Without `--host`, `tauceti doctor` run inside a Lean checkout (your TauCeti clone, say)
+checks that project's setup instead, which is a long report contributors do not need.
 
 Ctrl-C stops the current round and exits. From a clone you can run `./tauceti`
 instead, a small PEP 723 `uv` shim that runs the same package; every command
@@ -588,18 +592,22 @@ rather than wandering onto other work.
 
 | `--agent` | Model | Billing |
 | --- | --- | --- |
-| `auto` (default) | Codex (`gpt-6.1-sol` → Luna if unavailable, high) preferred; Claude (`claude-opus-5-5`, high) fallback | subscription, paced |
+| `auto` (default) | Codex (`gpt-6.1-sol` → Luna if unavailable, high) preferred; Claude (`claude-opus-5-6`, high) fallback | subscription, paced |
 | `codex` | `gpt-6.1-sol`, high effort; Luna fallback if Sol is unavailable | subscription, paced |
-| `claude` | `claude-opus-5-5`, high effort | subscription, paced |
-| `agy` | `gemini-pro-orchestrator-neon` (Orchestrator Neon; model IDs carry effort tiers; explicit-only) | subscription, paced (`agy -p /usage`) |
+| `claude` | `claude-opus-5-6`, high effort | subscription, paced |
+| `agy` | `gemini-pro-orchestrator-neon` (Orchestrator Neon; authoring falls back to `gemini-4-neon-high` → `gemini-helium-high` if unavailable; explicit-only) | subscription, paced (`agy -p /usage`) |
 | `kiro` | `gpt-5.6-sol`, high effort by default; exact `claude-opus-5` opt-in | subscription credits, unpaced |
+| `grok` | `grok-4.7`, high effort (Grok Build CLI; host-mode authoring only, explicit-only) | subscription (`grok login`) or `XAI_API_KEY`, unpaced |
 | `deepseek` | `deepseek/deepseek-v4-pro` via OpenRouter + [`pi`](https://github.com/badlogic/pi-mono) | pay-per-token (`OPENROUTER_API_KEY`) |
 | `minimax` | `minimax/minimax-m3` via OpenRouter + `pi` | pay-per-token (`OPENROUTER_API_KEY`) |
 
-Claude authoring and reviews both default to exact `claude-opus-5-5`, on the host and in Bubble.
+Claude authoring and reviews both default to exact `claude-opus-5-6`, on the host and in Bubble.
+That model needs Claude Code 2.1.354 or later; older clients report it as `unrecognized_model`.
+On the host, workers use the first `claude` on their `PATH`, so check its `claude --version`;
+the production hosts' install and update path is in `docs/production-config.md` (H27).
 Set `TAUCETI_CLAUDE_MODEL` to override reviews independently of the authoring profile.
 
-Set a default with `TAUCETI_AGENT`. Kiro and the OpenRouter agents are unpaced
+Set a default with `TAUCETI_AGENT`. Kiro, Grok and the OpenRouter agents are unpaced
 and never run on their own; you have to ask for them by name. Kiro always passes
 an exact model ID and first checks that the logged-in account advertises it—its
 Auto router is never used. For example:

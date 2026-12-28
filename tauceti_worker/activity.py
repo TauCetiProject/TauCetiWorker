@@ -161,9 +161,11 @@ class Round:
             # NoProgress is intentionally separate from execution failures. A pre-agent preparation
             # command that timed out (BuildCacheUnavailable.timed_out, for example shared Mathlib's
             # `lake env lean --version`) is a deferral: no agent ran, so it is no progress.
-            outcome = {"NoProgress": "no-progress", "NoEligibleTarget": "no-eligible-target"}.get(
-                type(exc).__name__, "no-progress" if _preparation_timeout(exc) else "failed"
-            )
+            outcome = {
+                "NoProgress": "no-progress",
+                "TargetsPassedOver": "no-progress",
+                "NoEligibleTarget": "no-eligible-target",
+            }.get(type(exc).__name__, "no-progress" if _preparation_timeout(exc) else "failed")
         else:
             outcome = (
                 "timeout"
@@ -176,7 +178,7 @@ class Round:
                 if code
                 else "completed"
             )
-        if type(exc).__name__ in ("Die", "NoProgress", "NoEligibleTarget"):
+        if type(exc).__name__ in ("Die", "NoProgress", "NoEligibleTarget", "TargetsPassedOver"):
             # Match cli_main's conversion of transport/quota failures to a wait.
             # This reads local instrumentation only, never GitHub.
             from .github_transport import blocking_event_since
