@@ -81,7 +81,11 @@ class RoundContext:
             from .retention import recycle
 
             try:
-                result = recycle(self.cfg)
+                from .background_relink import LOOP_ROUND
+
+                # A loop's round: its loop runs on and fetches the Lake store again. A one-shot
+                # round holds no instance lock, so pressure may have chosen it for that store.
+                result = recycle(self.cfg, live=os.environ.get(LOOP_ROUND) == "1")
                 for error in result["errors"]:
                     log(f"retention: {error}")
                 if result["removed"]:

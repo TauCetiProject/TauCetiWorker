@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import NoReturn
 
 from . import worker_scopes
-from .config import positive_integer, security_audit_problem, validate_extra_roadmap_prompt
+from .config import PROGRESS_STRATEGIES, positive_integer, security_audit_problem, validate_extra_roadmap_prompt
 from .constants import (
     AGENTS,
     ALLOWED_TASKS,
@@ -40,6 +40,7 @@ from .constants import (
     EX_HALTED,
     EXPLICIT_TASKS,
     MAX_OPEN_PRS,
+    PROGRESS_MAX_OPEN,
 )
 from .github import unselected_github_env, validate_github_account
 from .paths import HERE, ensure_ssl_cert_file, entry_cmd, fleet_dir, self_argv, self_env
@@ -78,6 +79,9 @@ _WORKER_KEYS = {
     "goal_only",
     "roadmap_extra_identities",
     "respect_claims",
+    "progress_strategy",
+    "progress_max_open",
+    "progress_skip",
     "reactions",
     "extra_roadmap_prompt",
     "self_tested",
@@ -389,6 +393,9 @@ class WorkerSpec:
     goal_only: bool = False
     roadmap_extra_identities: tuple[str, ...] = ()
     respect_claims: bool = True
+    progress_strategy: str | None = None
+    progress_max_open: int | None = None
+    progress_skip: tuple[str, ...] = ()
     reactions: bool = True
     extra_roadmap_prompt: str | None = None
     self_tested: bool = False
@@ -445,6 +452,12 @@ class WorkerSpec:
         per_day = raw.get("audits_per_day")
         if per_day is not None and (type(per_day) is not int or per_day < 0):
             raise WorkersError(f"workers[{index}].audits_per_day must be a non-negative integer")
+        strategy = _string(raw.get("progress_strategy"), f"workers[{index}].progress_strategy", optional=True)
+        if strategy is not None and strategy not in PROGRESS_STRATEGIES:
+            raise WorkersError(f"workers[{index}].progress_strategy must be one of: {', '.join(PROGRESS_STRATEGIES)}")
+        reports = raw.get("progress_max_open")
+        if reports is not None and (isinstance(reports, bool) or not isinstance(reports, int) or reports < 1):
+            raise WorkersError(f"workers[{index}].progress_max_open must be a positive integer")
         spec = WorkerSpec(
             id=wid,
             conf=_string(raw.get("conf"), f"workers[{index}].conf", optional=True),
@@ -489,6 +502,9 @@ class WorkerSpec:
             audits=_boolean(raw.get("audits", False), f"workers[{index}].audits"),
             audits_per_day=per_day,
             respect_claims=_boolean(raw.get("respect_claims", True), f"workers[{index}].respect_claims"),
+            progress_strategy=strategy,
+            progress_max_open=reports,
+            progress_skip=_strings(raw.get("progress_skip", []), f"workers[{index}].progress_skip"),
             reactions=_boolean(raw.get("reactions", True), f"workers[{index}].reactions"),
             extra_roadmap_prompt=_extra_roadmap_prompt(
                 raw.get("extra_roadmap_prompt"), f"workers[{index}].extra_roadmap_prompt"
@@ -603,6 +619,10 @@ class WorkerSpec:
             value["audits_per_day"] = self.audits_per_day
         if not self.respect_claims:
             value["respect_claims"] = False
+        if self.progress_max_open is not None:
+            value["progress_max_open"] = self.progress_max_open
+        if self.progress_skip:
+            value["progress_skip"] = list(self.progress_skip)
         if not self.reactions:
             value["reactions"] = False
         for name in (
@@ -610,6 +630,7 @@ class WorkerSpec:
             "conf",
             "github_state_url",
             "github_state_token_file",
+            "progress_strategy",
             "extra_roadmap_prompt",
             "source",
             "roadmap_targets",
@@ -679,6 +700,13 @@ class WorkerSpec:
             argv += ["--roadmap-extra-identities", ",".join(self.roadmap_extra_identities)]
         if not self.respect_claims:
             argv.append("--ignore-claims")
+        if self.progress_strategy is not None:
+            argv += ["--progress-strategy", self.progress_strategy]
+        if self.progress_max_open is not None:
+            argv += ["--progress-max-open", str(self.progress_max_open)]
+        if self.progress_skip:
+            # One argument: an area list is operator text and must not read as a flag.
+            argv.append(f"--progress-skip={','.join(self.progress_skip)}")
         if not self.reactions:
             argv.append("--no-reactions")
         for field, flag in (
@@ -1959,6 +1987,16 @@ def _worker_configuration_lines(item: dict, width: int) -> list[str]:
             guidance += " (unused: the roadmap phase is not enabled)"
         lines.extend(_status_field("guidance", [guidance], width))
 
+    reports = []
+    if spec.get("progress_strategy"):
+        reports.append(f"{spec['progress_strategy']} strategy")
+        reports.append(f"at most {spec.get('progress_max_open', PROGRESS_MAX_OPEN)} open")
+    skips = spec.get("progress_skip")
+    if isinstance(skips, list) and skips:
+        reports.append("skip: " + ", ".join(map(str, skips)))
+    if reports:
+        lines.extend(_status_field("reports", reports, width))
+
     if spec.get("source"):
         lines.extend(_status_field("source", [str(spec["source"])], width))
 
@@ -2741,7 +2779,7 @@ def add_workers_parser(subparsers) -> None:
     add.add_argument(
         "--ignore-quota",
         action="store_true",
-        help="ignore soft pacing for explicit codex/claude; Kiro/OpenRouter are already unpaced",
+        help="ignore soft pacing for explicit codex/claude; Kiro/Grok/OpenRouter are already unpaced",
     )
     add.add_argument(
         "--auto-refresh",
@@ -2774,7 +2812,7 @@ def add_workers_parser(subparsers) -> None:
     add.add_argument("--extra-roadmap-prompt", help="extra guidance for roadmap rounds, appended to the agent's prompt")
     add.add_argument("--source", help="source repository; requires roadmap in --only and one pinned roadmap area")
     add.add_argument("--author-model", help="exact authoring model; needs an explicit --agent")
-    add.add_argument("--author-effort", help="reasoning effort for an explicit codex/claude/agy/kiro agent")
+    add.add_argument("--author-effort", help="reasoning effort for an explicit codex/claude/agy/kiro/grok agent")
     add.add_argument("--pace", help="soft pacing curve as time%%:budget%% points, e.g. 0:10,50:70,90:90")
     for provider in PACE_PROVIDERS:
         add.add_argument(f"--pace-{provider}", help=f"soft pacing curve for {provider}'s windows only")

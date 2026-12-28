@@ -32,14 +32,14 @@ def check(name, cond):
 # --- the pure decision helper -----------------------------------------------------------------------
 claude = agents._claude_review_model
 os.environ.pop("TAUCETI_CLAUDE_MODEL", None)
-check("Claude review default is exact Opus 5.5", claude("claude") == "claude-opus-5-5")
-check("mixed review pins Claude too", claude("codex, claude") == "claude-opus-5-5")
+check("Claude review default is exact Opus 5.6", claude("claude") == "claude-opus-5-6")
+check("mixed review pins Claude too", claude("codex, claude") == "claude-opus-5-6")
 check("explicit Sonnet is not overridden", claude("sonnet") is None)
 check("non-Claude review gets no Claude model", claude("codex") is None)
 os.environ["TAUCETI_AUTHORING_CLAUDE_MODEL"] = "author-only"
-check("Claude authoring override stays independent", claude("claude") == "claude-opus-5-5")
+check("Claude authoring override stays independent", claude("claude") == "claude-opus-5-6")
 os.environ["TAUCETI_CLAUDE_MODEL"] = "   "
-check("blank Claude override falls back to Opus 5.5", claude("claude") == "claude-opus-5-5")
+check("blank Claude override falls back to Opus 5.6", claude("claude") == "claude-opus-5-6")
 os.environ["TAUCETI_CLAUDE_MODEL"] = "  claude-fable-5-1  "
 check("explicit Claude review override is trimmed", claude("claude") == "claude-fable-5-1")
 os.environ.pop("TAUCETI_CLAUDE_MODEL", None)
@@ -101,7 +101,7 @@ check("bubble: set -> --codex-model gpt-5.6-terra forwarded", "--codex-model gpt
 
 agents._review_in_bubble(w, 470, "abc123", "claude", opts)
 check("bubble: claude reviewer -> no codex flag even when set", "--codex-model" not in captured["inner"])
-check("bubble: default Claude model is pinned", "--claude-model claude-opus-5-5" in captured["inner"])
+check("bubble: default Claude model is pinned", "--claude-model claude-opus-5-6" in captured["inner"])
 os.environ["TAUCETI_CLAUDE_MODEL"] = "claude-fable-5-1"
 agents._review_in_bubble(w, 470, "abc123", "claude", opts)
 check("bubble: explicit Claude override is forwarded", "--claude-model claude-fable-5-1" in captured["inner"])
@@ -141,7 +141,7 @@ w.rs = types.SimpleNamespace(review_rounds=lambda *_: 0, bust=lambda *_: None)
 w.counters = types.SimpleNamespace(write=lambda *_: None)
 c = types.SimpleNamespace(pr=470, head="abc123", contest=None, contest_reply_id=None)
 for configured, provider, expected in (
-    ("", "claude", "claude-opus-5-5"),
+    ("", "claude", "claude-opus-5-6"),
     ("claude-fable-5-1", "claude", "claude-fable-5-1"),
     ("claude-fable-5-1", "codex", None),
 ):

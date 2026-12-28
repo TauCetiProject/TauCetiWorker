@@ -213,6 +213,26 @@ PR removes that module, or imports it after a batch-mate removed it, landing the
 cannot repair the prospective tree. Those cases receive the ordinary missing-source request.
 A genuinely new module in another batch still waits for that batch to land before re-probing.
 
+A probe squashes the PR against its merge base with the batch's tip, so on a batch whose base is
+older than the PR's, everything the canonical branch gained since appears as the PR's own change: an
+importer `main` added of a module a batch-mate renamed is then a new gap. A gap is inherited when,
+compared by blob with the head's own merge base with the canonical commit, the head carries the
+importer unchanged, the source unchanged (present or absent), and the prospective tree has the
+head's own importer blob, so a PR edit git carried across a rename on `main` to the importer's path
+still counts as the PR's (`_inherited_gaps`). Inherited gaps are not the PR's:
+when every new gap is inherited the input is not refused but waits as after a textual conflict
+(`last_probe` `missing-source-inherited`, recorded in `probe_conflicts` against the batch's base) and
+is probed against the next open batch, created on the canonical commit while capacity allows. The
+batch's journal gets `probe-missing-source-inherited` (counter `missing_source_inherited`) with the
+gaps and `removed_by`, the batch's commits that delete a missing source and their members' PRs, so
+the batch's own failure is visible before its build reports it. When the PR also has a gap of its
+own, it is refused for its own gaps only. `_recheck_missing_sources` re-admits a standing
+`missing-source` refusal whose every gap is inherited (refused before probes told them apart) as if
+its fingerprint had changed (without the prospective-tree comparison; a refusal found to have a gap
+of its own is not examined again until the canonical commit moves). Like a textual conflict, the
+wait lasts until the batch's base changes or another open batch takes the input; with
+`open_batch_limit` 1 that is when the batch lands or is rebased.
+
 A missing-source refusal is not final for its head. The refusal records a dependency fingerprint
 (`evidence.missing_source_watch`): for each gap, the blobs at its importer and at its missing source
 on the canonical commit, and the distinct such pairs at active batch tips that differ from it.
@@ -286,7 +306,14 @@ be `open`: the member commits, provenance and explanations are adopted, the vers
 batch stays open and `prepared_version` becomes the new version. A worker whose build is green
 releases the task as `prepared_clean`, which records the current version as prepared; a release as
 `agent_failed` or `push_failed` resolves the task as `failed` and it is not offered again at that
-version. For an unsealed batch, an insertion after preparation advances the version, so the batch
+version. A preparation whose last round built the chain and left only audit or lint findings sends
+that chain as a repair checkpoint instead (`_can_checkpoint_repair` includes `prepare`): it is
+retained under the batch's submissions ref and the task is settled `failed` the same way. The head's
+`repair` task starts from it, with the preparation's findings, when the repair's `onto` and starting
+tip are the preparation's (no member came, went or was replayed since, and `main` did not move under
+the head) and the chain still passes the checks a checkpoint of the repair task would
+(`_prepare_handoff`, `_checkpoint_valid`); otherwise the repair starts from the head's tip as before,
+and its own checkpoint, once it has one, replaces the handed-on one (batch 1858). For an unsealed batch, an insertion after preparation advances the version, so the batch
 is prepared again (as a whole) once it is quiet. A sealed successor stays closed to insertions. A green background build is never a verdict: the head's CI round, after
 the rebase onto the canonical commit of that time, remains the only one.
 
@@ -369,7 +396,8 @@ lists that ref in the claim's retained refs, and the `rebase-conflict` journal e
 on the prefix it was made on, so its replay reuses it at once where it meets the same prefix (the
 pre-rebase was onto the tip that landed, as for 484 and 490: no helper is started for those
 members) and wherever else it is the same conflict (`applicable_resolution`, tried before waiting
-for a helper, as for 479). Only the remaining conflicts go to an agent, then the chain is verified
+for a helper, as for 479), or carried over from a prefix that changed since where its change merges
+cleanly (`transferable_resolutions`, also before the wait). Only the remaining conflicts go to an agent, then the chain is verified
 and repaired on `main` as for any head-time rebase. A mechanical resolution the batch's verification
 refused is not reused, and the additive pre-pass applies to the remaining conflicts as usual.
 
@@ -553,7 +581,15 @@ new tip is known-good. One prepared clean, with no edits, keeps its chain and lo
 `pre_rebase` task's conflict resolutions is carried as before. In `claim_task` the next
 batch's preparation of its pre-rebased chain ranks with its `pre_rebase`, ahead of every later batch's
 own-base preparation, and when the background slots are full it takes the newest such preparation's
-slot (`pre-rebase-first`), as the `pre_rebase` does.
+slot (`pre-rebase-first`), as the `pre_rebase` does. While it is claimed, or open and current and
+so about to be (`_critical_prepare`, also while its ref is still being published), no own-base
+preparation is created and no open batch is replayed onto `main` (the reason says `no own-base
+preparation or rebase onto main while the next head's preparation (task N) is open`), and neither
+those preparations nor open batches' `rebase_conflict` tasks onto `main` are offered to a worker;
+one already claimed runs on. The workers boost that preparation's build and lint across the host
+(`repair_lean_budget`), and on tauchonki2 the own-base preparations beside it took a worker and Lean
+jobs for 1.5 to 3 h and were superseded unused
+(ref-563). `prepare_open_batches` stays on, since the preparation of the pre-rebased chain requires it.
 
 Sealing only what was verified (decision 174, step 3; it replaces decision 172's B): the preparation
 of the next batch's pre-rebased chain is a frozen snapshot of that batch. Creating the task also seals

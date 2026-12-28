@@ -1168,7 +1168,7 @@ def _slots(login: str) -> dict[str, str | None]:
     with _on_github():
         claim = _claim()
     try:
-        listing = claim._run("list", "--full", f"{SLOT_PREFIX}/{login.lower()}", text=True, timeout=60)
+        listing = claim._run("list", "--full", f"{SLOT_PREFIX}/{login.lower()}", text=True)
     except (OSError, subprocess.SubprocessError) as error:
         raise NoProgress(f"audit: the audits {login} has under way cannot be read ({type(error).__name__})") from None
     if listing.returncode:
