@@ -68,7 +68,7 @@ from .quota import (
     mirror_creds,
 )
 from .review_diagnostics import failure_summary
-from .runtime_status import report_failure
+from .runtime_status import report_failure, report_runtime
 from .transcript import AgentTranscriptRenderer
 from .usage import UsageError, kiro_data_dir, kiro_process_env, snapshot_kiro_auth_db
 
@@ -1477,6 +1477,61 @@ def host_agent_argv(
     return argv, env
 
 
+# How long a run whose login was revoked waits for the operator's new token to reach the credential file.
+# The refresh that revokes the old token writes the new one moments later.
+CLAUDE_ROTATION_WAIT = 30
+# Resumes per round. Each one needs a token the round has not used yet, so this only stops a login that
+# keeps changing without ever working.
+CLAUDE_ROTATION_RESUMES = 3
+CLAUDE_ROTATION_MIN_SECONDS = 60  # of the round left, or resuming is not worth it
+
+CLAUDE_ROTATION_PROMPT = (
+    "Your previous turn was cut off because the login this session used was replaced. That is fixed, and "
+    "this is the same session in the same checkout: your files, including uncommitted edits, are as you "
+    "left them. Check `git status` and whether your last command took effect before repeating it. Then "
+    "continue the task from where you stopped; the original instructions still apply."
+)
+
+
+def _claude_file_token(cfg: Config) -> str | None:
+    """The access token in the credential file this worker's Claude agents read."""
+    oauth = (_read_json_file(claude_dir(cfg.home) / ".credentials.json") or {}).get("claudeAiOauth")
+    token = oauth.get("accessToken") if isinstance(oauth, dict) else None
+    return token if isinstance(token, str) and token else None
+
+
+def _claude_login_replaced(rc: int, env: dict, cfg: Config, used: set[str], cancel_event=None) -> str | None:
+    """The session to resume when the agent run that just ended lost its login partway, else None.
+
+    An isolated worker's agent holds an access token without its refresh token. When the operator's own
+    Claude Code refreshes the login, every eight hours or so, the token of a running agent is revoked and
+    its next request fails with HTTP 401 (#1407). The session is intact on disk, so it can go on with the
+    new token. A token this round has not used yet is the evidence that this is what happened: with none,
+    the login itself is bad, and the failure stands as it is."""
+    run = _LAST_AGENT_RUN
+    if rc in (0, 70) or not run or not run["saw_work"]:
+        return None  # 70: the agent's processes may still be running, so nothing may join them
+    if not re.fullmatch(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", run["session"] or ""):
+        return None  # it came from the agent's output and goes on a command line
+    statuses = _API_ERROR_RE.findall(run["terminal_failure"] or "")
+    if not run["terminal_failure_final"] or not statuses or statuses[-1] != "401":
+        return None  # a 401 the agent retried past is not what ended it
+    deadline = env.get("TAUCETI_ROUND_DEADLINE")
+    if deadline and float(deadline) - time.time() < CLAUDE_ROTATION_WAIT + CLAUDE_ROTATION_MIN_SECONDS:
+        return None
+    until = time.monotonic() + CLAUDE_ROTATION_WAIT
+    while cancel_event is None or not cancel_event.is_set():
+        mirror_creds(cfg)
+        token = _claude_file_token(cfg)
+        if token and token not in used:
+            used.add(token)
+            return run["session"]
+        if time.monotonic() >= until:
+            break
+        time.sleep(1)
+    return None
+
+
 def run_agent_host(
     cwd: Path,
     prompt: str,
@@ -1602,20 +1657,58 @@ def run_agent_host(
                     fh.write(prompt)
                 idx = argv.index(prompt) - 1  # the `-p` before the prompt, not one in $TAUCETI_GROK_CMD
                 argv[idx : idx + 2] = ["--prompt-file", str(grok_prompt_file)]
-            rc = run_agent_proc(
-                [*(prefix or []), *argv],
-                env=env,
-                cwd=cwd,
-                logdir=logdir,
-                label=f"agent-{profile.provider}",
-                provider=profile.provider,
-                cancel_event=cancel_event,
-                session_path=session_path,
-                quota_cfg=quota_cfg,
-                stdin_text=stdin_text,
-                # Before launch, after preparation: the baseline is the build state the round inherits.
-                storage=round_storage.start(cwd, env, quota_cfg),
+            # Before launch, after preparation: the baseline is the build state the round inherits. A
+            # resumed run keeps it, so the cap still covers the whole round.
+            storage = round_storage.start(cwd, env, quota_cfg)
+
+            def launch() -> int:
+                return run_agent_proc(
+                    [*(prefix or []), *argv],
+                    env=env,
+                    cwd=cwd,
+                    logdir=logdir,
+                    label=f"agent-{profile.provider}",
+                    provider=profile.provider,
+                    cancel_event=cancel_event,
+                    session_path=session_path,
+                    quota_cfg=quota_cfg,
+                    stdin_text=stdin_text,
+                    storage=storage,
+                )
+
+            # Only for an agent that authenticates with the credential file: not on macOS (the Keychain),
+            # nor with API billing or a token in its environment.
+            rotation = (
+                quota_cfg
+                if profile.provider == "claude"
+                and sys.platform != "darwin"
+                and env.get("TAUCETI_CLAUDE_BILLING") != "api"
+                and not env.get("CLAUDE_CODE_OAUTH_TOKEN")
+                else None
             )
+            used: set[str] = set()
+            if rotation is not None:
+                mirror_creds(rotation)  # preparation takes minutes, long enough for the login to be replaced
+                used.add(_claude_file_token(rotation) or "")
+            rc = launch()
+            for _ in range(CLAUDE_ROTATION_RESUMES if rotation is not None else 0):
+                session = _claude_login_replaced(rc, env, rotation, used, cancel_event)
+                if session is None:
+                    break
+                log(f"agent-claude: its login was replaced mid-round; resuming session {session} with the new one")
+                report_runtime(failure_reason=None, failure_code=None, failure_log=None)
+                argv, fresh = host_agent_argv(CLAUDE_ROTATION_PROMPT, profile)
+                argv += ["--resume", session]
+                stdin_text = None
+                for name in ("BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS"):
+                    env[name] = fresh[name]  # less of the round is left than at the first launch
+                rc = launch()
+                # The round has worked, whatever the resumed run did: a limit or an overload that stops it
+                # at once must not be refunded as an agent that never ran.
+                _LAST_AGENT_FAILURE = None
+                if _LAST_AGENT_RUN is not None:
+                    _LAST_AGENT_RUN["saw_work"] = True
+                    _LAST_AGENT_RUN["session"] = _LAST_AGENT_RUN["session"] or session
         finally:
             if grok_prompt_file is not None:
                 grok_prompt_file.unlink(missing_ok=True)
@@ -1983,7 +2076,9 @@ def run_agent_proc(
             "provider": provider,
             "rc": rc,
             "saw_work": renderer.saw_work,
+            "session": renderer.session_id,
             "terminal_failure": renderer.terminal_failure_text,
+            "terminal_failure_final": renderer.terminal_failure_final,
             "rate_limit_status": renderer.rate_limit_status,
             "usage": dict(renderer.usage),
             "tail": list(tail)[-6:],  # the guardian's fixed diagnostic when the executable cannot start
