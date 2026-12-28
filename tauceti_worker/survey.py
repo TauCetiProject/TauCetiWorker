@@ -347,6 +347,16 @@ class PRInfo:
         return self.build_success or (self.self_tested and not self.scope_failed)
 
     @property
+    def review_ready_at(self) -> int | None:
+        """When this head became reviewable, or None when unknown: when its `build` status was posted.
+
+        A self-tested head skips PR CI and never gets that status, so its last update stands in: a push,
+        label or comment restarts the clock, which can only understate the wait."""
+        if self.build_status_at is None and self.self_tested:
+            return _parse_iso8601(self.updated_at)
+        return self.build_status_at
+
+    @property
     def needs_ci_repair(self) -> bool:
         return self.build_failed and not self.self_tested
 
@@ -1352,7 +1362,7 @@ def classify_survey(
             if published_at is None:
                 sv.reviewable.actionable.append(
                     Candidate(
-                        p.number, p.head_oid, "ready for review, head not cleanly reviewed", ready_at=p.build_status_at
+                        p.number, p.head_oid, "ready for review, head not cleanly reviewed", ready_at=p.review_ready_at
                     )
                 )
             continue
@@ -1367,7 +1377,7 @@ def classify_survey(
                     "ready for review; review history incomplete, investigate in review engine",
                     attempts=counters.read(f"review-err-{p.number}"),
                     budget=MAX_REVIEW_ERRORS,
-                    ready_at=p.build_status_at,
+                    ready_at=p.review_ready_at,
                     partial_history=True,
                 )
                 _file_review_candidate(sv, counters, p, c)
@@ -1387,7 +1397,7 @@ def classify_survey(
                 "ready for review, head not cleanly reviewed",
                 attempts=counters.read(f"review-err-{p.number}"),
                 budget=MAX_REVIEW_ERRORS,
-                ready_at=p.build_status_at,
+                ready_at=p.review_ready_at,
                 preferred_reviewer=_scoreboard_reviewer(m),
                 rereview=str(m.data.get("head_sha") or p.head_oid) != p.head_oid,
                 native_review=hasattr(sv, "source_repository"),

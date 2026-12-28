@@ -452,7 +452,17 @@ class RoundOpts:
 
     @property
     def agent_name(self) -> str:
-        return AGENT_NAMES.get(self.work_model, self.work_model)
+        base = AGENT_NAMES.get(self.work_model, self.work_model)
+        profile = self.authoring_profile
+        if profile is None and self.work_model and self.work_model != "auto":
+            try:
+                profile = resolve_authoring_profile(self.work_model)
+            except Die:
+                profile = None
+        if profile is None or not profile.model:
+            return base
+        details = f"{profile.model}, effort={profile.effort}" if profile.effort else profile.model
+        return f"{base} ({details})"
 
     @property
     def effective_authoring_profile(self) -> AuthoringProfile:
@@ -541,7 +551,7 @@ def _throttle_review(sv: Survey, opts, *, now: float | None = None) -> None:
         return
     if not min_age:
         return
-    ready_at = {p.number: p.build_status_at for p in sv.open_prs}
+    ready_at = {p.number: p.review_ready_at for p in sv.open_prs}
     stamp = time.time() if now is None else now
     cutoff = stamp - min_age * 60
     kept = []
@@ -1522,8 +1532,9 @@ def _progressed_direct(w: Worker, c: Candidate, pre: dict | None) -> bool | None
     return False
 
 
-def _host_agent_binary(stage: str, model: str) -> str | None:
+def _host_agent_binary(stage: str, model: AuthoringProfile | str) -> str | None:
     """The executable a HOST `stage` must resolve on PATH to run `model` (None ⇒ nothing to gate).
+    An authoring stage passes its resolved profile, so that no overridden default is validated instead.
 
     A review round shells the review engine, which gates on a literal `codex`/`claude`/`pi` via its own
     shutil.which (TauCetiReview runner/cli.py) and ignores TAUCETI_CLAUDE_CMD / PI_RUN. Every other model
@@ -1533,7 +1544,7 @@ def _host_agent_binary(stage: str, model: str) -> str | None:
     if stage == "review":
         if model in OPENROUTER_MODELS:
             return "pi"
-        return {"codex": "codex", "claude": "claude", "agy": "agy", "kiro": "kiro-cli"}.get(model)
+        return {"codex": "codex", "claude": "claude", "agy": "agy", "kiro": "kiro-cli", "grok": "grok"}.get(model)
     argv, _ = host_agent_argv("", model)
     return argv[0] if argv else None
 
@@ -2056,7 +2067,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
             if needs_codex_probe
             else "kiro-cli"
             if needs_kiro_probe
-            else _host_agent_binary(stage, opts.work_model)
+            else _host_agent_binary(stage, profile or opts.work_model)
         )
         if binname and shutil.which(binname) is None:
             warn_red(

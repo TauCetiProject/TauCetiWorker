@@ -185,6 +185,7 @@ EX_HALTED = 84  # Forge identity refused (wrong account, or a suspended or locke
 EX_AUTH_WAIT = 85  # Forge rejected the credential (401, or an ambiguous Forgejo 403); recheck with backoff
 AUTH_WAIT_BASE = 60  # first recheck of a rejected credential, doubling per unanswered recheck
 AUTH_WAIT_MAX = 900  # a fixed credential is picked up within this many seconds
+IDENTITY_RECHECK_TTL = 300  # seconds one GitHub account check answers every round start on the host
 REVIEW_HEAD_CHANGED_EXIT = 82  # Review command refused a superseded selection before inference
 REVIEW_PREPARATION_WAIT_EXIT = 83  # Transport/host preparation failed before any paid review
 REVIEW_PUBLICATION_SUPERSEDED_EXIT = 87  # Saved paid review superseded by a newer publication
@@ -308,6 +309,7 @@ AGENT_NAMES = {
     "claude": "Claude Code",
     "agy": "Antigravity",
     "kiro": "Kiro",
+    "grok": "Grok",
     "deepseek": "DeepSeek",
     "minimax": "MiniMax",
 }
@@ -317,6 +319,7 @@ AGENT_NAMES = {
 # Claude reviews share this default; other review models follow the review engine's policy.
 CODEX_AUTHORING_FALLBACK_MODEL = "gpt-6-luna"
 CLAUDE_AUTHORING_FALLBACK_MODELS = ("claude-sonnet-5-6", "claude-opus-5-5")
+AGY_AUTHORING_FALLBACK_MODELS = ("gemini-4-neon-high", "gemini-helium-high")
 # A model entitlement normally changes only when an account's subscription changes. Keep the
 # side-effect-free access probe out of every round while still noticing an upgrade promptly.
 CODEX_MODEL_ACCESS_TTL = 3600
@@ -336,6 +339,8 @@ AUTHORING_DEFAULTS = {
     # id (for example claude-opus-5) with the existing --author-model flag.
     # Kiro does not serve gpt-6-sol yet (https://kiro.dev/changelog/models/).
     "kiro": ("gpt-5.6-sol", "high"),
+    # Grok Build CLI (explicit-only, host-mode authoring).
+    "grok": ("grok-4.7", "high"),
 }
 
 PI_RUN = os.environ.get("PI_RUN", os.path.expanduser("~/.claude/skills/pi/scripts/run.sh"))
@@ -348,6 +353,9 @@ CLAUDE_CMD = os.environ.get("TAUCETI_CLAUDE_CMD", "claude")
 
 # $TAUCETI_AGY_CMD overrides the `agy` executable for host rounds and usage queries.
 AGY_CMD = os.environ.get("TAUCETI_AGY_CMD", "agy")
+
+# $TAUCETI_GROK_CMD overrides the `grok` executable for host rounds.
+GROK_CMD = os.environ.get("TAUCETI_GROK_CMD", "grok")
 
 
 # Task taxonomy. Every task drives a model; merge/abandon/dedup housekeeping lives in the repo's CI now.
@@ -398,4 +406,4 @@ SANDBOX_DEFAULT["progress"] = False
 SANDBOX_DEFAULT["overlap-scan"] = False  # host investigation; publication stays outside the model
 
 
-AGENTS = ["auto", "codex", "claude", "agy", "kiro", "deepseek", "minimax"]
+AGENTS = ["auto", "codex", "claude", "agy", "kiro", "grok", "deepseek", "minimax"]
