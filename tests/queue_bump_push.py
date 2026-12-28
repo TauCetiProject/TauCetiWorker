@@ -195,6 +195,61 @@ class BumpPushTest(unittest.TestCase):
         tip = commit(self.work, {"lake-manifest.json": "old\n", "TauCeti/A.lean": "b\n"}, "revert pin")
         self.assertIn("lake-manifest.json", self.assert_code("push-refused", tip))
 
+    def on_main(self, files, message):
+        git(self.work, "checkout", "-q", "main")
+        made = commit(self.work, files, message)
+        git(self.work, "push", "-q", str(self.adapter.origin), "main:refs/heads/main")
+        git(self.work, "checkout", "-q", "bump")
+        return made
+
+    def lake_configured_bump(self):
+        """The bump branch at a head that already has main's first lakefile.toml."""
+        self.on_main({"lakefile.toml": 'name = "TauCeti"\n'}, "lake config")
+        git(self.work, "merge", "-q", "--no-edit", "main")
+        self.head = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "push", "-q", str(self.adapter.origin), f"bump:refs/heads/{BRANCH}")
+        self.adapter.pull["head"]["sha"] = self.head
+
+    def test_merging_main_takes_mains_lake_configuration(self):
+        # https://github.com/TauCetiProject/TauCeti/pull/63449: main changed lakefile.toml under an
+        # open bump. CI refuses a lakefile that differs from main or the merge base, so merging main
+        # must be able to bring main's lakefile along.
+        self.lake_configured_bump()
+        self.on_main({"lakefile.toml": 'name = "TauCeti"\nweak = 1\n', "lakefile.lean": "-- main\n"}, "change")
+        git(self.work, "merge", "-q", "--no-edit", "main")
+        tip = commit(self.work, {"TauCeti/A.lean": "fixed\n"}, "repair")
+        self.assertTrue(self.submit(tip)["pushed"])
+        self.assertEqual(git(self.work, "show", f"{tip}:lake-manifest.json"), "new")
+        self.assertEqual(git(self.work, "show", f"{tip}:lean-toolchain"), "v2")
+        self.assertEqual(git(self.work, "show", f"{tip}:lakefile.toml"), git(self.work, "show", "main:lakefile.toml"))
+
+    def test_a_merge_of_main_stays_valid_after_main_moves_on(self):
+        self.lake_configured_bump()
+        self.on_main({"lakefile.toml": 'name = "TauCeti"\nweak = 1\n'}, "first change")
+        git(self.work, "merge", "-q", "--no-edit", "main")
+        tip = commit(self.work, {"TauCeti/A.lean": "fixed\n"}, "repair")
+        self.on_main({"lakefile.toml": 'name = "TauCeti"\nweak = 2\n'}, "second change")
+        self.assertTrue(self.submit(tip)["pushed"])
+
+    def test_the_lake_configuration_comes_only_from_a_merge_of_main(self):
+        self.lake_configured_bump()
+        self.on_main({"lakefile.toml": 'name = "TauCeti"\nweak = 1\n', "lakefile.lean": "-- main\n"}, "change")
+        # main's lakefile copied without merging main: the merge base still has the old one.
+        copied = commit(self.work, {"lakefile.toml": 'name = "TauCeti"\nweak = 1\n'}, "copy")
+        self.assertIn("lakefile.toml", self.assert_code("push-refused", copied))
+        git(self.work, "reset", "-q", "--hard", self.head)
+        git(self.work, "merge", "-q", "--no-edit", "main")
+        merged = git(self.work, "rev-parse", "HEAD")
+        own = commit(self.work, {"lakefile.toml": 'name = "TauCeti"\n[[require]]\nname = "evil"\n'}, "own")
+        self.assertIn("lakefile.toml", self.assert_code("push-refused", own))
+        git(self.work, "reset", "-q", "--hard", merged)
+        dropped = commit(self.work, {"lakefile.toml": None}, "drop")
+        self.assertIn("lakefile.toml", self.assert_code("push-refused", dropped))
+        git(self.work, "reset", "-q", "--hard", merged)
+        # Keeping the branch's older lakefile.toml after the merge is no change, so the service allows
+        # it; CI then refuses it against the merge base, as it did for #63449.
+        self.assertTrue(self.submit(commit(self.work, {"lakefile.toml": 'name = "TauCeti"\n'}, "keep"))["pushed"])
+
     def test_symlinks_under_tauceti_are_refused(self):
         tip = commit(self.work, {}, "link", symlinks=[("TauCeti/L.lean", "/etc/passwd")])
         self.assertIn("TauCeti/L.lean", self.assert_code("push-refused", tip))

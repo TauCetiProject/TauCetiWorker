@@ -83,7 +83,6 @@ CALL_SITES = {
         CORE="",
         CLAIMED="none",
         AGENT="Claude Code",
-        PR_ATTRIBUTION="Claude Code",
         FORK="alice",
         WORKERID="worker5",
         ROADMAP_DIR="/opt/roadmap/TauCetiRoadmap",
@@ -211,6 +210,17 @@ def main():
     check(
         "automatic bump appendix: overrides the cache-miss merge",
         "Do not merge or rebase origin/main into this branch" in work_units_source,
+    )
+    # Main changing its lakefile under an open bump fails bump-guard and the config attestation
+    # until the bump merges main and takes main's lakefile (TauCeti PR 63449, Dec 2026).
+    for name in ("bump.md", "v0/bump.md"):
+        check(
+            f"{name}: merges main when main changed the Lake configuration",
+            "take main's lakefiles exactly" in (PROMPTS / name).read_text(),
+        )
+    check(
+        "automatic bump appendix: merges main when main changed the Lake configuration",
+        "take main's lakefiles exactly" in work_units_source,
     )
 
     # 5) Substituted VALUES are not templates and are not validated. `__CLAIMED__` carries text

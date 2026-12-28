@@ -12,10 +12,10 @@ list is in `tauceti work -h`. For persistent workers, see
 | `--only TASKS` | Restrict the round to a comma list of `rebase,bump,progress,fix-ci,fix,review,roadmap,lint-repair` (default: the whole cascade). |
 | `--skip TASKS` | Drop a comma list of tasks from the cascade. Combines with `--only` by subtraction. |
 | `--pr N[,N...]` | Work only on these pull requests (comma list or repeated flag; a leading `#` is accepted). A filter over what the round would already have done: it can never make a PR actionable that the survey passed over, and never bypasses branch claims, attempt budgets or a peer's in-progress review. Intersects with `--only`; `progress` and `roadmap` name no existing PR, so a targeted round drops them rather than falling through to unrelated work, and it makes no GitHub writes about PRs you did not name. When none of the named PRs are actionable the round reports why for each one and exits without progress. An empty or unreadable value (`--pr ""`, `--pr ,,`) is an error rather than silently no targeting. |
-| `--agent AGENT` | `auto` (default), `codex`, `claude`, `agy`, `kiro`, `deepseek`, `minimax`, or `pi`. `agy` is explicit-only and subscription-paced. Kiro, OpenRouter and Pi are explicit-only and unpaced. |
+| `--agent AGENT` | `auto` (default), `codex`, `claude`, `agy`, `kiro`, `grok`, `deepseek`, `minimax`, or `pi`. `agy` is explicit-only and subscription-paced; Kiro, Grok (host-mode authoring only), OpenRouter providers, and Pi are explicit-only and unpaced. |
 | `--provider PROVIDER` | Pi inference provider. Applies only to `--agent pi`, which requires it via this flag or `TAUCETI_AUTHORING_PI_PROVIDER`. |
 | `--author-model MODEL` | Exact authoring model for an explicit provider (CLI > provider environment > committed default). |
-| `--author-effort EFFORT` | Authoring reasoning effort for an explicit Codex, Claude, or Kiro provider. |
+| `--author-effort EFFORT` | Authoring reasoning effort for an explicit Codex, Claude, Kiro, Grok, or Pi provider. |
 | `--account EMAIL_OR_ID` | Require the Codex credential to be this account (email, or the workspace UUID `tauceti doctor` prints) and refuse to run otherwise. Checks only; never switches. Needs an explicit `--agent codex`. |
 | `--github-account LOGIN` | Select the GitHub login for this process and its children; verifies the credential before work and leaves gh's active account unchanged. Also accepted by the dashboard, `status`, and `doctor`. |
 | `--bubble` | Run code and review agents inside the Bubble sandbox instead of directly on the host. The outer survey and coordination, plus all progress-report rounds, remain on the host. |
@@ -32,9 +32,12 @@ list is in `tauceti work -h`. For persistent workers, see
 | `--source PATH_OR_URL` | Supplementary local Git repository directory or Git repository URL (checked-out/default `HEAD`) for authoring a PR. A shallow snapshot is stored in worker state, refreshed on later rounds, and mounted read-only in Bubble mode. Requires the roadmap phase to be enabled and one specific `--roadmap-only AREA` (an umbrella is refused); other enabled phases ignore it, and the roadmap and review quality remain authoritative. |
 | `--roadmap-extra-identities LOGIN[,LOGIN...]` | Extra GitHub logins, beyond your `gh auth` identity, whose claimed intentions the worker treats as its own (won't avoid). |
 | `--ignore-claims` | Don't avoid targets others have claimed on the intentions board (claim-respect is on by default). |
+| `--progress-strategy threshold` | How progress rounds find a report to write. Unset, the pinned TauCetiProgress's project-wide `due` check and default plan apply. `threshold` plans per roadmap on a timer of the worker's own. See [progress report strategy](#progress-report-strategy). |
+| `--progress-max-open N` | Under `--progress-strategy threshold`, plan no new report while `N` progress reports of this account are open in the roadmap repository or being written (default 2). |
+| `--progress-skip AREA[,AREA...]` | Roadmap areas progress rounds never report on, under either strategy. |
 | `--no-reactions` | Keep the claim on an author contest off GitHub. A reviewer marks the contesting reply with a 👀 while it re-reviews, so that no second worker starts the same re-review, and also records the claim in a file under `TAUCETI_GITHUB_SHARED_DIR`, which every worker sharing that directory honours whatever its own setting. With this flag the file is the whole claim: workers elsewhere do not see it and may review the contest a second time. Reactions left by other workers are still read and honoured. A 👀 this worker queued for retry before the flag was set is dropped rather than sent. On a Forgejo source the flag changes nothing: no reaction is posted and no local claim is written there, because the source's Git leases keep a second worker off the same review. |
 | `--auto-refresh` | Renew this worker's Claude access token when it expires, instead of reporting Claude unavailable until a human runs `claude` again. Off by default, and only safe when nothing else uses the same credential file — the refresh token is single-use, so the rotation logs out an interactive `claude`, a second refresher, or a copy of the credential elsewhere. Codex has its own opt-in, `TAUCETI_CODEX_AUTO_REFRESH`. See [quota and pacing](quota.md). |
-| `--ignore-quota` | Ignore soft pacing for an explicit `--agent codex\|claude\|agy`; unreadable usage and provider hard limits still stop the round. Kiro, OpenRouter and Pi do not use the subscription pacer. |
+| `--ignore-quota` | Ignore soft pacing for an explicit `--agent codex\|claude\|agy`; unreadable usage and provider hard limits still stop the round. Kiro, Grok, OpenRouter agents and Pi do not use the subscription pacer. |
 | `--quota-cmd CMD` | External pacer, run as `<cmd> <agent>`: first stdout token = model to run, empty output or nonzero exit = wait. |
 | `--pace T:B[,T:B...]` | Pacing curve as `time%:budget%` points (e.g. `0:10,50:70,90:90`): usage must remain below the interpolated budget; time 0/100 default to 0/100. Default is `60:40`; `0:0,100:100` gives the plain `used% < elapsed%` rule. |
 | `--pace-claude T:B[,T:B...]`, `--pace-codex T:B[,T:B...]`, `--pace-agy T:B[,T:B...]` | Pacing curve for that provider's session and weekly windows only, in the form `--pace` takes. A provider without one follows `--pace`. A provider's own curve, from its flag or its variable, applies whatever `--pace` says; an empty value returns the provider to `--pace`. |
@@ -495,6 +498,9 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_EXTRA_ROADMAP_PROMPT` | _(unset)_ | Operator guidance for roadmap rounds, for `--extra-roadmap-prompt`. |
 | `TAUCETI_ROADMAP_EXTRA_IDENTITIES` | _(unset)_ | Comma-separated extra GitHub logins whose claimed intentions count as the worker's own. |
 | `TAUCETI_RESPECT_CLAIMS` | `true` | Whether roadmap workers avoid others' claimed intentions; `false` is the same as `--ignore-claims`. |
+| `TAUCETI_PROGRESS_STRATEGY` | _(unset)_ | `threshold`, for `--progress-strategy`. |
+| `TAUCETI_PROGRESS_MAX_OPEN` | `2` | Progress reports of this account, open or being written, at which a `threshold` worker stops planning, for `--progress-max-open`. |
+| `TAUCETI_PROGRESS_SKIP` | _(unset)_ | Comma-separated roadmap areas never reported on, for `--progress-skip`. |
 | `TAUCETI_REACTIONS` | `1` | `0` is the same as `--no-reactions`. |
 | `TAUCETI_ROADMAP_REPORT_LABEL` | _(unset)_ | Label of the open library issue, on the round's own forge (GitHub or Forgejo), that collects [roadmap reports](roadmap-reports.md) from authoring rounds that open no PR. A short plain name (letters, digits, `.`, `_`, `:`, `-`; at most 50 characters); unset, empty or anything else, the prompt does not mention it and nothing is posted. |
 | `TAUCETI_FORGEJO_CLAIM_REPO` | per content repository | Testing override (`owner/name`) for where native Forgejo leases, review and branch, live; read by TauCetiTools, so the review engine follows it too. By default leases on TauCetiProject/TauCeti pull requests live in TauCetiProject/tauceti-claims on the same Forgejo, and other content repositories lease in themselves; naming the content repository keeps leases there. Leases elsewhere do not exclude each other, so production leaves it unset. A malformed value, or a lease repository that cannot be read, makes leases unavailable rather than moving them. |
@@ -527,13 +533,17 @@ Most variables are tuning knobs with sane defaults.
 | `LAKE_RESTORE_ARTIFACTS` | `1` | Copy artifact-store hits into the build directory for TauCeti's post-build audits. |
 | `TAUCETI_CLAUDE_CMD` | `claude` | The `claude` executable for host rounds; split as a shell word list, the usual flags appended. |
 | `TAUCETI_AGY_CMD` | `agy` | The `agy` executable for host rounds and usage queries; split as a shell word list, the usual flags appended. |
+| `TAUCETI_GROK_CMD` | `grok` | The `grok` executable for host authoring rounds; split as a shell word list, the usual flags appended. |
+| `TAUCETI_GROK_HOME` | login user's `~/.grok` | Grok Build CLI home to take the login from; otherwise `GROK_AUTH_PATH` or `GROK_HOME` locates it, as for `grok` itself. A leading `~` is expanded in all three. An isolated worker copies only its `auth.json`, once, into its own home; after signing in to another account, use a fresh `--worker-id`. An `auth.json` that is empty or holds only an API key is not a login. |
+| `TAUCETI_GROK_BILLING` | _(unset)_ | `api` makes Grok use `XAI_API_KEY` even when a `grok login` is present. Any other value is an error. Otherwise the key is ignored then, so that a subscription worker cannot bill it, and Grok's own `GROK_DISABLE_API_KEY_AUTH` is set, which also blocks an xAI key in `auth.json` or `config.toml`. A login that exists but cannot be read, or copied for an isolated worker, stops Grok rounds. Without a login the key is always used; if it is unset too, or `GROK_DISABLE_API_KEY_AUTH` or `GROK_FORCE_LOGIN_TEAM_ID` forbids it, rounds stop before claiming work. Grok rounds keep only these inherited `GROK_*` variables: the gateway URLs `GROK_CLI_CHAT_PROXY_BASE_URL`, `GROK_XAI_API_BASE_URL`, `GROK_MODELS_BASE_URL` and `GROK_MODELS_LIST_URL`, `GROK_EXTRA_CA_BUNDLE`, `GROK_OIDC_*`, `GROK_OAUTH2_*`, `GROK_FORCE_LOGIN_TEAM_ID` and `GROK_DISABLE_API_KEY_AUTH`. |
 | `TAUCETI_AGY_HOME` | login user's `$HOME` | Antigravity config/credential source home (preserves access across isolated worker homes; checked file-first for `.gemini/antigravity-cli/antigravity-oauth-token`). |
 | `TAUCETI_AGY_LINUX_BIN` | resolved `agy` binary | Override path to a Linux ELF `agy` binary mounted read-only into Bubble when the host CLI is not directly usable inside Linux containers. |
 | `TAUCETI_INHERIT_CLAUDE_CONFIG` | _(unset)_ | `1` gives an isolated worker your own `CLAUDE.md`, `settings.json`, and skills instead of its own. Off by default: a round should not depend on whose config dir it ran from, and personal instructions can contradict the task prompt. |
 | `TAUCETI_AUTHORING_CODEX_MODEL` / `TAUCETI_AUTHORING_CODEX_EFFORT` | `gpt-6.1-sol` (Luna fallback) / `high` | Codex authoring profile. An explicit model disables automatic fallback; unrelated host configuration remains available. |
-| `TAUCETI_AUTHORING_CLAUDE_MODEL` / `TAUCETI_AUTHORING_CLAUDE_EFFORT` | `claude-opus-5-5` / `high` | Claude authoring profile; the default is an exact model rather than the moving `opus` alias. |
-| `TAUCETI_CLAUDE_MODEL` | `claude-opus-5-5` | Claude review-model override. Host and Bubble reviews explicitly pass the same default model as authoring; authoring overrides remain independent. |
+| `TAUCETI_AUTHORING_CLAUDE_MODEL` / `TAUCETI_AUTHORING_CLAUDE_EFFORT` | `claude-opus-5-6` / `high` | Claude authoring profile; the default is an exact model rather than the moving `opus` alias. |
+| `TAUCETI_CLAUDE_MODEL` | `claude-opus-5-6` | Claude review-model override. Host and Bubble reviews explicitly pass the same default model as authoring; authoring overrides remain independent. |
 | `TAUCETI_AUTHORING_KIRO_MODEL` / `TAUCETI_AUTHORING_KIRO_EFFORT` | `gpt-5.6-sol` / `high` | Exact Kiro authoring profile. `claude-opus-5` selects Opus; Kiro Auto is never used. |
+| `TAUCETI_AUTHORING_GROK_MODEL` / `TAUCETI_AUTHORING_GROK_EFFORT` | `grok-4.7` / `high` | Grok Build authoring profile. |
 | `TAUCETI_REVIEW_CODEX_MODEL` | engine policy | Optional Codex review-model pin, independent of the authoring model. Unset preserves the review engine's own default and fallback. |
 | `TAUCETI_REVIEW_KIRO_MODEL` | `gpt-5.6-sol` | Exact Kiro review-model pin, independent of authoring. |
 | `TAUCETI_CODEX_MODEL` | _(deprecated)_ | Legacy fallback for the Codex authoring model only. Prefer `TAUCETI_AUTHORING_CODEX_MODEL`. |
@@ -555,6 +565,7 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_ROUND_LOCK_WAIT` | `120` | How long a loop's round waits for its worker's `round.lock` (seconds), held briefly by another worker removing this worker's leftover worktree or by a round still finishing after a loop restart. A round that still finds it held exits as a claim collision, without failure backoff. |
 | `TAUCETI_BACKOFF_BASE` / `TAUCETI_BACKOFF_MAX` | `30` / `900` | The escalating no-progress back-off (seconds). |
 | `TAUCETI_PROGRESS_GAP` | `28800` | Minimum gap between progress prose attempts (seconds; eight hours by default). Mechanical documentation retries do not spend this window. |
+| `TAUCETI_PROGRESS_POLL` | `3600` | Under `--progress-strategy threshold`, the longest wait between two plans when none found a roadmap to report on (seconds). |
 | `TAUCETI_GH_MIN_BUDGET` | `200` | GitHub requests (REST core and GraphQL) the loop requires before launching a round; below it on either bucket, the loop waits for the hourly reset. A loop dedicated to `overlap-scan` requires only REST core. |
 | `TAUCETI_OVERLAP_BATCH_COMMITS` | `160` | First-parent Mathlib commits examined per overlap-scan conversation; `--overlap-batch-commits` overrides it. Calibrated with Codex `gpt-6.1-sol` at high effort. |
 | `TAUCETI_OVERLAP_RECLAIM_DAYS` | `5` | Days a contributor's `awaiting-author` overlap fix PR may go without a push before overlap-fix reclaims its issue with a new PR crediting it; `0` disables. See [Mathlib overlap maintenance](mathlib-overlaps.md). |
@@ -564,6 +575,8 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_GITHUB_SHARED_DIR` | `state/github-shared` | Stable cross-worker cache, quota state, host gh wrapper and HTTP accounting directory. |
 | `TAUCETI_GITHUB_CACHE_BYPASS` | _(unset)_ | Set to `1` to bypass shared cached reads for diagnosis. |
 | `TAUCETI_META_TTL` | `120` | How long a cached scoreboard stays fresh (seconds). |
+| `TAUCETI_INCIDENTS_DIR` | _(unset)_ | Directory, shared by a fleet's workers, for [incident records](incidents.md): a `rebase`, `fix`, or `fix-ci` round that left nothing on GitHub writes the agent's final message there, and a spent attempt budget is noted once per head. Unset writes nothing. |
+| `TAUCETI_HOLD_DECLINED` | _(unset)_ | `1` keeps a stage off a pull request head that such a `declined` record names, until the head moves or the record is deleted. Needs `TAUCETI_INCIDENTS_DIR`. |
 | `CLAIM_REPO` | automatic | The repository holding this worker's cooperative claim leases. Without an override it is the shared namespace `TauCetiProject/tauceti-claims` once your account can push there, and your own fork until then. See [the claim namespace](#the-claim-namespace). |
 | `CLAIM_TTL` / `CLAIM_HEARTBEAT` | `1500` / `300` | Branch-claim lease TTL and heartbeat interval (seconds). |
 
@@ -601,6 +614,48 @@ cumulative receipt before resuming; cost-only reconciliation does not restore
 its cumulative accounting baseline.
 See [the complete budget design](api-budget-plan.md) for state paths, recovery,
 and estimated-cost semantics.
+
+### Progress report strategy
+
+By default a progress round starts when TauCetiProgress's `due` check says the project-wide cadence
+has elapsed, and its `plan` then takes the busiest roadmap.
+
+`--progress-strategy threshold` (`progress_strategy = "threshold"` in `workers.toml`) runs
+`plan --strategy threshold` instead, which decides per roadmap from its merged pull requests and
+the days since its last report. That strategy has no `due` check, so the survey asks nothing of
+GitHub and the round's own `plan` is the poll. A plan that chooses nothing records every roadmap's
+standing in `state/progress/table.json`, and the next plan waits for the time that table names,
+at least ten minutes and at most `TAUCETI_PROGRESS_POLL` seconds (new merges can make a roadmap
+qualify sooner than the table could know). The plan reads closed pull requests through the same
+host-wide label cache as the default plan.
+
+Before planning, a `threshold` round counts its GitHub account's reports: the open pull requests
+in the roadmap repository whose head branch starts with `progress/`, and the reports the account's
+other rounds are writing, which hold `progress-report/<roadmap>` claims naming the account (a round
+renews its claim while the report is written). A report that is open and still claimed counts once.
+At `--progress-max-open` (default 2) it plans nothing and looks again ten minutes later; the
+suppression reason names the reports. When either listing fails it also plans nothing.
+The worker does nothing to a report once it is open, so one the merge gate never lands holds its
+place until someone closes it.
+A report that was already written and is waiting to be published is published regardless, unless
+its round's claim may have run out while it was written: renewal can fail for a whole term (a
+claims outage), and other rounds then stop counting the report. Such a round counts again under
+the `progress` claim before it publishes, as it does before it writes if its claim ran out while
+it prepared. Without a place it writes nothing, and a report it has already written is kept and
+waits (the survey says it is waiting for a place under `progress_max_open`) until a later count
+finds it one. A published report clears the eight-hour attempt gap, which then spaces only failed attempts. The
+count and the plan run under the `progress` claim, and the chosen report is then written under its
+roadmap's claim, as under the default strategy, so workers that share a claim namespace take turns
+choosing and do not write the same report twice.
+
+`--progress-skip` passes `--skip-area` to `plan` under either strategy.
+
+These settings need a TauCetiProgress revision whose `plan` has the flags. The default
+`TAUCETI_PROGRESS_REF` has them; any other `TAUCETI_PROGRESS_REF`, or a fork named by
+`TAUCETI_PROGRESS_REPO`, must too. On a revision without
+them the first plan fails with a message naming the revision, and progress rounds stay suppressed
+with that reason until the pin changes, the settings are removed, or the named state file is
+deleted. With all three settings unset the progress phase runs exactly as before.
 
 ### Progress documentation deployment waits
 

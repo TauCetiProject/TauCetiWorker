@@ -129,16 +129,17 @@ try:
             "pi", cli_provider="custom", cli_model="deepseek-v4.1-flash", cli_effort="off"
         ),
     )
+    pi_name = "Pi (deepseek-v4.1-flash, effort=off)"
     for variant in ("0", "1"):
         with patch.dict(os.environ, {"TAUCETI_VERIFY_HELPER": variant}):
             pi_prompt = render("Topology", pi_options)
         check(
             f"roadmap template {variant} includes Pi model and thinking effort in the footer",
-            "🤖 Prepared with Pi (deepseek-v4.1-flash, thinking effort off)`" in pi_prompt,
+            f"🤖 Prepared with {pi_name}`" in pi_prompt,
         )
         check(
-            f"roadmap template {variant} uses the plain Pi name in commit attribution",
-            "Co-Authored-By: Pi <noreply@github.com>" in pi_prompt,
+            f"roadmap template {variant} uses the same Pi profile in commit attribution",
+            f"Co-Authored-By: {pi_name} <noreply@github.com>" in pi_prompt,
         )
 
     # ---- workers.toml: the field validates at the boundary and round-trips to the work argv -------

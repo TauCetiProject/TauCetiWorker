@@ -119,6 +119,23 @@ check(
     int(tc._parse_iso8601("2026-08-16T03:00:00Z")),
 )
 
+# --- review_ready_at: a self-tested head has no build status, so its last update stands in ----------
+UPDATED = "2026-08-16T01:00:00Z"
+
+
+def ready_at(*labels, **build):
+    row = pr_json(1, **build) if build else {"number": 1}
+    return tc.PRInfo.from_json({**row, "updatedAt": UPDATED, "labels": [{"name": n} for n in labels]}).review_ready_at
+
+
+check("self-tested, never built -> its last update", ready_at("self-tested"), int(tc._parse_iso8601(UPDATED)))
+check(
+    "self-tested and built -> the build status",
+    ready_at("self-tested", posted="2026-08-16T02:32:37Z"),
+    int(tc._parse_iso8601("2026-08-16T02:32:37Z")),
+)
+check("not self-tested, never built -> None", ready_at(), None)
+
 # --- off by default -------------------------------------------------------------------------------
 ages = {1: 1, 2: 5, 3: 600}
 check("both throttles off -> the queue is untouched", throttled([1, 2, 3], ages, Opts()), [1, 2, 3])

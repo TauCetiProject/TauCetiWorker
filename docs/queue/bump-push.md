@@ -38,9 +38,16 @@ repair of a bump PR. No fleet account gains write access.
   objects, as one pack of at most 256 MiB; the caller's objects reach the content clone only after
   every check has passed. At most two bump pushes are checked at once.
 - Tree, by mode and object ID: under `TauCeti/` only regular files may change; the pins
-  (`lake-manifest.json`, `lean-toolchain`, `lakefile.toml`, `lakefile.lean`) must stay as on
-  `expected`; every other path, `.github/` included, must equal `expected` or current main. A worker
-  can therefore merge main, but cannot introduce content of its own outside `TauCeti/`.
+  (`lake-manifest.json`, `lean-toolchain`) must stay as on `expected`; the Lake configuration
+  (`lakefile.toml`, `lakefile.lean`) must equal `expected` or the merge base of `tip` and current
+  main; every other path, `.github/` included, must equal `expected` or current main. A worker can
+  therefore merge main, but cannot introduce content of its own outside `TauCeti/`. The Lake
+  configuration is not a pin: the bump never changes it, and `bump-guard` and the config
+  attestation refuse a lakefile that differs from main or from the PR's merge base, so a bump
+  opened before main changed `lakefile.toml` must merge main and take main's lakefile
+  (https://github.com/TauCetiProject/TauCeti/pull/63449 could not, while the lakefiles were
+  pinned). Comparing with the merge base accepts a merge of a main that has since moved on, and
+  refuses main's lakefile copied without merging its history, which the attestation would reject.
 - The PR is read again right before the push, so a hold or close during the checks stops it. The
   push is `GitHubAdapter.fast_forward_leased`: descent and the live branch are checked again and
   the push carries the expected old value, so only the exact head the worker started from advances.

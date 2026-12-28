@@ -29,6 +29,7 @@ import time
 import traceback
 from pathlib import Path
 
+from .activity_attribution import archive_root
 from .agents import (
     BUBBLE_MIN_VERSION,
     BUBBLE_REPO,
@@ -46,6 +47,8 @@ from .agents import (
     bubble_supports_lake_cache_service,
     bubble_version_meets_minimum,
     ensure_fork_proxy_current,
+    grok_credential,
+    grok_process_env,
     installed_bubble_version,
     isolate_home,
     pi_executable,
@@ -60,6 +63,7 @@ from .claude_api import api_mode, configure_api
 from .cli_flags import add_doctor_flags, add_github_account_flag, add_source_flags
 from .config import (
     EXTRA_ROADMAP_PROMPT_MAX_CHARS,
+    PROGRESS_STRATEGIES,
     AdmissionUnavailable,
     AuthenticationWait,
     ClaimCollision,
@@ -77,12 +81,15 @@ from .config import (
     legacy_project,
     log,
     one_line,
+    progress_max_open,
+    progress_strategy,
     roadmap_only,
     roadmap_targets,
     sanitize_wid,
     security_audit_problem,
     set_log_file,
     validate_extra_roadmap_prompt,
+    validate_progress_strategy,
     warn_red,
 )
 from .constants import (
@@ -101,6 +108,7 @@ from .constants import (
     PI_TASKS,
     PI_THINKING_LEVELS,
     PR_TASKS,
+    PROGRESS_MAX_OPEN,
     TAUCETI,
     WORK_TASKS,
 )
@@ -172,7 +180,8 @@ the cascade (priority order; a round does the first that applies):
   rebase    bring our open PRs up to date with their base branch
   bump      adapt a red bump-mathlib PR (the worker never authors one)
   lint-repair  fix what TauCeti's daily full lint found on main, on its red lint-repair PR
-  progress  write a roadmap's STATUS.md / PROGRESS.md report (globally paced at 8h)
+  progress  write a roadmap's STATUS.md / PROGRESS.md report (globally paced at 8h, or per
+            roadmap with --progress-strategy threshold)
   fix-ci    fix red CI on one of our PRs
   fix       address review feedback on one of our PRs
   review    review an open PR (runs the tauceti-review engine)
@@ -210,6 +219,7 @@ environment (each flag overrides its matching variable; full reference linked be
   TAUCETI_WORKER_ID      pins the worker id (else `work` auto-assigns worker1, worker2, ...)
   TAUCETI_ROADMAP_ONLY   single roadmap area or umbrella (unset = a fresh random area each round; "" = the agent chooses)
   TAUCETI_ROADMAP_SKIP   comma-separated roadmap areas to exclude from selection
+  TAUCETI_PROGRESS_STRATEGY / _MAX_OPEN / _SKIP   defaults for the --progress-* flags
   TAUCETI_ALL_ROADMAPS=1 same as --all-roadmaps
   TAUCETI_EXTRA_ROADMAP_PROMPT   extra guidance for roadmap rounds; default for --extra-roadmap-prompt
   TAUCETI_ROADMAP_TARGETS        operator target list for roadmap rounds; default for --roadmap-targets
@@ -311,9 +321,10 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         default=None,
         help="which agent to run: auto (Codex preferred, Opus fallback), codex, claude, "
         "agy (Antigravity CLI, exact model, subscription-paced, explicit-only), "
-        "kiro (exact model, subscription credits), deepseek/minimax (pay-per-token "
-        "OpenRouter), or pi (host only, requires --only). Kiro/OpenRouter/Pi are unpaced; "
-        "agy/Kiro/OpenRouter/Pi are explicit-only "
+        "kiro (exact model, subscription credits), grok (Grok Build CLI, host authoring only), "
+        "deepseek/minimax (pay-per-token OpenRouter), or pi (host only, requires --only). "
+        "Kiro/Grok/OpenRouter/Pi are unpaced; "
+        "agy/Kiro/Grok/OpenRouter/Pi are explicit-only "
         "(default: $TAUCETI_AGENT or auto)",
     )
     p.add_argument(
@@ -404,6 +415,37 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         "--roadmap-skip OneParameterSemigroups. Excludes them from the auto-random pick and the "
         "all-areas case; --roadmap-only takes precedence if it names a skipped area. Overrides "
         "$TAUCETI_ROADMAP_SKIP for this run",
+    )
+    p.add_argument(
+        "--progress-strategy",
+        dest="progress_strategy",
+        default=None,
+        choices=PROGRESS_STRATEGIES,
+        help="for progress rounds, how a report is found. Unset: TauCetiProgress's project-wide `due` "
+        "check, then its default plan. `threshold`: no due check; the round runs `plan --strategy "
+        "threshold`, which takes a roadmap on its own merged PRs and days since its last report, and "
+        "waits for the time that plan names (at most $TAUCETI_PROGRESS_POLL seconds) when none "
+        "qualifies. Needs a TauCetiProgress revision that has the strategy, as the default "
+        "$TAUCETI_PROGRESS_REF does. "
+        "Overrides $TAUCETI_PROGRESS_STRATEGY for this run",
+    )
+    p.add_argument(
+        "--progress-max-open",
+        dest="progress_max_open",
+        type=positive_integer,
+        default=None,
+        metavar="N",
+        help="under --progress-strategy threshold, plan no new report while N progress reports of "
+        f"this account are open in the roadmap repository (default {PROGRESS_MAX_OPEN}). Overrides "
+        "$TAUCETI_PROGRESS_MAX_OPEN for this run",
+    )
+    p.add_argument(
+        "--progress-skip",
+        dest="progress_skip",
+        default=None,
+        metavar="AREA[,AREA...]",
+        help="for progress rounds, a comma-separated list of roadmap areas never to report on, passed "
+        "to `plan` as --skip-area under either strategy. Overrides $TAUCETI_PROGRESS_SKIP for this run",
     )
     p.add_argument(
         "--all-roadmaps",
@@ -874,8 +916,9 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument(
         "--review-data-dir",
         type=Path,
-        default=Path.home() / ".cache/tauceti-review/data/TauCetiData",
-        help="TauCetiData checkout containing canonical review-run records",
+        default=None,
+        help="TauCetiData checkout containing canonical review-run records "
+        "(default: the shared review-data clone the workers update)",
     )
     c.add_argument(
         "--limit",
@@ -1353,7 +1396,7 @@ def cmd_cost_model(args) -> int:
     pr_shares = tuple(value / sum(pr_weights) for value in pr_weights)
     main_shares = tuple(value / sum(main_weights) for value in main_weights)
     report = analyze_costs(args.logs_dir, args.state_dir, args.limit)
-    report["ai_reviews"] = analyze_review_archive(args.review_data_dir, args.state_dir)
+    report["ai_reviews"] = analyze_review_archive(args.review_data_dir or archive_root(), args.state_dir)
     report["ai_cost_model"] = measured_ai_model(report, report["ai_reviews"], args.changed_loc_per_pr)
     report["infrastructure"] = infrastructure_model(
         pr_builds=args.ci_builds_per_pr,
@@ -1648,6 +1691,22 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
         from .targets import load_targets
 
         load_targets(roadmap_targets())
+    for flag, variable in (
+        ("progress_strategy", "TAUCETI_PROGRESS_STRATEGY"),
+        ("progress_max_open", "TAUCETI_PROGRESS_MAX_OPEN"),
+        ("progress_skip", "TAUCETI_PROGRESS_SKIP"),
+    ):
+        if getattr(args, flag, None) is not None:
+            os.environ[variable] = str(getattr(args, flag))
+    try:
+        if progress_strategy() is not None:
+            validate_progress_strategy(progress_strategy())
+    except ValueError as e:
+        raise Die(f"--progress-strategy / $TAUCETI_PROGRESS_STRATEGY {e}") from None
+    try:
+        progress_max_open()
+    except ValueError as e:
+        raise Die(f"--progress-max-open / $TAUCETI_PROGRESS_MAX_OPEN {e}") from None
     if getattr(args, "roadmap_targets_fallback", None) is not None:
         os.environ["TAUCETI_ROADMAP_TARGETS_FALLBACK"] = "1" if args.roadmap_targets_fallback else "0"
     if getattr(args, "goal", None) is not None:
@@ -2068,6 +2127,7 @@ def cmd_host_doctor(args) -> int:
     rows.append(("pi", _have("pi"), "for --agent pi (host) or deepseek/minimax"))
     rows.append(("agy", _have("agy"), "for --agent agy"))
     rows.append(("kiro-cli", _have("kiro-cli"), "for --agent kiro"))
+    rows.append(("grok", _have("grok"), "for --agent grok"))
     rows.append(("tmux", _have("tmux"), "optional `tauceti workers tmux` log workspace"))
     codex_creds = codex_dir(cfg.home) / "auth.json"
     rows.append(("codex creds", _safe_exists(codex_creds), str(codex_creds)))
@@ -2127,6 +2187,11 @@ def cmd_host_doctor(args) -> int:
             "$KIRO_API_KEY" if (os.environ.get("KIRO_API_KEY") or "").strip() else str(kiro_db),
         )
     )
+    try:
+        grok_auth, grok_problem = grok_credential(os.environ), None
+    except Die as error:
+        grok_auth, grok_problem = None, str(error)
+    rows.append(("grok auth", not grok_problem, grok_problem or str(grok_auth or "$XAI_API_KEY")))
     if legacy_project():
         problem = _virtualenv_data_problem()
         rows.append(("data root", not problem, problem or str(legacy_data_root())))
@@ -2233,6 +2298,15 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
     # Rounds that may push to the contributor's fork (everything except review, which only reads/comments).
     # The fork-PR preflight below is scoped to these so a `--only review` worker is never blocked by it.
     uses_fork = any(_bubble(s, opts) for s in WORK_TASKS if s not in ("review", "overlap-scan") and want(opts.only, s))
+    if opts.work_model == "grok" and not opts.dry_run:
+        if uses_bubble:
+            raise Die("preflight: --agent grok currently supports host mode only; drop --bubble to run on the host.")
+        if reviews():
+            raise Die(
+                "preflight: --agent grok currently supports authoring tasks only (use --skip review or "
+                "--only fix,fix-ci,rebase,roadmap,...); native Grok review support awaits TauCetiReview#213."
+            )
+        grok_process_env()  # Die now, before any claim, without a credential the round can use
     if uses_bubble and opts.work_model == "agy" and not opts.dry_run:
         if not bubble_supports_allow_domain():
             raise Die(

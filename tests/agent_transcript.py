@@ -566,7 +566,7 @@ event(pi, {"type": "turn_start"})
 check("Pi shows authentication errors", "401 Unauthorized" in event(pi, pi_error("401 Unauthorized")))
 event(pi, {"type": "agent_end"})
 check("Pi waits for settlement or EOF", not pi.terminal_failure_final)
-pi.finish()
+pi.finish(0)
 check(
     "Pi older stream retains terminal error at EOF, without fabricating token counts",
     pi.terminal_failure_final and not pi.saw_work and pi.usage == {},
@@ -598,7 +598,7 @@ event(pi, {"type": "agent_settled", "aborted": True})
 check("Pi handles abort at settlement", pi.terminal_failure_final and pi.terminal_failure_text == "Pi run aborted")
 pi = tc.AgentTranscriptRenderer("pi")
 event(pi, pi_error(None, stop="aborted"))
-pi.finish()
+pi.finish(0)
 check("Pi handles an older assistant abort with no error message", pi.terminal_failure_final and not pi.saw_work)
 
 print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} failure(s)")
