@@ -4176,7 +4176,7 @@ def _do_progress_inner(w, opts, claim=None) -> int | None:
     )
     w.counters.write("progress-mechanical-retry-at", 0)
     w.counters.write("progress-attempt-ts", int(time.time()))
-    rc = run_agent_host(writing, prompt, opts.work_model, w.cfg.logdir, quota_cfg=w.cfg)
+    rc = run_agent_host(writing, prompt, _effective_authoring_profile(opts), w.cfg.logdir, quota_cfg=w.cfg)
     if rc != 0:
         from .claude_api import blocked_failure
 
