@@ -620,11 +620,11 @@ def _has_grok_login(auth: Path) -> bool:
     """Whether ``auth`` holds a login. An empty file holds none, nor does one with only the plain API
     key that Grok can store there. Raises OSError for a file that cannot be read."""
     try:
-        return bool(set(json.loads(auth.read_text(encoding="utf-8").strip() or "{}")) - {"xai::api_key"})
+        return bool(json.loads(auth.read_text(encoding="utf-8").strip() or "{}").keys() - {"xai::api_key"})
     except (FileNotFoundError, NotADirectoryError):
         return False
-    except (ValueError, TypeError):
-        raise OSError(errno.EINVAL, "it is not valid JSON") from None
+    except (ValueError, AttributeError):
+        raise OSError(errno.EINVAL, "it is not a JSON object") from None
 
 
 def grok_credential(env: Mapping[str, str]) -> Path | None:

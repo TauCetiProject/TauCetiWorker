@@ -113,7 +113,11 @@ with patch.dict(
         check("TAUCETI_GROK_CMD overrides executable", custom_argv[:3], ["/custom/bin/grok", "--debug", "-p"])
 
 # 3. Host binary preflight helper and unpaced loop selection
-check("_host_agent_binary for grok fix", work_units._host_agent_binary("fix", "grok"), "grok")
+with (
+    tempfile.TemporaryDirectory() as td,
+    patch.dict(os.environ, {"HOME": td, "TAUCETI_GROK_HOME": td, "XAI_API_KEY": "xai-key"}),
+):
+    check("_host_agent_binary for grok fix", work_units._host_agent_binary("fix", "grok"), "grok")
 check("_host_agent_binary for grok review", work_units._host_agent_binary("review", "grok"), "grok")
 check(
     "grok is unpaced in resolve_work_model",
@@ -242,7 +246,14 @@ SESSION, ONLY_KEY = '{"https://auth.x.ai::client": {"key": "s"}}', '{"xai::api_k
 KEY = {"XAI_API_KEY": "xai-key"}
 with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HOME": td}):
     home = Path(td)
-    for name, text in (("login", SESSION), ("empty", ""), ("cleared", "{}"), ("only-key", ONLY_KEY), ("torn", '{"a')):
+    for name, text in (
+        ("login", SESSION),
+        ("empty", ""),
+        ("cleared", "{}"),
+        ("only-key", ONLY_KEY),
+        ("torn", '{"a'),
+        ("list", '["x"]'),
+    ):
         (home / name).mkdir()
         (home / name / "auth.json").write_text(text)
     for label, env, want in (
@@ -257,7 +268,8 @@ with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HOME": td}):
         ("an empty login file", {**KEY, "GROK_HOME": "~/empty"}, "key"),
         ("a cleared login file", {**KEY, "GROK_HOME": "~/cleared"}, "key"),
         ("only an API key in the login file", {**KEY, "GROK_HOME": "~/only-key"}, "key"),
-        ("a torn login file", {**KEY, "GROK_HOME": "~/torn"}, "not valid JSON"),
+        ("a torn login file", {**KEY, "GROK_HOME": "~/torn"}, "not a JSON object"),
+        ("a login file with a list", {**KEY, "GROK_HOME": "~/list"}, "not a JSON object"),
         ("no login and no key", {}, "no Grok login"),
         ("no login and a blank key", {"XAI_API_KEY": " "}, "no Grok login"),
         ("only the legacy key name", {"GROK_CODE_XAI_API_KEY": "xai-key"}, "do not read $GROK_CODE_XAI_API_KEY"),
@@ -365,7 +377,7 @@ with tempfile.TemporaryDirectory() as td:
         return 0
 
     long_prompt = "x" * (tc.PROMPT_ARGV_LIMIT + 100)
-    os.environ["XAI_API_KEY"] = "xai-key"  # for the launches below
+    os.environ.update(TAUCETI_GROK_HOME=td, XAI_API_KEY="xai-key")  # for the launches below
     with patch.object(agents, "run_agent_proc", side_effect=fake_run_agent_proc):
         rc = agents.run_agent_host(root, long_prompt, "grok", logdir, cache_note=False, host_caches=False)
     check("oversized grok prompt exits 0", rc, 0)
