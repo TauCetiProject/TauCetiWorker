@@ -86,6 +86,12 @@ REVISION = re.compile(r"[0-9a-f]{40}")
 KEY = re.compile(r"[0-9a-f]{64}")
 # Environment that selects a different compiler or compiler options for Mathlib's modules.
 BUILD_ENVIRONMENT = ("LAKE_OVERRIDE_LEAN", "LEAN", "LEAN_SYSROOT", "LEAN_GITHASH", "LEAN_CC", "LEAN_AR")
+# ``options.LEAN`` when LEAN is this install's own compiler wrapper (scripts/tauceti-lean, which the
+# CLI sets): it waits for memory, then execs the toolchain's own Lean, which the key names through
+# ``abi`` and ``toolchain_init``. Its path changes with every install (a fleet runtime per worker
+# commit), so it enters the key as this marker, never as its path. Not a hex digest, so no hashed
+# LEAN equals it.
+LEAN_WRAPPER = "tauceti-lean wrapper"
 
 
 def disk_reserve(usage):
@@ -803,7 +809,9 @@ def _evict_version(P, pool, revision, env):
     report(pool, env, mode="evicting", rev=revision, reason="Mathlib version cap")
     for entry in _entries(P):
         if _entry_revision(entry) == revision:
-            _retire(P, entry.name, entry)
+            # Collection may have removed it since (it holds ``gc``, not ``versions``).
+            with contextlib.suppress(FileNotFoundError):
+                _retire(P, entry.name, entry)
     source = source_dir(P, revision)
     if source.exists() or source.is_symlink():
         _retire(P, "source-" + revision, source)
@@ -1078,6 +1086,12 @@ def attached(cwd):
 # -- Builds ---------------------------------------------------------------------------------------
 
 
+def _option(name, value):
+    if name == "LEAN" and Path(value) == HERE / "scripts/tauceti-lean":
+        return LEAN_WRAPPER
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
 def signature(cwd, env, closure):
     """The build key: only what changes the closure's build outputs.
 
@@ -1115,7 +1129,7 @@ def signature(cwd, env, closure):
         closure={name: package["rev"] for name, package in sorted(closure.items())},
         abi=lean.stdout.strip(),
         toolchain_init=hashlib.sha256((library / "Init.olean").read_bytes()).hexdigest(),
-        options={name: hashlib.sha256(env[name].encode()).hexdigest() for name in BUILD_ENVIRONMENT if env.get(name)},
+        options={name: _option(name, env[name]) for name in BUILD_ENVIRONMENT if env.get(name)},
         architecture=platform.machine(),
         system=platform.system(),
     )
@@ -1461,6 +1475,39 @@ def _collect_legacy(pool, dry_run=False):
     return removed
 
 
+def _without_lean(spec):
+    options = {name: value for name, value in spec["options"].items() if name != "LEAN"}
+    return json.dumps({**spec, "options": options}, sort_keys=True)
+
+
+def _superseded(entries):
+    """Entries a published wrapper-keyed entry replaces: same spec but for ``options.LEAN``.
+
+    Before the key named the bundled wrapper by ``LEAN_WRAPPER``, it hashed the wrapper's path,
+    and every worker release published its own copy of one build (nine of 8.1 GB on chungus2,
+    23 Dec). Old receipts hold only the path's digest, so any other LEAN counts: a build by
+    another compiler with an identical toolchain identity costs one extraction when next used.
+    The wrapper-keyed entry and entries without LEAN are never superseded, so a worker still on
+    an older release cannot get the current entry evicted."""
+    specs = {}
+    for entry in entries:
+        ready = read_json(entry / "ready.json")
+        spec = ready.get("spec")
+        if isinstance(spec, dict) and isinstance(spec.get("options"), dict):
+            published = ready.get("key") == entry.name and bool(ready.get("inventory")) and (entry / "build").is_dir()
+            specs[entry] = (spec, published)
+    current = {
+        _without_lean(spec)
+        for spec, published in specs.values()
+        if published and spec["options"].get("LEAN") == LEAN_WRAPPER
+    }
+    return {
+        entry
+        for entry, (spec, _) in specs.items()
+        if spec["options"].get("LEAN") not in (None, LEAN_WRAPPER) and _without_lean(spec) in current
+    }
+
+
 def collect(pool, *, protect=(), now=None, max_age=7 * 86400, dry_run=False, held=()):
     """Paths removed: legacy-layout data, trash, dead staging, and unused builds and sources."""
     pool = Path(pool)
@@ -1517,11 +1564,13 @@ def _collect(P, *, protect=(), now=None, max_age=7 * 86400, dry_run=False, held=
             pass
     entries = P / "entries"
     candidates = sorted(_entries(P), key=_age) if entries.is_dir() else []
-    for entry in candidates:
+    # A superseded entry goes whatever its age: only a round still leasing it keeps it.
+    superseded = _superseded(candidates)
+    for entry in sorted(candidates, key=lambda entry: entry not in superseded):
         if entry.name in protect:
             continue
         usage = shutil.disk_usage(P)
-        if now - _age(entry) < max_age and usage.free >= disk_reserve(usage):
+        if entry not in superseded and now - _age(entry) < max_age and usage.free >= disk_reserve(usage):
             continue
         try:
             with key_lock(P, entry.name, nonblocking=True, readonly=dry_run):
@@ -1662,6 +1711,8 @@ def publish(P, key, spec, graph, closure, env, logdir, fetch):
             os.fsync(fd)
         finally:
             os.close(fd)
+    # Now published, the entry supersedes unleased copies of its build (``_superseded``).
+    collect(pool, protect=(key,), held=(key,))
     return entry, False
 
 

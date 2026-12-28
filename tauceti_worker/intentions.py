@@ -15,6 +15,8 @@ import json
 import re
 from dataclasses import dataclass
 
+from tauceti_tools.roadmap_labels import area_label
+
 from .config import Die, log, one_line, roadmap_extra_identities, roadmap_subareas
 from .constants import ROADMAP
 from .github import GitHub, GitHubError, me
@@ -100,12 +102,13 @@ def area_text(issue: dict) -> str:
 
 def in_area(issue: dict, names: set[str]) -> bool:
     """Whether `issue` belongs to the area whose directory names (the area and its sub-roadmaps) are
-    `names`: a `roadmap/<name>` label, or one of `names` as a word of area_text.
+    `names`: a `roadmap/<name>` label (shortened for a long name, as the labeller does), or one of
+    `names` as a word of area_text.
 
     Labels alone do not suffice: the issue form cannot turn its area dropdown into a label, and
     `gh issue list --label` on a label nobody applied returns no issues rather than an error."""
     labels = _label_names(issue)
-    if any(f"roadmap/{n.lower()}" in labels for n in names):
+    if any(area_label(n).lower() in labels for n in names):
         return True
     return not names.isdisjoint(_WORD_RE.findall(area_text(issue)))
 

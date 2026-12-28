@@ -12,6 +12,7 @@ import contextlib
 import contextvars
 import fcntl
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -85,6 +86,36 @@ def _flock(path, *, deadline, shared=False):
                 if deadline is None or time.monotonic() >= deadline:
                     raise
                 time.sleep(0.2)
+        yield
+
+
+FETCH_TURN_SECONDS = 30 * 60  # longer than the largest fetch seen (155k archives, 13 min)
+SHARED_DOWNLOADS = "shared-archives.json"  # in a download directory: archives other rounds may seed
+
+
+@contextlib.contextmanager
+def fetch_turn(pool, *, seconds=None):
+    """Hold the host's one TauCeti fetch turn, waiting for a round that holds it.
+
+    Two rounds fetching at once each download every archive neither has seeded into its own
+    download directory: on 23 Dec 2026 two rounds released together fetched 78,909 identical
+    archives side by side. Taking turns, the later round seeds from the earlier one's download
+    directory and the maps it published, and Lake downloads only what is still missing. The turn
+    covers seeding through publication of the revision maps, not expansion, which entry locks
+    already share. A dead holder's turn ends with its process; a holder still fetching after
+    `FETCH_TURN_SECONDS` is passed by, and the waiter fetches beside it as it would without turns.
+    """
+    path = lock_path(pool, "fetch-turn")
+    seconds = FETCH_TURN_SECONDS if seconds is None else seconds
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(_flock(path, deadline=None))
+        except BlockingIOError:
+            log("expanded cache: another round is fetching TauCeti archives; waiting to reuse its download")
+            try:
+                stack.enter_context(_flock(path, deadline=time.monotonic() + seconds))
+            except BlockingIOError:
+                log(f"expanded cache: that fetch still runs after {seconds:.0f}s; fetching beside it")
         yield
 
 
@@ -194,7 +225,46 @@ def lean_prefix(cwd, env):
     )
 
 
-def native(cwd, env, pool):
+PRESSURE_MARKER = ".tauceti-lean.json"
+
+
+def unwrapped_lean(binary):
+    """The toolchain's own `lean` behind any lean-pressure wrapper (scripts/tauceti-lean).
+
+    A worker's `lean --print-prefix` names its wrapper overlay: `bin/lean` there is the wrapper,
+    which waits for host memory before starting Lean, and the overlay's marker file names the
+    compiler it wraps. Same detection as the wrapper's own `unwrapped`.
+    """
+    binary = Path(binary).resolve()
+    seen = set()
+    while True:
+        try:
+            with binary.open("rb") as stream:
+                header = stream.read(4096)
+        except OSError:
+            return binary
+        if not (header.startswith(b"#!") and b'MARKER = "' + PRESSURE_MARKER.encode() + b'"' in header):
+            return binary
+        if binary in seen:
+            raise OSError(f"lean-pressure wrapper cycle: {binary}")
+        seen.add(binary)
+        marker = binary.parent.parent / PRESSURE_MARKER
+        try:
+            binary = Path(json.loads(marker.read_text())["lean"]).resolve()
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise OSError(f"lean-pressure wrapper {binary} names no compiler: {error}") from error
+
+
+# Long enough for another round's helper build (lean -c with its retries, then leanc) to finish.
+HELPER_WAIT_SECONDS = 300
+
+
+def native(cwd, env, pool, *, deadline=None):
+    """This toolchain's shared-cache hash helper, built once and kept in the pool.
+
+    With a monotonic `deadline`, wait (until then) for another round building the same helper,
+    instead of failing at once; expansion waits, the canonical store does not.
+    """
     clean = dict(env, LEAN_PATH="")
     clean.pop("LEAN_SYSROOT", None)
     prefix = lean_prefix(cwd, clean)
@@ -213,9 +283,21 @@ def native(cwd, env, pool):
     failed = target.with_suffix(".failed.json")
     if read_json(failed).get("until", 0) > time.time():
         raise OSError("shared-cache helper unavailable for this toolchain (retried hourly)")
-    with locked(pool, "helper-" + key):
+    # The toolchain's own `lean`, not the lean-pressure wrapper: this compile takes about a second
+    # and 430 MB, while the wrapper waits as long as host memory use is above its limit for a 9 GB
+    # TauCeti file, and timed out every round's helper build on a host busy with CI VMs. A watchdog
+    # toolchain (TauCetiTools perf) keeps the compiler it wraps at `bin/lean-real`. Resolved before
+    # the failure marker can be written: a damaged overlay is not a broken toolchain.
+    launcher = prefix / "bin/lean-real"
+    compiler = unwrapped_lean(launcher if launcher.exists() else prefix / "bin/lean")
+    arguments = ["-c", "Main.c", "Main.lean"]
+    if clean.get("TAUCETI_LEAN_SERIAL_ELAB") == "1":
+        arguments.insert(0, "-DElab.async=false")  # as the wrapper's `compiler_arguments` would
+    with locked(pool, "helper-" + key, deadline=deadline):
         if target.is_file():
             return target
+        if read_json(failed).get("until", 0) > time.time():
+            raise OSError("shared-cache helper unavailable for this toolchain (retried hourly)")
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
             with (
@@ -229,7 +311,7 @@ def native(cwd, env, pool):
                 # It is one process that writes `Main.c` by rename, so `run_tool` may retry it.
                 run_tool(
                     subprocess.run,
-                    [str(prefix / "bin/lean"), "-c", "Main.c", "Main.lean"],
+                    [str(compiler), *arguments],
                     cwd=work,
                     env=clean,
                     check=True,
@@ -678,6 +760,15 @@ def _expand(
                 raise Unavailable("expansion entries still locked at the preparation deadline") from None
             if not missing and not unusable:
                 continue
+            if program is None:
+                # Before the exclusive entry locks, which every other round needing these entries
+                # waits on with no deadline: a slow or failing helper build then holds up only
+                # this round. After the first build it is a cached file lookup. Another round
+                # building the same helper is waited for, but not for ever.
+                try:
+                    program = native(cwd, env, pool, deadline=min(deadline, time.monotonic() + HELPER_WAIT_SECONDS))
+                except BlockingIOError:
+                    raise Unavailable("hash helper still being built by another round") from None
             try:
                 # Another publisher is useful work: wait for it, then hydrate its entry.
                 keys = [archive[:-5] for _, archive, *_ in missing + unusable]
@@ -711,8 +802,6 @@ def _expand(
                 missing.append((input_hash, archive, entry))
             if not missing:
                 continue
-            if program is None:
-                program = native(cwd, env, pool)
             staging = pool / "staging"
             staging.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=staging, prefix="expand-") as tmp:
@@ -1354,18 +1443,39 @@ def preparation(cwd, env, *, refetch=None, report=None):
         except OSError as error:
             raise Unavailable(f"expanded cache download lock unavailable: {error}") from error
         download = Path(tmp)
+        turn = leases.enter_context(contextlib.ExitStack())
+        with measured(report, "fetch_turn"):
+            try:
+                turn.enter_context(fetch_turn(pool))
+            except OSError as error:
+                raise Unavailable(f"expanded cache fetch turn unavailable: {error}") from error
         # Pool contains only previously verified CI artifacts; private .ltars are also
-        # candidates, but the native verifier checks their hash before publication.
+        # candidates, but the native verifier checks their hash before publication. Other rounds'
+        # downloads are candidates only as they list them (`SHARED_DOWNLOADS`): Lake's verified
+        # downloads and pool seeds, never a private archive no check has passed.
         seeded = set()
+        unverified = set()  # seeded from this worker's private store: not shared with other rounds
         seed_started = clock()
         try:
             wanted = named_archives(pool, cwd, env)
             report["seed_selection"] = "all" if wanted is None else "named"
+            shared = {}
+            for other in sorted(staging.glob("prepare-*")):
+                if other.name == download.name or "." in other.name:
+                    continue  # this round's own, or a tree retention is deleting
+                listed = read_json(other / SHARED_DOWNLOADS).get("archives")
+                for name in listed if isinstance(listed, list) else ():
+                    if isinstance(name, str) and ARTIFACT.fullmatch(name) and name.endswith(".ltar"):
+                        shared.setdefault(name, other / "artifacts" / name)
             sources = (pool / "archives", private / "artifacts")
             candidates = (
-                (path for source in sources for path in source.glob("*.ltar"))
+                itertools.chain((path for source in sources for path in source.glob("*.ltar")), shared.values())
                 if wanted is None
-                else (source / name for name in sorted(wanted) for source in sources)
+                else (
+                    path
+                    for name in sorted(wanted)
+                    for path in (*(source / name for source in sources), *([shared[name]] if name in shared else ()))
+                )
             )
             for path in candidates:
                 if path.name in seeded:
@@ -1374,6 +1484,8 @@ def preparation(cwd, env, *, refetch=None, report=None):
                     if ARTIFACT.fullmatch(path.name) and not path.is_symlink():
                         link(path, download / "artifacts" / path.name)
                         seeded.add(path.name)
+                        if path.parent == private / "artifacts":
+                            unverified.add(path.name)
                 except FileNotFoundError:
                     continue  # Pool GC won the race, or this source lacks it; Lake can fetch it.
             # Reuse only the host-owned immutable revision maps, never agent-created metadata.
@@ -1434,6 +1546,15 @@ def preparation(cwd, env, *, refetch=None, report=None):
                     revisions = sorted((pool / "revisions/TauCeti").glob("*.jsonl"), key=revision_mtime, reverse=True)
                     for old in revisions[64:]:
                         old.unlink(missing_ok=True)  # Revision maps: metadata, not build outputs.
+            # The next round can now seed from this download and the maps just published.
+            with contextlib.suppress(OSError):
+                listed = [
+                    path.name
+                    for path in (download / "artifacts").glob("*.ltar")
+                    if path.name not in unverified and not path.is_symlink()
+                ]
+                atomic_json(download / SHARED_DOWNLOADS, dict(archives=sorted(listed)))
+            turn.close()
             if ready and env.get("LAKE_ARTIFACT_CACHE", "1").lower() not in ("0", "false", "off"):
                 try:
                     try:
@@ -1517,6 +1638,10 @@ def finish(pool, private, report, started, env, warm_env):
         atomic_json(pool / "status" / (status_key + ".json"), report)
     env.update({key: value for key, value in warm_env.items() if key.startswith("TAUCETI_PR_CACHE_")})
     log(f"expanded cache: {report['hits']} reused, {report['expanded']} expanded; {report['seconds']:.1f}s preparation")
+    if report.get("expanded"):
+        from .cache_storage import keep_floor
+
+        keep_floor(pool, prune=False)  # preparation must not wait: only ask the collector
 
 
 def same_filesystem(*paths):

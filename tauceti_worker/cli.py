@@ -29,6 +29,7 @@ import time
 import traceback
 from pathlib import Path
 
+from .activity_attribution import archive_root
 from .agents import (
     BUBBLE_MIN_VERSION,
     BUBBLE_REPO,
@@ -45,6 +46,8 @@ from .agents import (
     bubble_supports_lake_cache_service,
     bubble_version_meets_minimum,
     ensure_fork_proxy_current,
+    grok_credential,
+    grok_process_env,
     installed_bubble_version,
     isolate_home,
     resolve_authoring_profile,
@@ -312,8 +315,9 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         default=None,
         help="which agent to run: auto (Codex preferred, Opus fallback), codex, claude, "
         "agy (Antigravity CLI, exact model, subscription-paced, explicit-only), "
-        "kiro (exact model, subscription credits), or deepseek/minimax (pay-per-token "
-        "OpenRouter). Kiro/OpenRouter are unpaced; agy/Kiro/OpenRouter are explicit-only "
+        "kiro (exact model, subscription credits), grok (Grok Build CLI, host authoring only), or "
+        "deepseek/minimax (pay-per-token OpenRouter). Kiro/Grok/OpenRouter are unpaced; "
+        "agy/Kiro/Grok/OpenRouter are explicit-only "
         "(default: $TAUCETI_AGENT or auto)",
     )
     p.add_argument(
@@ -876,8 +880,9 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument(
         "--review-data-dir",
         type=Path,
-        default=Path.home() / ".cache/tauceti-review/data/TauCetiData",
-        help="TauCetiData checkout containing canonical review-run records",
+        default=None,
+        help="TauCetiData checkout containing canonical review-run records "
+        "(default: the shared review-data clone the workers update)",
     )
     c.add_argument(
         "--limit",
@@ -1353,7 +1358,7 @@ def cmd_cost_model(args) -> int:
     pr_shares = tuple(value / sum(pr_weights) for value in pr_weights)
     main_shares = tuple(value / sum(main_weights) for value in main_weights)
     report = analyze_costs(args.logs_dir, args.state_dir, args.limit)
-    report["ai_reviews"] = analyze_review_archive(args.review_data_dir, args.state_dir)
+    report["ai_reviews"] = analyze_review_archive(args.review_data_dir or archive_root(), args.state_dir)
     report["ai_cost_model"] = measured_ai_model(report, report["ai_reviews"], args.changed_loc_per_pr)
     report["infrastructure"] = infrastructure_model(
         pr_builds=args.ci_builds_per_pr,
@@ -2080,6 +2085,7 @@ def cmd_host_doctor(args) -> int:
     rows.append(("pi", _have("pi"), "for --agent deepseek/minimax"))
     rows.append(("agy", _have("agy"), "for --agent agy"))
     rows.append(("kiro-cli", _have("kiro-cli"), "for --agent kiro"))
+    rows.append(("grok", _have("grok"), "for --agent grok"))
     rows.append(("tmux", _have("tmux"), "optional `tauceti workers tmux` log workspace"))
     codex_creds = codex_dir(cfg.home) / "auth.json"
     rows.append(("codex creds", _safe_exists(codex_creds), str(codex_creds)))
@@ -2139,6 +2145,11 @@ def cmd_host_doctor(args) -> int:
             "$KIRO_API_KEY" if (os.environ.get("KIRO_API_KEY") or "").strip() else str(kiro_db),
         )
     )
+    try:
+        grok_auth, grok_problem = grok_credential(os.environ), None
+    except Die as error:
+        grok_auth, grok_problem = None, str(error)
+    rows.append(("grok auth", not grok_problem, grok_problem or str(grok_auth or "$XAI_API_KEY")))
     if legacy_project():
         problem = _virtualenv_data_problem()
         rows.append(("data root", not problem, problem or str(legacy_data_root())))
@@ -2243,6 +2254,15 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
     # Rounds that may push to the contributor's fork (everything except review, which only reads/comments).
     # The fork-PR preflight below is scoped to these so a `--only review` worker is never blocked by it.
     uses_fork = any(_bubble(s, opts) for s in WORK_TASKS if s not in ("review", "overlap-scan") and want(opts.only, s))
+    if opts.work_model == "grok" and not opts.dry_run:
+        if uses_bubble:
+            raise Die("preflight: --agent grok currently supports host mode only; drop --bubble to run on the host.")
+        if reviews():
+            raise Die(
+                "preflight: --agent grok currently supports authoring tasks only (use --skip review or "
+                "--only fix,fix-ci,rebase,roadmap,...); native Grok review support awaits TauCetiReview#213."
+            )
+        grok_process_env()  # Die now, before any claim, without a credential the round can use
     if uses_bubble and opts.work_model == "agy" and not opts.dry_run:
         if not bubble_supports_allow_domain():
             raise Die(

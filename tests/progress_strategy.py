@@ -173,7 +173,7 @@ class ProgressStrategyTests(unittest.TestCase):
             stack.enter_context(patch.object(wu, "progress_argv", side_effect=lambda _state, *args: ["tool", *args]))
             stack.enter_context(patch.object(wu.subprocess, "run", side_effect=execute))
             stack.enter_context(patch.object(wu, "run_agent_host", side_effect=writer))
-            opts = SimpleNamespace(agent_name="fixture", work_model="fixture")
+            opts = SimpleNamespace(agent_name="fixture", work_model="claude")
             if claimed:
                 return wu.do_progress(worker or self.worker, None, None, opts, None)
             return wu._do_progress_inner(worker or self.worker, opts)
