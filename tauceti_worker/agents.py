@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import fcntl
 import functools
 import json
@@ -597,68 +598,102 @@ GROK_INHERITED = (
 )
 
 
+def _grok_path(env: Mapping[str, str], name: str) -> Path | None:
+    """The path in ``name``, or None when it is blank. `~` is expanded: no shell does it for `workers.toml`."""
+    value = (env.get(name) or "").strip()
+    return Path(os.path.expanduser(value)).absolute() if value else None
+
+
 def _grok_home(env: Mapping[str, str]) -> Path:
-    home = (env.get("TAUCETI_GROK_HOME") or "").strip() or env.get("GROK_HOME")
-    return Path(home or Path(env.get("HOME") or os.path.expanduser("~")) / ".grok").absolute()
+    default = Path(env.get("HOME") or os.path.expanduser("~")) / ".grok"
+    return _grok_path(env, "TAUCETI_GROK_HOME") or _grok_path(env, "GROK_HOME") or default.absolute()
 
 
 def grok_auth_file(env: Mapping[str, str]) -> Path:
     """The login file for Grok: ``TAUCETI_GROK_HOME``'s (the worker's own copy once isolate_home has run),
     else the one the operator's own `grok` reads, where ``GROK_AUTH_PATH`` outranks ``GROK_HOME``."""
-    override = env.get("GROK_AUTH_PATH")
-    if override and not (env.get("TAUCETI_GROK_HOME") or "").strip():
-        return Path(override).absolute()
-    return _grok_home(env) / "auth.json"
+    override = None if _grok_path(env, "TAUCETI_GROK_HOME") else _grok_path(env, "GROK_AUTH_PATH")
+    return override or _grok_home(env) / "auth.json"
 
 
-def grok_login_problem(env: Mapping[str, str], auth: Path) -> str | None:
-    """Why the Grok login ``auth`` exists but cannot be used, or None: also when there is no login, or
-    API billing was asked for. A round must not fall back to ``XAI_API_KEY`` then: nobody chose to pay."""
-    if env.get("TAUCETI_GROK_BILLING") == "api":
-        return None
-    problem = env.get("TAUCETI_GROK_LOGIN_ERROR")  # isolate_home could not copy the operator's login
-    if not problem:
+def _has_grok_login(auth: Path) -> bool:
+    """Whether ``auth`` holds a login. An empty file holds none, nor does one with only the plain API
+    key that Grok can store there. Raises OSError for a file that cannot be read."""
+    try:
+        return bool(set(json.loads(auth.read_text(encoding="utf-8").strip() or "{}")) - {"xai::api_key"})
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (ValueError, TypeError):
+        raise OSError(errno.EINVAL, "it is not valid JSON") from None
+
+
+def grok_credential(env: Mapping[str, str]) -> Path | None:
+    """The login file a Grok round uses, or None for ``XAI_API_KEY``: without a login, or when API billing
+    was asked for.
+
+    Raises Die when neither can be used. That includes a login that exists but is unusable: the key must
+    not replace it, because nobody chose to pay.
+    """
+    billing = (env.get("TAUCETI_GROK_BILLING") or "").strip()
+    if billing not in ("", "api"):
+        raise Die("TAUCETI_GROK_BILLING must be `api`, or unset to use the `grok login`.")
+    auth = grok_auth_file(env)
+    if not billing:
+        problem = env.get("TAUCETI_GROK_LOGIN_ERROR")  # isolate_home could not copy the operator's login
         try:
-            with open(auth, "rb"):
-                return None
-        except (FileNotFoundError, NotADirectoryError):
-            other = next((name for name in ("GROK_AUTH", "GROK_AUTH_PROVIDER_COMMAND") if env.get(name)), None)
-            if other is None:
-                return None
-            problem = f"there is no Grok login {auth}, and rounds do not use ${other}"
+            if not problem and _has_grok_login(auth):
+                return auth
         except OSError as error:
             problem = f"cannot read the Grok login {auth}: {error.strerror}"
-    return f"{problem}. Fix that and restart the worker, or set TAUCETI_GROK_BILLING=api to bill $XAI_API_KEY instead."
+        other = next((name for name in ("GROK_AUTH", "GROK_AUTH_PROVIDER_COMMAND") if env.get(name)), None)
+        if not problem and other:
+            problem = f"there is no Grok login {auth}, and rounds do not use ${other}"
+        if problem:
+            raise Die(
+                f"{problem}. Fix that and restart the worker, or set TAUCETI_GROK_BILLING=api to bill "
+                "$XAI_API_KEY instead."
+            )
+    if not (env.get("XAI_API_KEY") or "").strip():
+        why = "TAUCETI_GROK_BILLING is `api`" if billing else f"there is no Grok login in {auth}"
+        legacy = "; rounds do not read $GROK_CODE_XAI_API_KEY" if env.get("GROK_CODE_XAI_API_KEY") else ""
+        fix = "Set the key" if billing else "Run `grok login`, or set the key"
+        raise Die(f"{why}, and $XAI_API_KEY is not set{legacy}. {fix}.")
+    # Grok refuses every API key under either of these restrictions, which are the operator's to lift.
+    disabled = (env.get("GROK_DISABLE_API_KEY_AUTH") or "").strip().lower() not in ("", "0", "false", "off", "no")
+    if disabled or (env.get("GROK_FORCE_LOGIN_TEAM_ID") or "").strip():
+        name = "GROK_DISABLE_API_KEY_AUTH" if disabled else "GROK_FORCE_LOGIN_TEAM_ID"
+        raise Die(f"Grok would have to use $XAI_API_KEY, which ${name} forbids. Run `grok login`, or unset ${name}.")
+    return None
 
 
 def grok_process_env(env: dict[str, str] | None = None) -> dict[str, str]:
     """Environment for `grok` subprocesses: telemetry and compat loaders off, and one chosen credential.
 
-    That is the login in ``grok_auth_file``, with ``XAI_API_KEY`` removed so that a subscription worker
-    cannot bill the API by accident, or the key when there is no login. Grok itself prefers a login to the
-    key, so ``TAUCETI_GROK_BILLING=api`` moves ``GROK_HOME`` to a subdirectory without one.
+    That is ``grok_credential``'s, which may raise Die. With a login, ``XAI_API_KEY`` is removed and Grok's
+    own switch against API keys is set, which also covers a key in ``auth.json`` and an xAI key in
+    ``config.toml``. Grok itself prefers a login to the key, so ``TAUCETI_GROK_BILLING=api`` moves
+    ``GROK_HOME`` to a subdirectory without one.
     Inherited ``GROK_*`` variables are dropped, except ``GROK_INHERITED``.
-    Raises Die for a login that exists but cannot be used (``grok_login_problem``).
     """
     source = _without_usage_credentials(dict(os.environ if env is None else env))
     out = {k: v for k, v in source.items() if not k.startswith("GROK_") or k.startswith(GROK_INHERITED)}
-    out.pop("ANTHROPIC_API_KEY", None)
-    out.pop("OPENAI_API_KEY", None)
+    for provider in ("ANTHROPIC", "OPENAI", "KIRO", "OPENROUTER"):
+        out.pop(f"{provider}_API_KEY", None)
+    out.pop("OPENROUTER_MANAGEMENT_KEY", None)
     out.update(GROK_ENV)
-    auth = grok_auth_file(source)
-    if problem := grok_login_problem(source, auth):
-        raise Die(problem)
+    login = grok_credential(source)
     grok_home = _grok_home(source)
-    if source.get("TAUCETI_GROK_BILLING") == "api":
+    if login:
+        out.pop("XAI_API_KEY", None)
+        out["GROK_DISABLE_API_KEY_AUTH"] = "1"
+    if (source.get("TAUCETI_GROK_BILLING") or "").strip():
         grok_home /= "tauceti-api"
         try:
             grok_home.mkdir(mode=0o700, parents=True, exist_ok=True)
         except OSError as error:
             raise Die(f"cannot create the Grok API home {grok_home}: {error.strerror}") from error
     else:
-        out["GROK_AUTH_PATH"] = str(auth)
-        if _safe_exists(auth):
-            out.pop("XAI_API_KEY", None)
+        out["GROK_AUTH_PATH"] = str(grok_auth_file(source))
     out["GROK_HOME"] = str(grok_home)
     return out
 
@@ -1394,6 +1429,7 @@ def host_agent_argv(
             "--sandbox",
             "off",
             "--no-memory",
+            "--verbatim",  # otherwise Grok cuts a prompt over 100 kB down to an excerpt
         ]
         if profile.effort:
             argv += ["--reasoning-effort", profile.effort]
@@ -1633,6 +1669,16 @@ _AGY_QUOTA_RE = re.compile(
 # went wrong", and it is the claim the refund actually makes.
 _INFRA_MAX_LINES = 6
 
+# Grok Build's own texts for a 429 without a server message, a used-up free allowance, and an overload
+# (sampling/error.rs in xai-org/grok-build). It shows a 429 that has a server message as only that text,
+# which stays charged.
+_GROK_LIMIT_RE = re.compile(
+    r"^You\u2019ve hit the rate limit for your plan\."
+    r"|^You\u2019ve hit your team\u2019s API rate limit\."
+    r"|^You\u2019ve reached your free Grok Build usage limit\b"
+    r"|^Model is temporarily overloaded\. Try again in a moment\."
+)
+
 # Transport failures that never reach a status line at all. Kept deliberately short and literal:
 # over-matching here refunds a real task failure, and the whole point of the budget is that a PR the
 # agent genuinely cannot fix stops consuming rounds. Anything not listed simply stays charged, which
@@ -1686,6 +1732,8 @@ def classify_agent_failure(text: str) -> str | None:
         for line in lines
     ):
         return "provider subscription limit reached"
+    if any(_GROK_LIMIT_RE.search(line) for line in lines):
+        return "provider rate limited or overloaded"
     if _AGY_QUOTA_RE.search(hay):
         return "provider subscription limit reached"
     return None
@@ -1891,6 +1939,8 @@ def run_agent_proc(
                 if rendered:
                     write_rendered(destination, rendered)
             rc = proc.wait()
+            if rendered := renderer.finish(rc):
+                write_rendered(destination, rendered)
         finally:
             try:
                 stack.close()
@@ -1904,7 +1954,7 @@ def run_agent_proc(
                     # The group is reaped. Also on an exceptional exit, so a killed round is
                     # still abandoned; past the cap this raises RoundAbandoned.
                     storage.conclude(proc.returncode)
-        # Grok can exit 0 after a turn that was cancelled or refused; only its `end` event says so.
+        # Grok can exit 0 after a turn that was cancelled, refused or cut off; only its `end` event tells.
         if provider == "grok" and rc == 0 and renderer.terminal_failure_final:
             rc = 1
         from .overlap_support import atomic
@@ -4647,12 +4697,13 @@ def isolate_home(wid: str) -> Path:
     os.chmod(iso_grok, 0o700)
     grok_auth_src, grok_auth_dst = grok_auth_file(os.environ), iso_grok / "auth.json"
     os.environ.pop("TAUCETI_GROK_LOGIN_ERROR", None)
+    grok_marker = iso_grok / ".tauceti-creds-source"
     if not grok_auth_dst.exists():
         try:
-            shutil.copyfile(grok_auth_src, grok_auth_dst)
-            os.chmod(grok_auth_dst, 0o600)
-        except (FileNotFoundError, NotADirectoryError):
-            pass  # no login
+            if _has_grok_login(grok_auth_src):
+                shutil.copyfile(grok_auth_src, grok_auth_dst)
+                os.chmod(grok_auth_dst, 0o600)
+                grok_marker.write_text(str(grok_auth_src))
         except OSError as error:
             # Only a Grok round needs it, so grok_process_env reports this, not every worker here.
             with contextlib.suppress(OSError):
@@ -4660,6 +4711,11 @@ def isolate_home(wid: str) -> Path:
             os.environ["TAUCETI_GROK_LOGIN_ERROR"] = (
                 f"cannot copy the Grok login {grok_auth_src} to {grok_auth_dst}: {error.strerror or error}"
             )
+    elif grok_marker.exists() and grok_marker.read_text().strip() != str(grok_auth_src):
+        log(
+            f"WARNING: worker '{wid}' keeps the Grok login first copied from {grok_marker.read_text().strip()} "
+            f"(not {grok_auth_src}); use a fresh --worker-id to switch accounts."
+        )
     os.environ["TAUCETI_GROK_HOME"] = str(iso_grok)
     os.environ["GROK_HOME"] = str(iso_grok)
     iso_kiro_home.mkdir(parents=True, exist_ok=True)

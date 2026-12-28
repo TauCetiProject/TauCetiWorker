@@ -53,6 +53,9 @@ with patch.dict(
     {
         "ANTHROPIC_API_KEY": "sk-ant-leak",
         "OPENAI_API_KEY": "sk-openai-leak",
+        "OPENROUTER_API_KEY": "leak",
+        "OPENROUTER_MANAGEMENT_KEY": "leak",
+        "KIRO_API_KEY": "leak",
         "XAI_API_KEY": "xai-key-ok",
         "TAUCETI_GROK_HOME": "/tmp/iso-grok",
     },
@@ -76,12 +79,12 @@ with patch.dict(
             "--sandbox",
             "off",
             "--no-memory",
+            "--verbatim",
             "--reasoning-effort",
             "high",
         ],
     )
-    check("grok env strips ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY" not in env)
-    check("grok env strips OPENAI_API_KEY", "OPENAI_API_KEY" not in env)
+    check("grok env strips other providers' keys", [k for k, v in env.items() if "leak" in v], [])
     check("grok env preserves XAI_API_KEY when no auth.json", env.get("XAI_API_KEY"), "xai-key-ok")
     check("grok env sets GROK_HOME from TAUCETI_GROK_HOME", env.get("GROK_HOME"), "/tmp/iso-grok")
     check("grok env names the built-in no-sandbox profile", env.get("GROK_SANDBOX"), "off")
@@ -234,6 +237,69 @@ with tempfile.TemporaryDirectory() as td:
     except tc.Die as exc:
         check("a login in $GROK_AUTH alone stops the launch", "$GROK_AUTH" in str(exc) and "secret" not in str(exc))
 
+# Which credential a round uses, or why it stops: the login's file name, "key", or part of the error.
+SESSION, ONLY_KEY = '{"https://auth.x.ai::client": {"key": "s"}}', '{"xai::api_key": {"key": "k"}}'
+KEY = {"XAI_API_KEY": "xai-key"}
+with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HOME": td}):
+    home = Path(td)
+    for name, text in (("login", SESSION), ("empty", ""), ("cleared", "{}"), ("only-key", ONLY_KEY), ("torn", '{"a')):
+        (home / name).mkdir()
+        (home / name / "auth.json").write_text(text)
+    for label, env, want in (
+        ("~ in TAUCETI_GROK_HOME", {**KEY, "TAUCETI_GROK_HOME": "~/login"}, "login"),
+        ("~ in GROK_HOME", {**KEY, "GROK_HOME": " ~/login "}, "login"),
+        ("~ in GROK_AUTH_PATH", {**KEY, "GROK_AUTH_PATH": "~/login/auth.json"}, "login"),
+        (
+            "blank paths are unset",
+            {**KEY, "TAUCETI_GROK_HOME": " ", "GROK_AUTH_PATH": " ", "GROK_HOME": "~/login"},
+            "login",
+        ),
+        ("an empty login file", {**KEY, "GROK_HOME": "~/empty"}, "key"),
+        ("a cleared login file", {**KEY, "GROK_HOME": "~/cleared"}, "key"),
+        ("only an API key in the login file", {**KEY, "GROK_HOME": "~/only-key"}, "key"),
+        ("a torn login file", {**KEY, "GROK_HOME": "~/torn"}, "not valid JSON"),
+        ("no login and no key", {}, "no Grok login"),
+        ("no login and a blank key", {"XAI_API_KEY": " "}, "no Grok login"),
+        ("only the legacy key name", {"GROK_CODE_XAI_API_KEY": "xai-key"}, "do not read $GROK_CODE_XAI_API_KEY"),
+        ("API billing without a key", {"TAUCETI_GROK_BILLING": "api"}, "$XAI_API_KEY is not set"),
+        ("a mistyped billing choice", {**KEY, "TAUCETI_GROK_BILLING": "API"}, "must be `api`"),
+        (
+            "a key that Grok may not use",
+            {**KEY, "GROK_DISABLE_API_KEY_AUTH": "1"},
+            "$GROK_DISABLE_API_KEY_AUTH forbids",
+        ),
+        ("a key beside a team pin", {**KEY, "GROK_FORCE_LOGIN_TEAM_ID": "t"}, "$GROK_FORCE_LOGIN_TEAM_ID forbids"),
+        ("the restriction spelled as off", {**KEY, "GROK_DISABLE_API_KEY_AUTH": "false"}, "key"),
+    ):
+        try:
+            child = agents.grok_process_env({"HOME": td, **env})
+            got = "key" if "XAI_API_KEY" in child else Path(child.get("GROK_AUTH_PATH", "neither")).parent.name
+            # A selected login is the only credential: Grok must not fall back to a stored or configured key.
+            check(f"{label}: Grok's API-key switch", child.get("GROK_DISABLE_API_KEY_AUTH") == "1", got == "login")
+        except tc.Die as exc:
+            got = want if want in str(exc) and "xai-key" not in str(exc) else str(exc)
+        check(f"credential with {label}", got, want)
+
+# A reused worker keeps its first login, says so, and does not mistake a stored API key for a login.
+with tempfile.TemporaryDirectory() as td:
+    root, logged = Path(td), []
+    for name, text in (("key", ONLY_KEY), ("a", SESSION), ("b", SESSION.replace('"s"', '"other"'))):
+        (root / name).mkdir()
+        (root / name / "auth.json").write_text(text)
+    copy = root / "iso" / ".grok" / "auth.json"
+    for name, want in (("key", None), ("a", SESSION), ("a", SESSION), ("b", SESSION)):
+        logged.clear()
+        with (
+            patch.object(agents, "_worker_iso_home", return_value=root / "iso"),
+            patch.object(agents, "log", logged.append),
+            patch.dict(os.environ, {"HOME": td, "GROK_HOME": str(root / name)}),
+        ):
+            for k in ("TAUCETI_DATA_HOME", "TAUCETI_GROK_HOME", "GROK_AUTH_PATH"):
+                os.environ.pop(k, None)
+            agents.isolate_home("w-grok-test")
+        check(f"the worker's login after a start with {name}", copy.read_text() if copy.exists() else None, want)
+        check(f"a warning after a start with {name}", any("keeps the Grok login" in m for m in logged), name == "b")
+
 # Doctor and preflight agree with the launch. A directory in the login's place is unreadable even to root.
 with tempfile.TemporaryDirectory() as td:
     auth = Path(td) / "auth.json"
@@ -271,10 +337,13 @@ with tempfile.TemporaryDirectory() as td:
             except tc.Die as exc:
                 check("preflight stops on an unreadable grok login", f"cannot read the Grok login {auth}" in str(exc))
         auth.rmdir()
+        with patch.dict(os.environ, {"XAI_API_KEY": ""}):
+            row = grok_row()
+            check("doctor reports a missing grok credential", "MISSING" in row and "$XAI_API_KEY is not set" in row)
         row = grok_row()
         check("doctor reports the key when there is no grok login", "ok" in row and "$XAI_API_KEY" in row)
         external = Path(td) / "external.json"
-        external.write_text("{}")
+        external.write_text(SESSION)
         with patch.dict(os.environ, {"TAUCETI_GROK_HOME": "", "GROK_AUTH_PATH": str(external)}):
             check("doctor reports the login of GROK_AUTH_PATH", str(external) in grok_row())
             os.environ["TAUCETI_GROK_BILLING"] = "api"
@@ -296,6 +365,7 @@ with tempfile.TemporaryDirectory() as td:
         return 0
 
     long_prompt = "x" * (tc.PROMPT_ARGV_LIMIT + 100)
+    os.environ["XAI_API_KEY"] = "xai-key"  # for the launches below
     with patch.object(agents, "run_agent_proc", side_effect=fake_run_agent_proc):
         rc = agents.run_agent_host(root, long_prompt, "grok", logdir, cache_note=False, host_caches=False)
     check("oversized grok prompt exits 0", rc, 0)
@@ -390,6 +460,23 @@ for label, message, want in (
         'Internal error: "reqwest error stream: error sending request for url (http://127.0.0.1:1/v1/chat/completions)"',
         "could not reach the provider",
     ),
+    # The rest are the fixed texts in Grok's source (sampling/error.rs).
+    ("overload", "Model is temporarily overloaded. Try again in a moment.", "provider rate limited or overloaded"),
+    (
+        "429 on a plan",
+        "You\u2019ve hit the rate limit for your plan. Upgrade your account or try again later.",
+        "provider rate limited or overloaded",
+    ),
+    (
+        "429 on a team key",
+        "You\u2019ve hit your team\u2019s API rate limit. Ask a team admin to purchase more credits for higher...",
+        "provider rate limited or overloaded",
+    ),
+    (
+        "used-up free allowance",
+        "You\u2019ve reached your free Grok Build usage limit for now. Get SuperGrok for much higher limits...",
+        "provider rate limited or overloaded",
+    ),
     ("missing login", "Not signed in. To authenticate without a browser, run:\n  grok login --device-code", None),
 ):
     r_msg = AgentTranscriptRenderer("grok")
@@ -407,12 +494,17 @@ check(
 
 # The same events through run_agent_proc, from a real subprocess that prints them and exits with a status.
 def run_events(events, status):
-    child = f"import sys; print({chr(10).join(json.dumps(e) for e in events)!r}); sys.exit({status})"
+    return run_output("\n".join(json.dumps(e) for e in events) + "\n", status)[:3]
+
+
+def run_output(output, status):
+    child = f"import sys; sys.stdout.write({output!r}); sys.exit({status})"
     with tempfile.TemporaryDirectory() as td:
         rc = agents.run_agent_proc(
             [sys.executable, "-c", child], env=dict(os.environ), logdir=Path(td), label="agent-grok", provider="grok"
         )
-    return rc, agents.take_last_agent_run(), agents.take_last_agent_infra_failure()
+        shown = "".join(p.read_text() for p in Path(td).glob("*.log"))
+    return rc, agents.take_last_agent_run(), agents.take_last_agent_infra_failure(), shown
 
 
 TEXT = {"type": "text", "data": "pushed the fix"}
@@ -428,6 +520,26 @@ for stop, status, want in (
 
 rc, run, _ = run_events([TEXT, {"type": "max_turns_reached"}, {"type": "end", "stopReason": "cancelled"}], 1)
 check("grok max turns stays a failure", (rc, run["rc"]), (1, 1))
+
+# Only a complete `end` line makes exit 0 a success, and what Grok said before a cut is still shown.
+END = json.dumps({"type": "end", "stopReason": "end_turn"})
+SAID = json.dumps({"type": "thought", "data": "checking"}) + "\n" + json.dumps(TEXT) + "\n"
+for label, output, status, want in (
+    ("no end", SAID, 0, 1),
+    ("a truncated end", SAID + END[:20], 0, 1),
+    ("an end glued behind other output", SAID + "warning: " + END, 0, 1),
+    ("a kill", SAID, 143, 143),
+):
+    rc, run, infra, shown = run_output(output, status)
+    check(f"grok with {label}: returned and recorded status", (rc, run["rc"], infra), (want, want, None))
+    check(f"grok with {label}: the text is shown", "checking" in shown and "pushed the fix" in shown)
+    check(f"grok with {label}: the reason", "no final `end` event" in (run["terminal_failure"] or ""), status == 0)
+check("grok without any output fails", run_output("", 0)[0], 1)
+rc, run, _ = run_events([{"type": "error", "message": "retrying"}, TEXT, json.loads(END)], 0)
+check("an error that did not end the turn is no failure", (rc, run["terminal_failure"]), (0, None))
+r_compact = AgentTranscriptRenderer("grok")
+r_compact.render_line(json.dumps({"type": "auto_compact_completed"}))
+check("grok compactions are counted", r_compact.compactions, 1)
 
 ERROR_503 = {"type": "error", "message": "API error (status 503 Service Unavailable): x"}
 for label, thought, want in (

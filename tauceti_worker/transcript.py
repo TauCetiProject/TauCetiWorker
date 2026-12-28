@@ -199,6 +199,7 @@ class AgentTranscriptRenderer:
         self._grok_thought: list[str] = []
         self._grok_text: list[str] = []
         self._grok_turn_usage: dict[str, int] = {}
+        self._grok_completed = False
         self._last_assistant: str | None = None
         self._last_plan: tuple[tuple[str, bool], ...] | None = None
         self.saw_work = False
@@ -229,7 +230,7 @@ class AgentTranscriptRenderer:
             return raw
 
         kind, subtype = event.get("type"), event.get("subtype")
-        if kind in {"context.compacted", "context_compacted", "thread.compacted"} or (
+        if kind in {"context.compacted", "context_compacted", "thread.compacted", "auto_compact_completed"} or (
             kind == "system" and subtype == "compact_boundary"
         ):
             self.active = True
@@ -811,7 +812,11 @@ class AgentTranscriptRenderer:
             rendered = [prefix, _line("result", detail)]
             if self.usage:
                 rendered.append(_line("usage", "; ".join(f"{k}={v}" for k, v in self.usage.items())))
-            if stop != "end_turn" and not self.terminal_failure_text:
+            if stop == "end_turn":
+                self._grok_completed = True
+                self.terminal_failure_text = None  # an earlier error did not end the turn
+                self.terminal_failure_final = False
+            elif not self.terminal_failure_text:
                 error = event.get("error")  # a hook's message, when a hook ended the turn
                 self.terminal_failure_text = f"grok stopped with stopReason {stop!r}" + (
                     f": {error}" if isinstance(error, str) and error.strip() else ""
@@ -820,6 +825,16 @@ class AgentTranscriptRenderer:
                 rendered.append(_section("error", self.terminal_failure_text))
             return "".join(rendered)
         return None
+
+    def finish(self, rc: int) -> str:
+        """What is left to show once the agent has exited with ``rc``. A Grok run that exits 0 without an
+        ``end`` event was cut off, so it becomes a terminal failure."""
+        rendered = self._flush_grok_thought() + self._flush_grok_text()
+        if self.provider == "grok" and rc == 0 and not self._grok_completed and not self.terminal_failure_final:
+            self.terminal_failure_text = "grok exited with status 0 but reported no final `end` event"
+            self.terminal_failure_final = True
+            rendered += _section("error", self.terminal_failure_text)
+        return rendered
 
 
 __all__ = ["AgentTranscriptRenderer", "TOOL_INPUT_LIMIT", "TOOL_RESULT_LIMIT"]

@@ -176,7 +176,7 @@ try:
     profile = tc.resolve_authoring_profile("grok", cli_model="grok-4.6", cli_effort="low")
     raised, msg = False, ""
     try:
-        with patch.dict(os.environ, {"TAUCETI_AUTHORING_GROK_MODEL": "x-ai/grok-4.7"}):
+        with patch.dict(os.environ, {"TAUCETI_AUTHORING_GROK_MODEL": "x-ai/grok-4.7", "XAI_API_KEY": "xai-key"}):
             wu.dispatch("fix", None, None, CAND, opts(work_model="grok", authoring_profile=profile))
     except tc.NoProgress as e:
         raised, msg = True, str(e)
