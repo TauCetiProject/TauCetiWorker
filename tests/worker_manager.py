@@ -263,6 +263,9 @@ try:
         roadmap_extra_identities=("Maintainer",),
         respect_claims=False,
         own_branches="-(alpha|beta)$",
+        progress_strategy="threshold",
+        progress_max_open=1,
+        progress_skip=("-Alpha", "Beta"),
         reactions=False,
         extra_roadmap_prompt="Work on the material relevant to Higher Topos Theory",
         self_tested=True,
@@ -340,6 +343,22 @@ try:
         assert "workers[0].own_branches: not a regular expression" in str(error)
     else:
         raise AssertionError("a malformed own_branches pattern must fail at the configuration boundary")
+    assert (parsed.progress_strategy, parsed.progress_max_open, parsed.progress_skip) == ("threshold", 1, "-Alpha,Beta")
+    assert not [arg for arg in wm.WorkerSpec(id="plain").work_argv() if arg.startswith("--progress")]
+    assert not [key for key in wm.WorkerSpec(id="plain").as_dict() if key.startswith("progress")]
+    reporting = {"id": "reports", "progress_strategy": "threshold", "progress_max_open": 3, "progress_skip": ["Beta"]}
+    assert wm.WorkerSpec.from_dict(reporting, 0).as_dict() == {**reporting, "enabled": True}
+    # An explicit default must still reach the worker over an inherited TAUCETI_PROGRESS_MAX_OPEN.
+    default_cap = wm.WorkerSpec.from_dict({"id": "reports", "progress_max_open": 2}, 0)
+    assert default_cap.work_argv()[-2:] == ["--progress-max-open", "2"], default_cap.work_argv()
+    assert default_cap.fingerprint() != wm.WorkerSpec.from_dict({"id": "reports"}, 0).fingerprint()
+    for field, bad in (("progress_strategy", "busiest"), ("progress_max_open", 0), ("progress_max_open", "2")):
+        try:
+            wm.WorkerSpec.from_dict({"id": "reports", field: bad}, 0)
+        except wm.WorkersError as error:
+            assert f"workers[0].{field} must be" in str(error), error
+        else:
+            raise AssertionError(f"{field} = {bad!r} must fail at the configuration boundary")
 
     # --- per-worker environment ---------------------------------------------------------------
     # It reaches the worker's process tree (so a build setting can be A/B'd on one worker), survives
@@ -480,6 +499,8 @@ try:
                         "roadmap_extra_identities": ["maintainer"],
                         "respect_claims": False,
                         "own_branches": "-(alpha|beta)$",
+                        "progress_strategy": "threshold",
+                        "progress_skip": ["Algebra"],
                         "extra_roadmap_prompt": "Work on the material relevant to Higher Topos Theory",
                         "source": "https://example.invalid/source",
                         "author_model": "claude-opus-5",
@@ -534,6 +555,9 @@ worker3 — backing off
             claims: ignored
   guidance: Work on the material relevant to Higher Topos Theory
   branches: only those matching -(alpha|beta)$
+  reports:  threshold strategy
+            at most 2 open
+            skip: Algebra
   source:   https://example.invalid/source
   author:   model claude-opus-5 · high effort
   options:  stream output

@@ -17,6 +17,8 @@ sys.path.insert(0, str(REPO))
 import tauceti_worker as tc
 
 P = "DO THE WORK"
+# Every host Claude round's Bash starts from the worker's startup file, which closes stdin.
+CLAUDE_SETTINGS = ["--settings", json.dumps({"env": {"CLAUDE_ENV_FILE": str(tc.agents.AGENT_BASH_ENV)}})]
 fails = 0
 
 
@@ -66,10 +68,11 @@ check(
         "stream-json",
         "--verbose",
         "--model",
-        "claude-opus-5-5",
+        "claude-opus-5-6",
         "--effort",
         "high",
         "--dangerously-skip-permissions",
+        *CLAUDE_SETTINGS,
     ],
 )
 assert "ANTHROPIC_API_KEY" not in env, "claude env must drop ANTHROPIC_API_KEY (bills the Max plan)"
@@ -95,10 +98,11 @@ check(
             "stream-json",
             "--verbose",
             "--model",
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             "--effort",
             "high",
             "--dangerously-skip-permissions",
+            *CLAUDE_SETTINGS,
         ],
         True,
     ),
@@ -232,11 +236,18 @@ try:
         parity_dir = Path(td) / "parity"
         tc.run_agent_proc(["claude"], env={}, logdir=parity_dir, label="agent-claude", provider="claude")
         logged_transcript = next(parity_dir.glob("agent-claude-*.log")).read_text()
+        run = tc.agents.take_last_agent_run()
+        check(
+            "the run record keeps the final message and the transcript file",
+            (run["final_text"], run["last_message"], run["transcript"]),
+            ("working", "working", str(next(parity_dir.glob("agent-claude-*.log")))),
+        )
         os.environ["TAUCETI_STREAM"] = "1"
         streamed = io.StringIO()
         with redirect_stdout(streamed):
             tc.run_agent_proc(["claude"], env={}, logdir=parity_dir, label="agent-claude", provider="claude")
         os.environ.pop("TAUCETI_STREAM")
+        check("a streamed run names no transcript file", tc.agents.take_last_agent_run().get("transcript"), None)
         check("logfile and --stream transcripts match", streamed.getvalue(), logged_transcript)
         check(
             "Bubble prelude survives normalization", logged_transcript.startswith("bubble bootstrap complete\n"), True
@@ -456,10 +467,11 @@ check(
         "stream-json",
         "--verbose",
         "--model",
-        "claude-opus-5-5",
+        "claude-opus-5-6",
         "--effort",
         "high",
         "--dangerously-skip-permissions",
+        *CLAUDE_SETTINGS,
     ],
 )
 tc.agents.CLAUDE_CMD = "   "
@@ -475,10 +487,11 @@ check(
         "stream-json",
         "--verbose",
         "--model",
-        "claude-opus-5-5",
+        "claude-opus-5-6",
         "--effort",
         "high",
         "--dangerously-skip-permissions",
+        *CLAUDE_SETTINGS,
     ],
 )
 tc.agents.CLAUDE_CMD = _saved
@@ -494,7 +507,7 @@ check(
     "Bubble Claude inner command",
     tc.agent_inner_cmd("claude"),
     'env ANTHROPIC_API_KEY= OPENAI_API_KEY= CLAUDECODE= claude -p "$(cat /opt/round/prompt.txt)" '
-    "--output-format stream-json --verbose --model claude-opus-5-5 --effort high "
+    "--output-format stream-json --verbose --model claude-opus-5-6 --effort high "
     "--dangerously-skip-permissions",
 )
 

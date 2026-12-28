@@ -665,6 +665,28 @@ class ReviewState:
             return str(meta.get("head_sha") or "")
         return ""
 
+    def ledger_approved(self, pr: int, head: str) -> bool:
+        """Whether review approved `head`: every rubric, including any the policy is phasing in for
+        this PR, has an affirmative verdict at it. Stricter than `not ledger_blocking`, which also
+        lets stale (carried-forward) rubrics and errored runs through. A scoreboard that could not be
+        read says nothing. The fix-round cap resets on this (peer_claims.note_approved_head)."""
+        meta = self.gh_meta(pr)
+        if meta.provenance in ("stale", "fetch_failed", "missing"):
+            return False
+        data = meta.data
+        if not head or str(data.get("head_sha") or "") != head or data.get("mode") == "init":
+            return False
+        phased = phased_rubrics(getattr(self, "cfg", None), getattr(self, "gh", None), pr)
+        states = data.get("states") or {}
+        if states:
+            return not (set(phased) - set(states)) and all(v == "green" for v in states.values())
+        runs = data.get("runs") or []
+        return (
+            bool(runs)
+            and all(r.get("verdict") == "approve" for r in runs)
+            and not (set(phased) - {r.get("rubric") for r in runs})
+        )
+
     def review_rounds(self, pr: int, counters: Counters) -> int:
         # Prefer full_rounds (full review passes; excludes reply/contest rounds) so an author's
         # back-and-forth never eats the review-round budget; fall back to the raw round count. Guard

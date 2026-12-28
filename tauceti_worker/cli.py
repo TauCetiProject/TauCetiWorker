@@ -29,6 +29,7 @@ import time
 import traceback
 from pathlib import Path
 
+from .activity_attribution import archive_root
 from .agents import (
     BUBBLE_MIN_VERSION,
     BUBBLE_REPO,
@@ -45,6 +46,8 @@ from .agents import (
     bubble_supports_lake_cache_service,
     bubble_version_meets_minimum,
     ensure_fork_proxy_current,
+    grok_credential,
+    grok_process_env,
     installed_bubble_version,
     isolate_home,
     resolve_authoring_profile,
@@ -57,11 +60,14 @@ from .claude_api import api_mode, configure_api
 from .cli_flags import add_doctor_flags, add_github_account_flag, add_source_flags
 from .config import (
     EXTRA_ROADMAP_PROMPT_MAX_CHARS,
+    PROGRESS_STRATEGIES,
     AdmissionUnavailable,
+    AuthenticationWait,
     ClaimCollision,
     Config,
     Die,
     GitHubUnavailable,
+    Halted,
     NoProgress,
     ProgressPreparationUnavailable,
     acquire_slot,
@@ -73,12 +79,15 @@ from .config import (
     log,
     one_line,
     own_branches,
+    progress_max_open,
+    progress_strategy,
     roadmap_only,
     roadmap_targets,
     sanitize_wid,
     security_audit_problem,
     set_log_file,
     validate_extra_roadmap_prompt,
+    validate_progress_strategy,
     warn_red,
 )
 from .constants import (
@@ -86,18 +95,27 @@ from .constants import (
     ALLOWED_TASKS,
     CLAIMS,
     EX_ADMISSION_WAIT,
+    EX_AUTH_WAIT,
     EX_CLAIM_COLLISION,
     EX_DOCUMENTATION_WAIT,
     EX_GITHUB_WAIT,
+    EX_HALTED,
     EX_NOPROGRESS,
     EXPLICIT_TASKS,
     OPENROUTER_MODELS,
     PR_TASKS,
+    PROGRESS_MAX_OPEN,
     TAUCETI,
     WORK_TASKS,
 )
 from .cost_model import analyze as analyze_costs
-from .cost_model import analyze_review_archive, infrastructure_model, loc_cost_model, measured_ai_model
+from .cost_model import (
+    analyze_review_archive,
+    current_ci_model,
+    infrastructure_model,
+    loc_cost_model,
+    measured_ai_model,
+)
 from .cost_model import format_report as format_cost_report
 from .github import (
     GH_INSTALL_URL,
@@ -111,6 +129,15 @@ from .github import (
     shared_claims_granted,
     token_scopes,
     workflow_scope_missing,
+)
+from .identity import (
+    await_credentials,
+    clear_halt,
+    halt_file,
+    refuse_if_halted,
+    send_halt,
+    take_halt_channel,
+    write_halt,
 )
 from .loop import cmd_loop, resolve_work_model
 from .paths import HERE, ensure_ssl_cert_file, legacy_data_root
@@ -149,7 +176,8 @@ the cascade (priority order; a round does the first that applies):
   rebase    bring our open PRs up to date with their base branch
   bump      adapt a red bump-mathlib PR (the worker never authors one)
   lint-repair  fix what TauCeti's daily full lint found on main, on its red lint-repair PR
-  progress  write a roadmap's STATUS.md / PROGRESS.md report (globally paced at 8h)
+  progress  write a roadmap's STATUS.md / PROGRESS.md report (globally paced at 8h, or per
+            roadmap with --progress-strategy threshold)
   fix-ci    fix red CI on one of our PRs
   fix       address review feedback on one of our PRs
   review    review an open PR (runs the tauceti-review engine)
@@ -187,9 +215,11 @@ environment (each flag overrides its matching variable; full reference linked be
   TAUCETI_WORKER_ID      pins the worker id (else `work` auto-assigns worker1, worker2, ...)
   TAUCETI_ROADMAP_ONLY   single roadmap area or umbrella (unset = a fresh random area each round; "" = the agent chooses)
   TAUCETI_ROADMAP_SKIP   comma-separated roadmap areas to exclude from selection
+  TAUCETI_PROGRESS_STRATEGY / _MAX_OPEN / _SKIP   defaults for the --progress-* flags
   TAUCETI_ALL_ROADMAPS=1 same as --all-roadmaps
   TAUCETI_EXTRA_ROADMAP_PROMPT   extra guidance for roadmap rounds; default for --extra-roadmap-prompt
   TAUCETI_ROADMAP_TARGETS        operator target list for roadmap rounds; default for --roadmap-targets
+  TAUCETI_ROADMAP_TARGETS_FALLBACK=1   same as --roadmap-targets-fallback
   TAUCETI_GOAL / TAUCETI_GOAL_ONLY   defaults for --goal and --goal-only
   TAUCETI_ROADMAP_LISTS_REF      roadmap branch to read instead of the default branch (fresher generated lists)
   TAUCETI_PR             comma-separated PR numbers; default for --pr
@@ -286,8 +316,9 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         default=None,
         help="which agent to run: auto (Codex preferred, Opus fallback), codex, claude, "
         "agy (Antigravity CLI, exact model, subscription-paced, explicit-only), "
-        "kiro (exact model, subscription credits), or deepseek/minimax (pay-per-token "
-        "OpenRouter). Kiro/OpenRouter are unpaced; agy/Kiro/OpenRouter are explicit-only "
+        "kiro (exact model, subscription credits), grok (Grok Build CLI, host authoring only), or "
+        "deepseek/minimax (pay-per-token OpenRouter). Kiro/Grok/OpenRouter are unpaced; "
+        "agy/Kiro/Grok/OpenRouter are explicit-only "
         "(default: $TAUCETI_AGENT or auto)",
     )
     p.add_argument(
@@ -373,6 +404,37 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         "$TAUCETI_ROADMAP_SKIP for this run",
     )
     p.add_argument(
+        "--progress-strategy",
+        dest="progress_strategy",
+        default=None,
+        choices=PROGRESS_STRATEGIES,
+        help="for progress rounds, how a report is found. Unset: TauCetiProgress's project-wide `due` "
+        "check, then its default plan. `threshold`: no due check; the round runs `plan --strategy "
+        "threshold`, which takes a roadmap on its own merged PRs and days since its last report, and "
+        "waits for the time that plan names (at most $TAUCETI_PROGRESS_POLL seconds) when none "
+        "qualifies. Needs a TauCetiProgress revision that has the strategy, as the default "
+        "$TAUCETI_PROGRESS_REF does. "
+        "Overrides $TAUCETI_PROGRESS_STRATEGY for this run",
+    )
+    p.add_argument(
+        "--progress-max-open",
+        dest="progress_max_open",
+        type=positive_integer,
+        default=None,
+        metavar="N",
+        help="under --progress-strategy threshold, plan no new report while N progress reports of "
+        f"this account are open in the roadmap repository (default {PROGRESS_MAX_OPEN}). Overrides "
+        "$TAUCETI_PROGRESS_MAX_OPEN for this run",
+    )
+    p.add_argument(
+        "--progress-skip",
+        dest="progress_skip",
+        default=None,
+        metavar="AREA[,AREA...]",
+        help="for progress rounds, a comma-separated list of roadmap areas never to report on, passed "
+        "to `plan` as --skip-area under either strategy. Overrides $TAUCETI_PROGRESS_SKIP for this run",
+    )
+    p.add_argument(
         "--all-roadmaps",
         dest="all_roadmaps",
         action=argparse.BooleanOptionalAction,
@@ -391,6 +453,16 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         "item whose needs have landed, claims it, and hands it to the agent; with nothing eligible it "
         "authors nothing. --roadmap-only and --roadmap-skip narrow the areas it draws from. The file "
         "is re-read each round. Empty string = no list. Overrides $TAUCETI_ROADMAP_TARGETS for this run",
+    )
+    p.add_argument(
+        "--roadmap-targets-fallback",
+        dest="roadmap_targets_fallback",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="with --roadmap-targets: a roadmap round the list offers nothing (every open item done, in "
+        "flight, claimed or waiting on its needs) authors as a worker without a list would, under "
+        "--max-open-prs; the next round asks the list again. A list or pull requests that cannot be "
+        "read still author nothing. Overrides $TAUCETI_ROADMAP_TARGETS_FALLBACK for this run",
     )
     p.add_argument(
         "--goal",
@@ -556,6 +628,14 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "--dry-run", dest="dry_run", action="store_true", help="survey + print the picker's decision; act on nothing"
+    )
+    p.add_argument(
+        "--clear-halt",
+        dest="clear_halt",
+        action="store_true",
+        help="print and remove this worker's halt.json, then exit. With --github-account (or --forgejo and "
+        "$TAUCETI_FORGEJO_USER_ID), a wrong account or a suspended GitHub account writes that file, and "
+        "the worker does not start while it exists (needs --worker-id)",
     )
 
 
@@ -813,8 +893,9 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument(
         "--review-data-dir",
         type=Path,
-        default=Path.home() / ".cache/tauceti-review/data/TauCetiData",
-        help="TauCetiData checkout containing canonical review-run records",
+        default=None,
+        help="TauCetiData checkout containing canonical review-run records "
+        "(default: the shared review-data clone the workers update)",
     )
     c.add_argument(
         "--limit",
@@ -999,6 +1080,7 @@ def build_parser() -> argparse.ArgumentParser:
     mr.add_argument("--spec", required=True)
     mr.add_argument("--state-dir", required=True)
     mr.add_argument("--runtime-dir", required=True)
+    mr.add_argument("--config", default=None)
     return p
 
 
@@ -1135,6 +1217,7 @@ def main(argv: list[str] | None = None) -> int:
                     "activity": 1,
                     "roadmap_focus": 1,
                     "roadmap_targets": 1,
+                    "roadmap_targets_fallback": 1,
                     "goal": 1,
                     "targets_inspect": 1,
                     "self_tested": 1,
@@ -1156,16 +1239,40 @@ def main(argv: list[str] | None = None) -> int:
 
         if getattr(args, "worker_id", None):
             os.environ["TAUCETI_WORKER_ID"] = sanitize_wid(args.worker_id)
+        if getattr(args, "clear_halt", False):
+            if halt_file() is None:
+                raise Die("--clear-halt needs --worker-id (or $TAUCETI_WORKER_ID)")
+            return clear_halt(halt_file())
         install_proxy()
         if cmd in ("work", "_round"):
             report_runtime(max_open_prs=max_open_prs())
         if cmd == "work" and getattr(args, "loop", False):
             report_runtime(github_transport_loop_rev=os.environ.get("TAUCETI_GITHUB_TRANSPORT_REV"))
+        from .worker_sources import forgejo_identity, verify_forgejo_identity
+
         account = getattr(args, "github_account", os.environ.get("TAUCETI_GITHUB_ACCOUNT"))
+        halts = cmd in ("work", "_round")
+        looping = cmd == "work" and getattr(args, "loop", False)
+        if halts and (account is not None or forgejo_identity()):
+            refuse_if_halted(halt_file())
+        try:
+            if account is not None:
+                args.github_account = pin_github_account(account, wait_for_reset=looping, recheck=halts)
+            if halts:
+                verify_forgejo_identity()
+        except (Halted, AuthenticationWait) as refusal:
+            if not halts:
+                raise Die(str(refusal)) from None
+            if isinstance(refusal, Halted):
+                write_halt(halt_file(), refusal)
+                raise
+            if not looping:
+                raise
+            # A loop waits for the credential to be fixed instead of exiting into a restart.
+            login = await_credentials(account, refusal)
+            if account is not None:
+                args.github_account = login
         if account is not None:
-            args.github_account = pin_github_account(
-                account, wait_for_reset=cmd == "work" and getattr(args, "loop", False)
-            )
             report_runtime(github_account=args.github_account)
 
     if cmd == "overlap":
@@ -1264,7 +1371,7 @@ def cmd_cost_model(args) -> int:
     pr_shares = tuple(value / sum(pr_weights) for value in pr_weights)
     main_shares = tuple(value / sum(main_weights) for value in main_weights)
     report = analyze_costs(args.logs_dir, args.state_dir, args.limit)
-    report["ai_reviews"] = analyze_review_archive(args.review_data_dir, args.state_dir)
+    report["ai_reviews"] = analyze_review_archive(args.review_data_dir or archive_root(), args.state_dir)
     report["ai_cost_model"] = measured_ai_model(report, report["ai_reviews"], args.changed_loc_per_pr)
     report["infrastructure"] = infrastructure_model(
         pr_builds=args.ci_builds_per_pr,
@@ -1280,6 +1387,9 @@ def cmd_cost_model(args) -> int:
         merged_prs_month=args.merged_prs_month,
         pr_component_shares=pr_shares,
         main_component_shares=main_shares,
+    )
+    report["current_ci"] = current_ci_model(
+        report["infrastructure"], reference_repo_loc=reference_repo_loc, current_repo_loc=args.current_repo_loc
     )
     measured_ai = report["ai_cost_model"]["scenarios"][args.ai_family]["usd_per_changed_loc"]
     selected_ai = args.ai_usd_per_changed_loc if args.ai_usd_per_changed_loc is not None else measured_ai
@@ -1555,6 +1665,24 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
         from .targets import load_targets
 
         load_targets(roadmap_targets())
+    for flag, variable in (
+        ("progress_strategy", "TAUCETI_PROGRESS_STRATEGY"),
+        ("progress_max_open", "TAUCETI_PROGRESS_MAX_OPEN"),
+        ("progress_skip", "TAUCETI_PROGRESS_SKIP"),
+    ):
+        if getattr(args, flag, None) is not None:
+            os.environ[variable] = str(getattr(args, flag))
+    try:
+        if progress_strategy() is not None:
+            validate_progress_strategy(progress_strategy())
+    except ValueError as e:
+        raise Die(f"--progress-strategy / $TAUCETI_PROGRESS_STRATEGY {e}") from None
+    try:
+        progress_max_open()
+    except ValueError as e:
+        raise Die(f"--progress-max-open / $TAUCETI_PROGRESS_MAX_OPEN {e}") from None
+    if getattr(args, "roadmap_targets_fallback", None) is not None:
+        os.environ["TAUCETI_ROADMAP_TARGETS_FALLBACK"] = "1" if args.roadmap_targets_fallback else "0"
     if getattr(args, "goal", None) is not None:
         os.environ["TAUCETI_GOAL"] = args.goal.strip()
     if getattr(args, "goal_only", None) is not None:
@@ -1668,6 +1796,10 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
         wid = auto_assign_wid()
         os.environ["TAUCETI_WORKER_ID"] = wid
         log(f"auto-assigned worker slot {wid} (override with --worker-id)")
+        from .worker_sources import forgejo_identity
+
+        if getattr(args, "github_account", None) or forgejo_identity():
+            refuse_if_halted(halt_file())
     # A distinct worker id implies its own credential directories (so several workers' refreshes don't
     # race); --isolate-home forces it even for the 'default' id. This must run BEFORE Config.resolve so
     # cfg.home and the credential paths derived from it point at the per-worker copy. Off macOS that
@@ -1739,6 +1871,8 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
 
                     if publish_native_reviews(cfg, prs):
                         return 0
+            except (Halted, AuthenticationWait):
+                raise
             except Exception as error:
                 log(f"review publication retry deferred: {type(error).__name__}: {error}")
 
@@ -1970,6 +2104,7 @@ def cmd_host_doctor(args) -> int:
     rows.append(("pi", _have("pi"), "for --agent deepseek/minimax"))
     rows.append(("agy", _have("agy"), "for --agent agy"))
     rows.append(("kiro-cli", _have("kiro-cli"), "for --agent kiro"))
+    rows.append(("grok", _have("grok"), "for --agent grok"))
     rows.append(("tmux", _have("tmux"), "optional `tauceti workers tmux` log workspace"))
     codex_creds = codex_dir(cfg.home) / "auth.json"
     rows.append(("codex creds", _safe_exists(codex_creds), str(codex_creds)))
@@ -2029,6 +2164,11 @@ def cmd_host_doctor(args) -> int:
             "$KIRO_API_KEY" if (os.environ.get("KIRO_API_KEY") or "").strip() else str(kiro_db),
         )
     )
+    try:
+        grok_auth, grok_problem = grok_credential(os.environ), None
+    except Die as error:
+        grok_auth, grok_problem = None, str(error)
+    rows.append(("grok auth", not grok_problem, grok_problem or str(grok_auth or "$XAI_API_KEY")))
     if legacy_project():
         problem = _virtualenv_data_problem()
         rows.append(("data root", not problem, problem or str(legacy_data_root())))
@@ -2133,6 +2273,15 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
     # Rounds that may push to the contributor's fork (everything except review, which only reads/comments).
     # The fork-PR preflight below is scoped to these so a `--only review` worker is never blocked by it.
     uses_fork = any(_bubble(s, opts) for s in WORK_TASKS if s not in ("review", "overlap-scan") and want(opts.only, s))
+    if opts.work_model == "grok" and not opts.dry_run:
+        if uses_bubble:
+            raise Die("preflight: --agent grok currently supports host mode only; drop --bubble to run on the host.")
+        if reviews():
+            raise Die(
+                "preflight: --agent grok currently supports authoring tasks only (use --skip review or "
+                "--only fix,fix-ci,rebase,roadmap,...); native Grok review support awaits TauCetiReview#213."
+            )
+        grok_process_env()  # Die now, before any claim, without a credential the round can use
     if uses_bubble and opts.work_model == "agy" and not opts.dry_run:
         if not bubble_supports_allow_domain():
             raise Die(
@@ -2248,6 +2397,7 @@ def cli_main() -> int:
     """Console-script entry point (also used by ./tauceti). Maps the worker's exceptions to exit codes."""
     from tauceti_tools.project import conf_argument
 
+    take_halt_channel()
     _, arguments = conf_argument(sys.argv[1:])
     if arguments[:1] == ["_targets-inspect"]:
         # Fleet's offline parser must not repair installed scripts or write failure/runtime
@@ -2296,6 +2446,31 @@ def cli_main() -> int:
         return main() or 0
     except GitHubUnavailable as e:
         return github_pause(e, e.retry_at)
+    except AuthenticationWait as e:
+        log(f"waiting for credentials ({e.reason}): {e}")
+        report_runtime(
+            "waiting-auth",
+            detail=str(e),
+            auth_reason=e.reason,
+            next_action_at=None,
+            failure_reason=None,
+            failure_code=None,
+            failure_log=None,
+        )
+        return EX_AUTH_WAIT
+    except Halted as e:
+        log(f"halted ({e.reason}): {e}")
+        send_halt(e)  # A loop's round: the loop stops on this even if the record could not be written.
+        report_failure(str(e), code=EX_HALTED)
+        record = halt_file()
+        report_runtime(
+            "halted",
+            detail=str(e),
+            halt_reason=e.reason,
+            halt_file=str(record) if record else None,
+            next_action_at=None,
+        )
+        return EX_HALTED
     except Die as e:
         event = blocking_event_since(started)
         if event:

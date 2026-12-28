@@ -274,7 +274,22 @@ replaces it onto another tip. The conflicting commit in the key fixes the member
 parent; an entry made on another prefix is reused only when that prefix has the current prefix's
 content in every path the commit or the resolution changes (`repair_task.applicable_resolution`), so
 the conflict it resolved is this one. Its change is merged onto the current prefix and checked as
-above. The lookahead skips a member with such an entry on `onto`. The batch's entries are deleted once
+above. When no entry is as close as that, one is carried over from a prefix that has changed since,
+as the head's repair changes it between the long pre-rebase and the short one after adoption
+(`repair_task.transferable_resolutions`): cherry-picking the commit onto either prefix conflicts in
+the same paths, each present on both prefixes or on neither; the prefix's changes since the
+resolution's prefix merge cleanly with the conflicted cherry-pick there (they touch no hunk the
+commit changes, so a resolution that kept the old side somewhere still sees that side); the
+resolution's change merges onto the current prefix without a conflict; and outside the conflicting
+paths the result differs from the cherry-pick only where the resolution changed its own cherry-pick.
+The lookahead's own entries (on `onto`) are not carried over this way; it reports them itself.
+It is committed again and checked as above, before any wait for a
+helper (the outcome's `conflicts` entry has `transferred: true`); one that fails a check goes to the
+lookahead and the agent as before and is kept, since it still resolves its own prefix. Ref-563: pre-rebase
+2876 sent 99 conflicts to agents, 92 of which 2872 had resolved hours earlier on the prefix before
+the head's repair; 91 of those resolutions carry over by this rule, and 60 give exactly the tree the
+agent made again. The lookahead skips a member with such an entry on `onto`, or one that carries
+over to `onto`. The batch's entries are deleted once
 the service has answered a submission of one of its rebase tasks, and when the whole chain fails the
 worker's local checks (a rerun would rebuild the same chain without the agent). Entries of a batch
 that is never claimed again stay in the clone like its `refs/tauceti-queue/task/<id>/...` refs; they
@@ -372,6 +387,13 @@ provider, in the same worktree, under the same claim. This is a continuation, no
 edits, commits, any rebase or merge in progress and the build outputs all stay, the lease keeps
 renewing the claim throughout, and nothing is released or reported. There is no limit on the
 number of continuations, and the task itself has no time budget.
+
+While the worker's own build holds `.tauceti-repair/build.lock` (the lock's `pid` is the worker's,
+as during the stream build), the agent's scoped builds wait for it and the agent can only read and
+edit. That wait does not end the session: a session whose clock passes while the lock is held runs
+until 15 minutes after the lock's release (`LOCK_RELEASE_GRACE_SECONDS`), and at most one more
+`agent_session_seconds` beyond its clock. A lock held by any other process, the agent's own builds
+included, extends nothing. The attempt record's `worker_lock_extension` gives the seconds added.
 
 Every agent prompt asks the agent to keep a short handoff note in `.tauceti-repair/handoff.md`
 (ignored by Git, like the rest of that directory): what it has found, what it has done and what it
@@ -570,10 +592,13 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    - Each worker `lake build` at the per-build cap is granted its jobs as it starts. The critical
      preparation gets `critical_lean_jobs` when both other workers hold leases (a worker on older
      code, or one that could not register, never builds unseen beside a boost), none holds a boost,
-     and memory allows (at least 32 GiB available and every enclosing cgroup's `full` memory
-     pressure under 10% over a minute), less what the others' reservations take beyond the budget,
-     never below the cap. Any other task, while a critical lease holds more than the cap (or has
-     not built yet), gets half of what that leaves of the budget, no more than the budget has left,
+     and memory allows (every enclosing cgroup's `full` memory pressure under 10% over a minute,
+     and 1.5 GiB for each job above the cap, at least 32 GiB, both available and left below the
+     cgroups' limits: 72 GiB for a 64-job boost), less what the others' reservations take beyond
+     the budget, never below the cap. With less memory the boost is as wide as the memory pays for
+     (49 jobs on 50 GiB) and widens later as below. Until 25 Dec 2026 any boost started on 32 GiB,
+     so a 64-job one would have relied on the 8 GiB fallback (ref-563). Any other task, while a critical lease holds more than the cap (or has
+     not built yet, or may still widen, below), gets half of what that leaves of the budget, no more than the budget has left,
      at least 4 and at most the cap: 32 + 8 + 8 with the defaults, and its lookahead budget shrinks
      in proportion and to what the others' reservations leave (with the defaults 4 helpers at 1 job
      beside a boost alone). A worker that was already building at 16
@@ -585,6 +610,19 @@ continued has `continued: true`, and each continuation's prompt is kept under th
      lookahead plan whose reservation cannot be written gets one helper at one job. Boosting off, a
      fallback or unreadable memory stop new boosts only: another task still narrows beside a boost
      whose compilers may be running.
+   - A critical preparation's build refused its boost starts widenable instead: its Lake pool is
+     `critical_lean_jobs` behind a slot `limit` at the cap, and its lease says `widen`, so the others'
+     new builds take the share beside a boost while it runs at 16. The memory watch (below) raises
+     `limit` to what the others' reservations leave, within the pool, as soon as a boost could start
+     (the memory figures above, no `fallback.json`, no other boost), and from then on the build is
+     watched and falls back as a boosted one. Before it widens tight memory only keeps it at the cap.
+     A boost granted narrower than `critical_lean_jobs` (the others' reservations) gets the same
+     pool and widens the same way; the watch samples memory again and rereads the settings under
+     the allocation lock before it widens, and widens no further than that memory pays for. Before
+     this the boost
+     was decided only as each build started, and the others narrowed only beside a boost already
+     held, so a stream build refused at its start stayed at 16 throughout (prepares 2656 to 2666, 21
+     Dec 2026, decision 501 and ref-498).
    - A boosted build's Lake pool is wider, but each of its Lean processes is as today's: the compiler
      wrapper (`scripts/tauceti-lean`) gives it the per-build cap as its thread count and holds one of
      the lease's `slots-<pid>/slot-<n>` flocks while it runs, taking only `n` below the number in
@@ -598,7 +636,7 @@ continued has `continued: true`, and each continuation's prompt is kept under th
      drops to the cap at once and `lean-jobs/fallback.json` keeps later critical preparations at the
      cap until 30 minutes after the last sample at 40% or tight that the fallen-back preparation's
      watch took (a later preparation starts a boost only at under 10% pressure over a minute and
-     32 GiB available). A single sample at 40% is not
+     the memory above). A single sample at 40% is not
      enough: on tauchonki2 such one-off readings ended 12 of 39 boosts (6 to 10 Dec), while each
      oomd kill followed minutes of climbing pressure. Three samples in a row missing either
      memory figure, `critical_lean_jobs` turned off, the others' reservations unreadable, or another
@@ -607,6 +645,17 @@ continued has `continued: true`, and each continuation's prompt is kept under th
      `repair_lean_job_budget` narrows it to what they now allow. A `limit` write that fails is
      retried at every sample. The compilers already running finish their current modules, so memory
      recovers as they do, not at once.
+   - The preparation that fell back stays at the cap until its watch has seen 30 minutes of calm
+     samples (both memory figures read, none tight or at 40%) and no `fallback.json` is in force,
+     and `critical_lean_jobs` is on. Its lease stops saying `widen` at the next sample after the
+     fallback, and builds it starts meanwhile are widenable ones held at the cap. After the calm its
+     lease says `widen` again, its running build is an unwidened one (tight memory only keeps it at
+     the cap, and pressure before its next boost does not count), it widens as a refused one does,
+     its later builds may boost, and it falls back again as before. A new boosted build's `limit` is
+     its own grant, so a later build gets only what the memory then pays for. Until 25 Dec
+     2026 a fallback held the task at the cap to its end: prepares 2849 and 2858 built at 16 for
+     their whole stream builds after one tight sample beside the previous head's staging guest
+     (ref-563).
 
 4. **Agent.** The prompt (`repair.compose_prompt`) opens with the task's instruction verbatim, then
    says what happened in plain words (for a rebase conflict: the queue is replaying this batch onto the
@@ -813,13 +862,23 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    naming a module (`driver_failure`), whatever the other checks found. A finding outside
    the changed modules, such as a new simp lemma breaking an unchanged declaration's simp normal
    form, therefore surfaces in that final lint and costs another round. A `prepare` task's verification
-   also runs two quick checks together right after its green build and before the checks
+   also runs quick checks together right after its green build and before the checks
    (`repair_audit.early_lint`, `verify(early=True)`; ref 330, item 2): the changed-only lint once more,
    widened to the unchanged modules with simp lemmas within `EARLY_LINT_NEIGHBOUR_DEPTH` (2) project
    import steps of a changed module whose diff adds a simp attribute (`lint_neighbours`, up to
    `CHANGED_LINT_MODULE_LIMIT` modules in all, nearest first) and run with the whole library imported
    (`LINT_IMPORT_ALL=1`, TauCetiTools #457, when the pin's `lint-env.sh` takes it), and the whole-library
-   duplicate-declaration check (`audit-driver --duplicates-only`, its log `early-duplicates.log`).
+   duplicate-declaration check (`audit-driver --duplicates-only`, its log `early-duplicates.log`), and
+   the checks' style lint on the changed modules (`LINT_CHANGED_ONLY=1`) and dot-notation lint
+   (`source_lint_jobs`, logs `early-lint-style.log` and `early-lint-dot-notation.log`, records
+   `style_lint` and `dot_notation`; ref 499). The session-start lints (`source_lints`) run before the
+   agent edits anything, so before these the agent's own slips were first seen by the full
+   verification: in 4 of 8 prepares on 20 and 21 Dec 2026 its first verification failed on one style
+   finding, a line over 100 characters in a file the agent had just edited, costing 7 to 11 minutes.
+   These two need no build and no lock: they start first, run even when the heavy-check lock is busy,
+   and stop after `EARLY_SOURCE_LINT_TIMEOUT_SECONDS` (300). The style lint's `path:line: message`
+   lines (its line-length and Verso docstring checks) are located findings
+   (`diagnostics.header_style_findings`).
    The whole-library import matters because some verdicts depend on it: every finding the early lint
    missed in tasks 1972 and 1982 (4 Dec 2026) was a `simpNF` or `checkType` heartbeat timeout
    (`(deterministic) timeout at typeclass` or `whnf`) that the scope's own import closure does not
@@ -829,7 +888,7 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    streaming build never shows them: 5 of 9 prepares on 3 and 4 Dec 2026 failed their first
    verification on such lint findings, each costing about 8 minutes, and batch 1514's prepare (task
    1964) failed twice more, on a duplicate name and on a new simp lemma breaking two unchanged ones one
-   and two imports away. When either reports findings the verification stops there (`stopped: early_lint`, not recorded as a verification), they go back
+   and two imports away. When any of them reports findings the verification stops there (`stopped: early_lint`, not recorded as a verification), they go back
    to the agent's own session (`repair.early_lint_prompt`, with `check-findings` retargeted at them),
    and the verification starts again; at most `EARLY_LINT_HANDOFFS` (2) times per task, after which it
    runs as before. It takes the heavy-check lock but waits at most `EARLY_LINT_LOCK_WAIT_SECONDS`
@@ -1263,7 +1322,7 @@ The agent's provider is chosen per task from a chain, `RunnerConfig.providers`
 (`TAUCETI_QUEUE_PROVIDERS` / `--providers`, default `claude,codex,api`):
 
 - `claude`: the Claude subscription, with the repository's Claude authoring profile
-  (`resolve_authoring_profile("claude")`, `claude-opus-5-5` at effort `high`), `claude -p` with
+  (`resolve_authoring_profile("claude")`, `claude-opus-5-6` at effort `high`), `claude -p` with
   `ANTHROPIC_API_KEY` unset and the credential copied into the task's isolated `CLAUDE_CONFIG_DIR`.
 - `codex`: the Codex subscription, with the repository's Codex authoring profile
   (`resolve_authoring_profile("codex")`, `gpt-6.1-sol` at effort `high`), `codex exec --json --model
@@ -1368,7 +1427,8 @@ run, `retry_deliveries(cfg, client)` for pending deliveries and abandoned claims
   `estimated_cost_usd`, `lease.renewals`, `response`), and the `agent-<provider>-*-telemetry.json` files
   the host agent writes under `tasks/<id>/logs/`;
 - the session's own deadline: the task sets `TAUCETI_ROUND_DEADLINE` from
-  `agent_session_seconds` for each session's shell limits.
+  `agent_session_seconds` for each session's shell limits (twice that when the worker's build holds
+  the build lock as the session starts, the most the session can be extended).
 
 The service's `repair_concurrency` setting bounds live claims across distinct tasks. Each task has
 one live owner: one worker repairs the head while another prepares the next eligible batch. A spare
@@ -1436,7 +1496,14 @@ linters and report times; `TAUCETI_LINT_PROFILE=1` additionally profiles each li
 The whole-library lint runs as two driver shards (`LINT_SHARDS=2`, `repair_audit.LINT_SHARDS`), each
 linting every second declaration with the same verdicts; on chungus2 that took the linters phase
 from 514 s to 234 s for about 2 GB more PSS. With `TAUCETI_QUEUE_SANDBOX=0` it stays one process,
-since nothing outside bwrap's PID namespace would collect the shards after a timeout. These timing observations never authorize a pass.
+since nothing outside bwrap's PID namespace would collect the shards after a timeout. Each shard
+runs `lint-env.sh`'s default 16 threads, except in the critical prepare (the next head's pre-rebased
+chain, `repair_task.pre_rebased`), whose whole-library lint gets `LEAN_NUM_THREADS=32`
+(`repair_audit.CRITICAL_LINT_THREADS`; `lint.threads` in the record), also through the agent's and the
+parallel groups' build helper. The first stage's docscan, which runs beside the other checks, keeps
+the default. The heavy-check lock below runs one such lint on the host at a
+time, so its two shards take 64 of tauchonki2's 96 cores; a third shard would add about 35 GB
+(ref-563, section 5). The changed-only lint keeps the default. These timing observations never authorize a pass.
 
 The checks' memory-heavy part (the audit and the lints together, then the whole-library lint) runs
 under a host-wide flock, so only one repair worker on a host runs it at a time (decision 219, option
@@ -1476,7 +1543,15 @@ For a repair that compiles and still fails audit or lint after local retries, th
 can send a checkpoint using the current claim and its submission ref. The controller validates the
 chain and records it as a retained submission without adopting it. A new claim on the same task
 starts from that tip and receives the outstanding findings. It runs full verification before final
-submission. The old worktree is removed once the checkpoint receipt is confirmed.
+submission. The old worktree is removed once the checkpoint receipt is confirmed. A checkpoint carries
+at most 20 findings (`CHECKPOINT_FINDINGS`); when more were found, the notes say how many
+(`repair_checkpoint_omitted`, with the names of the logs that list them) and the next prompt says
+"and N more; see `<log>`". A `prepare` task checkpoints the same way on its last round, which ends
+it: the head's repair task starts from that chain when it is still the chain of the batch's current
+members on the same base, and its first prompt names the preparation and its findings. A task that
+starts from a checkpoint, the head's parallel check included, runs the agent on those findings before
+verifying again. A checkpoint the service neither saves nor answers with a claim code releases the
+claim as `agent_failed` at once.
 
 When a pre-rebase passes full verification, including the whole-library lint, the worker reports
 the verified tip, parent and tools pin with its submission. A matching result counts as

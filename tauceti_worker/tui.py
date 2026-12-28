@@ -21,6 +21,7 @@ from .config import (
     roadmap_only,
     roadmap_skip,
     roadmap_targets,
+    roadmap_targets_fallback,
 )
 from .constants import ALLOWED_TASKS, KIND_BY_NAME, KIND_KEYS, TAUCETI
 from .github import GitHub
@@ -205,6 +206,7 @@ def launch_cmd(
     github_account: str | None = None,
     extra_roadmap_prompt: str | None = None,
     roadmap_targets: Path | None = None,
+    roadmap_targets_fallback: bool = False,
     goal: str | None = None,
     goal_only: bool = False,
 ) -> list[str]:
@@ -236,6 +238,8 @@ def launch_cmd(
         cmd.append(f"--own-branches={branches}")
     if roadmap_targets is not None:
         cmd += ["--roadmap-targets", str(Path(roadmap_targets).expanduser().resolve())]
+        if roadmap_targets_fallback:
+            cmd.append("--roadmap-targets-fallback")
     if goal is not None:
         cmd += ["--goal", goal]
         if goal_only:
@@ -275,7 +279,7 @@ def _dashboard_app(cfg, loader=None):
     from textual.widgets import DataTable, Footer, Input, Label, OptionList, Static
     from textual.widgets.option_list import Option
 
-    MODELS = ["auto", "codex", "claude", "agy", "kiro", "deepseek", "minimax"]
+    MODELS = ["auto", "codex", "claude", "agy", "kiro", "grok", "deepseek", "minimax"]
 
     class WorkGrid(DataTable):
         # Never take focus: the App owns ↑/↓/←/→ (move + expand/collapse). If the table grabbed focus
@@ -876,6 +880,7 @@ def _dashboard_app(cfg, loader=None):
                     skip,
                     extra_roadmap_prompt=guidance,
                     roadmap_targets=roadmap_targets(),
+                    roadmap_targets_fallback=roadmap_targets_fallback(),
                     goal=goal(),
                     goal_only=goal_only(),
                 )
@@ -891,6 +896,7 @@ def _dashboard_app(cfg, loader=None):
                     skip,
                     extra_roadmap_prompt=guidance,
                     roadmap_targets=roadmap_targets(),
+                    roadmap_targets_fallback=roadmap_targets_fallback(),
                     goal=goal(),
                     goal_only=goal_only(),
                 )
@@ -922,6 +928,7 @@ def _dashboard_app(cfg, loader=None):
                         extra_roadmap_prompt=guidance,
                         own_branches=os.environ.get("TAUCETI_OWN_BRANCHES"),
                         roadmap_targets=str(targets) if (targets := roadmap_targets()) is not None else None,
+                        roadmap_targets_fallback=roadmap_targets_fallback(),
                         goal=goal(),
                         goal_only=goal_only(),
                     )
