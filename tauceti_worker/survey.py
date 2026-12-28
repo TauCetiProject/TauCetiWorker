@@ -1465,6 +1465,10 @@ def classify_survey(
                 through = meta.data.get("replies_through")
                 through = through if isinstance(through, int) else 0
                 pending_contest = bool(reply and reply["id"] > through)
+            if not blocking and rs.ledger_approved(p.number, p.head_oid):
+                # The fix-round cap counts rounds without an approval in between, so the heads sent
+                # back before this approval no longer count (work_units._fix_cap_reached).
+                peer_claims.note_approved_head(peer_claims.scope_of(gh), p.number, p.head_oid)
             disp, why = fix_disposition(
                 meta,
                 p.head_oid,

@@ -269,6 +269,20 @@ try:
     )
     check("loop child restores fallback chain", child_profile.fallback_models, ("gpt-6.1-sol", "gpt-6-luna"))
     check("loop child restores first fallback", child_profile.fallback_model, "gpt-6.1-sol")
+
+    opts_codex = tc.RoundOpts(only=["roadmap"], agent="codex", work_model="codex", sandbox_host=True, dry_run=False)
+    check("agent_name includes default model and effort", opts_codex.agent_name, "Codex (gpt-6.2-sol, effort=high)")
+    opts_agy = tc.RoundOpts(
+        only=["roadmap"],
+        agent="agy",
+        work_model="agy",
+        sandbox_host=True,
+        dry_run=False,
+        authoring_profile=tc.resolve_authoring_profile("agy", cli_model="gemini-helium-high"),
+    )
+    check("agent_name omits effort when None", opts_agy.agent_name, "Antigravity (gemini-helium-high)")
+    opts_auto = tc.RoundOpts(only=["roadmap"], agent="auto", work_model="auto", sandbox_host=True, dry_run=True)
+    check("agent_name keeps bare label for unresolved auto", opts_auto.agent_name, "auto")
 finally:
     for key, value in saved_env.items():
         if value is None:

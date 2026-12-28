@@ -311,8 +311,9 @@ def _fix_cap_reached(w, c: Candidate) -> bool:
     """Count the heads of this PR that review sent back for a fix on this host, and stop at the cap.
 
     Called once the PR's live review state confirms a fix at `c.head`. Each distinct head here is one
-    review that asked for changes after a push, so MAX_FIX_ROUNDS_WITHOUT_APPROVAL other heads mean
-    that many fix and review cycles without an approval. At the cap the fleet closes a PR it maintains
+    review that asked for changes after a push, and an approval of the PR clears them
+    (peer_claims.note_approved_head), so MAX_FIX_ROUNDS_WITHOUT_APPROVAL other heads mean that many
+    fix and review cycles without an approval. At the cap the fleet closes a PR it maintains
     (_close_capped_pr) and stops offering fix rounds for anyone else's."""
     if _fix_cap_spent(w, c):
         return True
@@ -447,7 +448,17 @@ class RoundOpts:
 
     @property
     def agent_name(self) -> str:
-        return AGENT_NAMES.get(self.work_model, self.work_model)
+        base = AGENT_NAMES.get(self.work_model, self.work_model)
+        profile = self.authoring_profile
+        if profile is None and self.work_model and self.work_model != "auto":
+            try:
+                profile = resolve_authoring_profile(self.work_model)
+            except Die:
+                profile = None
+        if profile is None or not profile.model:
+            return base
+        details = f"{profile.model}, effort={profile.effort}" if profile.effort else profile.model
+        return f"{base} ({details})"
 
     @property
     def effective_authoring_profile(self) -> AuthoringProfile:
@@ -1744,6 +1755,8 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
         if p is None:
             return False
         blocking = w.rs.ledger_blocking(c.pr, c.head)  # reads the meta just forced above
+        if not blocking and w.rs.ledger_approved(c.pr, c.head):
+            peer_claims.note_approved_head(_claim_scope(w), c.pr, c.head)  # resets the fix-round cap
         # Mirror the survey's own pending-contest test (survey.py, the fix section): a contest reply
         # that landed after the survey means the scoreboard is about to be re-adjudicated, and sending
         # a fixer at the identical finding would just burn the per-head budget.
@@ -3174,6 +3187,8 @@ def _close_capped_pr(w, sv, c, *, explicit=False) -> int | None:
         explicit=explicit,
         detail=f"closing owned PR after {MAX_FIX_ROUNDS_WITHOUT_APPROVAL} fix rounds without an approval",
         comment=FIX_CAP_COMMENT.format(rounds=MAX_FIX_ROUNDS_WITHOUT_APPROVAL),
+        # An approval a peer recorded during the claim or the fresh reads resets the count.
+        still_due=lambda: _fix_cap_spent(w, c),
     )
     if rc == 0:
         peer_claims.clear_fixed_heads(_claim_scope(w), c.pr)  # a reopened PR starts a fresh count
