@@ -275,11 +275,13 @@ listing, a queue proof, the content history, or an `ASSESSMENTS.md` or
 classification file that is unavailable or malformed ends the round as
 `no-progress`, naming it. The GitHub history that a round discovering only Forgejo
 also reads is not required: when it cannot be read the round goes on, and says so in
-its log. The landings kept from it in earlier rounds still count. An item is not handed
-out when an assessment confirms a landing the round could not see (with
-`TAUCETI_ROADMAP_TARGETS_GITHUB=0` too), unless an assessment of a library that held
-that landing rejects it or finds the section incomplete, or when GitHub lists a landing
-whose queue proof cannot be read, and what needs such an item waits. Any other GitHub
+its log. The landings kept from it in earlier rounds still count. Two kinds of landing
+are then known but not read: one an assessment confirms that the round could not see (with
+`TAUCETI_ROADMAP_TARGETS_GITHUB=0` too), and one GitHub lists whose queue proof cannot be
+read. An item that such a landing, had it been read, would complete or hold is not handed
+out, and what needs it waits. Assessments, fingerprint changes, a marker's
+`"partial":true` and the item's `partial:` clause count for it as for any other landing:
+one that a later audit rejects or finds incomplete, say, holds nothing. Any other GitHub
 landing is then unknown to the round, as on a list without fingerprints.
 
 A credit chain that cannot be read holds only its own item; when the round finds

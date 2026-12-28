@@ -538,6 +538,112 @@ class Sources(Fixture):
         self.assertEqual(self.states(native, self.github("proof", rows=[row])), ("inflight", "unseen", []))
         self.assertEqual(self.states(native, self.github(rows=[row], proves=[10])), ("done", "", ["Alg.2"]))
 
+    def test_a_landing_whose_proof_cannot_be_read_is_judged_as_if_it_had_been(self):
+        native = Forge(url="https://forge.invalid/org/lib")
+        opened, unseen = ("open", ["Alg.1"]), ("inflight", [])
+        for records, fp, expected in (
+            ([], FP1, unseen),
+            ([("confirms", ["10"], R3)], FP1, unseen),
+            ([("rejects", ["10"], R3)], FP1, opened),
+            ([("incomplete", [], R3)], FP1, opened),
+            ([("confirms", ["10"], R2), ("incomplete", [], R3)], FP1, opened),
+            # The verdict is on another landing, or on the library before this one.
+            ([("rejects", ["11"], R3)], FP1, unseen),
+            ([("incomplete", [], R1)], FP1, unseen),
+            # A landing for an earlier text completes the item in a v1 list, and holds nothing in v2.
+            ([], OLD, {False: unseen, True: opened}),
+            ([("rejects", ["10"], R3, OLD)], OLD, opened),
+        ):
+            self.assess(*records)
+            row = {**pull(state="CLOSED", fp=fp), "title": "[Merged by Bors] - x"}
+            for listed in (goal(), V2):
+                with self.subTest(records=records, fp=fp, v2=listed == V2):
+                    want = expected[listed == V2] if isinstance(expected, dict) else expected
+                    status, note, offered = self.states(native, self.github("proof", rows=[row]), listed=listed)
+                    self.assertEqual((status, offered), want)
+                    # It is offered with the note, and so the prompt, a readable proof gives it.
+                    seen = self.states(native, self.github(rows=[row], proves=[10]), listed=listed)
+                    self.assertEqual(note, seen[1] if want == opened else "unseen")
+                    self.assertEqual(seen[2] == ["Alg.1"], want == opened)
+
+    def test_an_unreadable_proof_holds_the_items_its_pull_request_would_complete_alone(self):
+        native = Forge(url="https://forge.invalid/org/lib")
+        both = {**pull(state="CLOSED"), "title": "[Merged by Bors] - x", "body": body() + body("Alg.3", "3" * 12)}
+        third = f"- [ ] `Alg.3` — third (fp: {'3' * 12}; needs: none)\n"
+
+        def live(github, listed):
+            return {it.slug: it.note for it in self.view(native, github, listed=listed).targets().items()}
+
+        held = {"Alg.1": "unseen", "Alg.2": "", "Alg.3": "unseen"}
+        self.assertEqual(live(self.github("proof", rows=[both]), goal() + third), held)
+        # The list, or the marker, says that it did not complete one of the two.
+        excused = goal(clauses="; partial: #10") + third
+        self.assertEqual(live(self.github("proof", rows=[both]), excused), {**held, "Alg.1": ""})
+        partial = {**both, "body": body(partial=True) + body("Alg.3", "3" * 12)}
+        self.assertEqual(live(self.github("proof", rows=[partial]), V2 + third), {**held, "Alg.1": ""})
+        # An item without a fingerprint, whose state is not computed from records.
+        plain = (goal() + third).replace(f"fp: {FP1}; ", "")
+        self.assertEqual(live(self.github("proof", rows=[both]), plain), held)
+        self.assertEqual(live(self.github("proof", rows=[partial]), plain), {**held, "Alg.1": ""})
+        # Another landing's proof was read, and there is none.
+        github = self.github(
+            rows=[both, {**pull(11, "CLOSED"), "title": both["title"], "body": body("Alg.4", "4" * 12)}]
+        )
+        github.gh.target_queue_landed = Mock(side_effect=[GitHubError("HTTP 401"), False])
+        fourth = f"- [ ] `Alg.4` — fourth (fp: {'4' * 12}; needs: none)\n"
+        self.assertEqual(live(github, goal() + third + fourth), {**held, "Alg.4": ""})
+        self.assertEqual(github.gh.target_queue_landed.call_count, 2)
+
+    def test_an_items_own_search_corrects_a_landing_whose_proof_cannot_be_read(self):
+        native = Forge(url="https://forge.invalid/org/lib")
+        full = [pull(500 + n, slug=f"Other.{n}") for n in range(t.MERGED_LIMIT - 1)]
+        third = f"- [ ] `Alg.3` — third (fp: {'3' * 12}; needs: none)\n"
+
+        def row(one, three):
+            text = body(partial=one) + body("Alg.3", "3" * 12, partial=three)
+            return {**pull(state="CLOSED"), "title": "[Merged by Bors] - x", "body": text}
+
+        for listed in (goal(), V2):
+            for before, after, why in (
+                (row(True, True), row(True, False), "is inflight by marker:10"),
+                (row(False, True), row(True, True), None),
+                (row(False, True), row(True, False), "is inflight by marker:10"),
+            ):
+                with self.subTest(v2=listed == V2, why=why):
+                    github = self.github("proof", rows=[before, *full], older=[after])
+                    view = self.view(native, github, listed=listed + third)
+                    self.assertEqual(view.settle(view.items[("Alg", "Alg.3")]), why)
+                    self.assertEqual(view.targets().find("Alg.1").status, "open")
+
+    def test_a_confirmed_landing_not_seen_holds_what_it_would_hold_if_it_were(self):
+        native = Forge(url="https://forge.invalid/org/lib")
+        opened, unseen = ["Alg.1"], []
+        earlier = [("confirms", ["10"], R2, OLD)]
+        for listed, records, change, note, offered in (
+            # A v1 list takes a landing for any text of the section, a v2 list for the current one.
+            (goal(), earlier, None, "unseen", unseen),
+            (goal(), earlier, "strengthened", "earlier-text", opened),
+            (goal(), [*earlier, ("rejects", ["10"], R3)], None, "reopened", opened),
+            (V2, earlier, None, "earlier-text", opened),
+            (V2, earlier, "editorial", "unseen", unseen),
+            # The list says that #10 did not complete the item.
+            (goal(clauses="; partial: #10"), [("confirms", ["10"], R3)], None, "", opened),
+            # The prompt of a reopened item says that a pull request landed for it.
+            (goal(), [("confirms", ["10"], R2), ("incomplete", [], R3)], None, "reopened", opened),
+        ):
+            with self.subTest(v2=listed == V2, records=records, change=change):
+                (self.roadmap / "goals" / "fingerprint-changes" / "x.toml").unlink(missing_ok=True)
+                if change:
+                    self.classify(change)
+                self.assess(*records)
+                for sources in ((native, self.github("listing")), (native,)):
+                    self.assertEqual(self.states(*sources, listed=listed)[1:], (note, offered))
+        # GitHub showed that #10 does not complete the item; what it could not show is another's proof.
+        self.assess(("confirms", ["10"], R3))
+        other = {**pull(11, "CLOSED", slug="Alg.2", fp=FP2), "title": "[Merged by Bors] - x"}
+        github = self.github("proof", rows=[pull(partial=True), other])
+        self.assertEqual(self.states(native, github), ("open", "", ["Alg.1"]))
+
     def test_an_open_pull_request_found_by_an_items_own_search_is_a_landing_no_more(self):
         native = Forge(url="https://forge.invalid/org/lib")
         memory = self.tmp / gs.LANDINGS_FILE

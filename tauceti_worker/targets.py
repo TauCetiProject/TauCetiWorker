@@ -662,13 +662,15 @@ class GitHubMarkerReads:
     list carried over from GitHub). One listing (`GitHub.target_marker_prs`) serves the open and
     merged sides. While that listing is full, and so may not reach back far enough, each candidate
     it does not settle gets one search of its own, in any state. A failed read is logged and counts
-    as no pull requests, which leaves the list's own marks; `unreadable` then says so."""
+    as no pull requests, which leaves the list's own marks; `unreadable` then says so, and `unproved`
+    names the pull requests whose queue proof could not be read."""
 
     def __init__(self, gh=None):
         from .github import GitHub
 
         self.gh = gh if gh is not None else GitHub()
         self.unreadable = False
+        self.unproved: set[int] = set()
         self._rows: list[dict] | None = None
         self._items: dict[str, list[dict]] = {}
 
@@ -741,7 +743,10 @@ class GitHubMarkerReads:
         return self._beyond(search, "OPEN")
 
     def target_queue_landed(self, number, branch):
-        return self._read(lambda: self.gh.target_queue_landed(number, branch))
+        read = self._read(lambda: [self.gh.target_queue_landed(number, branch)])
+        if not read:
+            self.unproved.add(number)
+        return bool(read and read[0])
 
 
 def _item_search(item: TargetItem) -> str:
