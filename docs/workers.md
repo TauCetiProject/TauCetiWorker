@@ -364,7 +364,7 @@ other top-level key is an error, as is any unrecognized field inside a
 | --- | --- | --- | --- |
 | `id` | string | required | `[a-z0-9-]+`, at most 40 characters; namespaces the worker's state, checkout, review store, and logs |
 | `enabled` | bool | `true` | Desired running state. `false` stops the worker without forgetting it |
-| `agent` | string | `"auto"` | `auto`, `codex`, `claude`, `agy`, `kiro`, `deepseek`, or `minimax` |
+| `agent` | string | `"auto"` | `auto`, `codex`, `claude`, `agy`, `kiro`, `grok`, `deepseek`, or `minimax`. `grok` only authors, on the host: list the phases in `only`, without `review` |
 | `github_account` | string | unset | GitHub login to select and verify for this worker. Independent of the agent account; changing it restarts the worker. Requires that account's stored gh credential or a matching environment token. A wrong login or a suspended account is an [identity halt](#identity-halt); a rejected credential is a wait that ends once it is fixed |
 | `max_open_prs` | positive integer | `32` | Open-PR cutoff for roadmap authoring. CLI `--max-open-prs` and `TAUCETI_MAX_OPEN_PRS` also configure it. Science-account workers use `128`. |
 | `github_state_url` | string | public Tau Ceti mirror | Shared GitHub state service. Clients use its newest available data, with direct fallback on unavailable coverage or transport. See [service operations](../services/github-state/README.md). |
@@ -389,7 +389,7 @@ other top-level key is an error, as is any unrecognized field inside a
 | `reactions` | bool | `true` | Whether a contest re-review is claimed with a 👀 on GitHub as well as in the shared GitHub state directory; `false` keeps the claim only in that directory (`--no-reactions`); no effect on a Forgejo source, which coordinates with Git leases |
 | `source` | string | unset | Supplementary repository directory or URL. Requires `roadmap` in `only` and a non-empty `roadmap_only` |
 | `author_model` | string | unset | Exact authoring model. Requires an `agent` other than `auto` |
-| `author_effort` | string | unset | Authoring reasoning effort for Codex, Claude, Antigravity, or Kiro. Requires an explicit `agent` |
+| `author_effort` | string | unset | Authoring reasoning effort for Codex, Claude, Antigravity, Kiro, or Grok. Requires an explicit `agent` |
 | `pace` | string | unset | Pacing curve as `time%:budget%` points, for example `0:10,50:70,90:90`; rejected by `apply --check` if malformed |
 | `pace_claude`, `pace_codex`, `pace_agy` | string | unset | Pacing curve for that provider's windows only, in the form `pace` takes and checked the same way. A provider without one follows `pace` |
 | `stream` | bool | `false` | Keep the agent transcript in the console log instead of a separate file |
@@ -996,7 +996,7 @@ entry with `enabled = true`.
 | `--extra-roadmap-prompt TEXT` | `extra_roadmap_prompt` |
 | `--source PATH_OR_URL` | `source`; also requires `roadmap` in `--only` and a non-empty `--roadmap-only` |
 | `--author-model MODEL` | `author_model` |
-| `--author-effort EFFORT` | `author_effort`; Codex, Claude, Antigravity, or Kiro only |
+| `--author-effort EFFORT` | `author_effort`; Codex, Claude, Antigravity, Kiro, or Grok only |
 | `--pace CURVE` | `pace` |
 | `--pace-claude CURVE`, `--pace-codex CURVE`, `--pace-agy CURVE` | `pace_claude`, `pace_codex`, `pace_agy` |
 | `--stream` | `stream` |

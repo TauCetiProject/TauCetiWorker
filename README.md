@@ -61,6 +61,7 @@ gh auth login --scopes workflow
 codex login            # for --agent codex, or auto
 claude auth login      # for --agent claude, or auto
 kiro-cli login         # for explicit --agent kiro
+grok login             # for explicit --agent grok
 ```
 
 Without the `workflow` scope GitHub rejects any push that changes `.github/workflows/`,
@@ -594,8 +595,9 @@ rather than wandering onto other work.
 | `auto` (default) | Codex (`gpt-6.2-sol` → `gpt-6.1-sol` → Luna if unavailable, high) preferred; Claude (`claude-opus-5-6`, high) fallback | subscription, paced |
 | `codex` | `gpt-6.2-sol`, high effort; `gpt-6.1-sol` → Luna fallback if unavailable | subscription, paced |
 | `claude` | `claude-opus-5-6`, high effort | subscription, paced |
-| `agy` | `gemini-pro-orchestrator-neon` (Orchestrator Neon; model IDs carry effort tiers; explicit-only) | subscription, paced (`agy -p /usage`) |
+| `agy` | `gemini-pro-orchestrator-neon` (Orchestrator Neon; authoring falls back to `gemini-4-neon-high` → `gemini-helium-high` if unavailable; explicit-only) | subscription, paced (`agy -p /usage`) |
 | `kiro` | `gpt-5.6-sol`, high effort by default; exact `claude-opus-5` opt-in | subscription credits, unpaced |
+| `grok` | `grok-4.7`, high effort (Grok Build CLI; host-mode authoring only, explicit-only) | subscription (`grok login`) or `XAI_API_KEY`, unpaced |
 | `deepseek` | `deepseek/deepseek-v4-pro` via OpenRouter + [`pi`](https://github.com/badlogic/pi-mono) | pay-per-token (`OPENROUTER_API_KEY`) |
 | `minimax` | `minimax/minimax-m3` via OpenRouter + `pi` | pay-per-token (`OPENROUTER_API_KEY`) |
 
@@ -609,7 +611,7 @@ The default Codex model, `gpt-6.2-sol`, needs Codex 0.166.0 or later. The model 
 first `codex` on the host's `PATH`, for Bubble rounds too, so check its `codex --version`: with an
 older client, rounds author on a fallback model.
 
-Set a default with `TAUCETI_AGENT`. Kiro and the OpenRouter agents are unpaced
+Set a default with `TAUCETI_AGENT`. Kiro, Grok and the OpenRouter agents are unpaced
 and never run on their own; you have to ask for them by name. Kiro always passes
 an exact model ID and first checks that the logged-in account advertises it—its
 Auto router is never used. For example:
