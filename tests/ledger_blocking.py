@@ -141,6 +141,40 @@ got = tc.ReviewState.ledger_clean_head(SourceRS(run_only, GITHUB), 45830)
 print(f"[{'OK ' if got == '' else 'XX '}] run-only board without quality-pass: got={got!r} want=''")
 fails += got != ""
 
+# ledger_approved, which resets the fix-round cap, needs an affirmative verdict from every rubric.
+approved_cases = [
+    ("every rubric green", FakeRS({"head_sha": HEAD, "states": {"a": "green", "b": "green"}}), 1, True),
+    ("a stale rubric is no approval", FakeRS({"head_sha": HEAD, "states": {"a": "green", "b": "stale"}}), 1, False),
+    ("a blocking rubric", FakeRS({"head_sha": HEAD, "states": {"a": "green", "b": "blocking_request"}}), 1, False),
+    ("an unfinished round", FakeRS({"head_sha": HEAD, "states": {"a": "green", "b": "absent"}}), 1, False),
+    ("green at another head", FakeRS({"head_sha": "OTHER", "states": {"a": "green"}}), 1, False),
+    ("no verdicts", FakeRS({"head_sha": HEAD, "states": {}, "runs": []}), 1, False),
+    ("init board", FakeRS({"head_sha": HEAD, "mode": "init", "states": {"a": "green"}}), 1, False),
+    ("run-only approvals", FakeRS({"head_sha": HEAD, "runs": [{"rubric": "a", "verdict": "approve"}]}), 1, True),
+    ("run-only errors", FakeRS({"head_sha": HEAD, "runs": [{"rubric": "a", "verdict": "error"}]}), 1, False),
+    ("phased rubric missing", SourceRS({"head_sha": HEAD, "states": TEN}, GITHUB), 45830, False),
+    (
+        "phased rubric green",
+        SourceRS({"head_sha": HEAD, "states": {**TEN, "quality-pass": "green"}}, GITHUB),
+        45830,
+        True,
+    ),
+]
+for name, rs, pr, expected in approved_cases:
+    got = tc.ReviewState.ledger_approved(rs, pr, HEAD)
+    print(f"[{'OK ' if got == expected else 'XX '}] ledger_approved, {name}: got={got} want={expected}")
+    fails += got != expected
+
+
+class UnreadRS(FakeRS):
+    def gh_meta(self, pr):
+        return tc.Meta(self._data, "stale")
+
+
+got = tc.ReviewState.ledger_approved(UnreadRS({"head_sha": HEAD, "states": {"a": "green"}}), 1, HEAD)
+print(f"[{'OK ' if not got else 'XX '}] ledger_approved, unreadable scoreboard: got={got} want=False")
+fails += got
+
 # The engine checkout reviews run from decides: one that predates the table requires no new row, so
 # a worker never re-reviews a head its own engine would publish unchanged.
 import os

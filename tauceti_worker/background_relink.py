@@ -126,6 +126,18 @@ def will_follow(env, checkout: Path) -> bool:
     return not (isinstance(row, dict) and int(row.get("deferred", 0) or 0) >= MAX_DEFERRED)
 
 
+def after_round_end(checkout: Path, env, report) -> None:
+    """Record a round end's own relink: a pass that ran resets the deferral count; one that failed
+    or found the tree busy counts as deferred, so the next round end relinks itself sooner.
+
+    Only `deferred is True` means the round end handed the pass to this module (and already
+    requested it); a pass that ran reports how many files it deferred under the same key.
+    """
+    if (report or {}).get("deferred") is True:
+        return
+    request(checkout, env, deferred=report is None or bool(report.get("skipped")))
+
+
 def request(checkout: Path, env, *, deferred=False) -> bool:
     """Ask for a full pass on `checkout`'s tree after this round (the caller holds the lock).
 
@@ -374,7 +386,7 @@ def _prune(state: Path, rows: dict, *, stop) -> None:
 def main(state_dir: str) -> int:
     """The child: prune the worker's Lake store, then relink each requested tree, while holding
     the lock, until done or stopped."""
-    from . import canonical_store
+    from . import canonical_store, expanded_cache
 
     state = worker_state(state_dir)
     try:
@@ -399,7 +411,7 @@ def main(state_dir: str) -> int:
     later = relink_first(state)
     if not later:
         _prune(state, rows, stop=lambda: bool(stopping))
-    done = []
+    done, pools = [], set()
     for checkout, row in rows.items():
         if stopping:
             break
@@ -417,6 +429,8 @@ def main(state_dir: str) -> int:
         if row.get("toolchain"):
             env["ELAN_TOOLCHAIN"] = str(row["toolchain"])  # The checkout itself may be gone.
         report = canonical_store.between_rounds(Path(checkout), lake, env, stop=lambda: bool(stopping))
+        if report is not None:
+            pools.add(expanded_cache.root(env))
         if report is None or not (report.get("incomplete") or report.get("skipped")):
             done.append(checkout)
     if later and not stopping:
@@ -437,4 +451,11 @@ def main(state_dir: str) -> int:
             log(f"canonical store: between-rounds requests not updated: {error}")
     os.ftruncate(fd, 0)
     os.close(fd)
+    # After the lock, so the next round never waits for it: nobody waits for this child, so under
+    # the free-space floor it also prunes the pools its passes published into.
+    from .cache_storage import keep_floor
+
+    for pool in sorted(pools):
+        if not stopping:
+            keep_floor(pool, stop=lambda: bool(stopping))
     return 0

@@ -347,6 +347,16 @@ class PRInfo:
         return self.build_success or (self.self_tested and not self.scope_failed)
 
     @property
+    def review_ready_at(self) -> int | None:
+        """When this head became reviewable, or None when unknown: when its `build` status was posted.
+
+        A self-tested head skips PR CI and never gets that status, so its last update stands in: a push,
+        label or comment restarts the clock, which can only understate the wait."""
+        if self.build_status_at is None and self.self_tested:
+            return _parse_iso8601(self.updated_at)
+        return self.build_status_at
+
+    @property
     def needs_ci_repair(self) -> bool:
         return self.build_failed and not self.self_tested
 
@@ -425,6 +435,7 @@ class Candidate:
     foreign_repair_base: str = ""  # explicit one-PR operator scope; never adds the fork to other stages
     bump_integration_failure: bool = False
     bump_pending: bool = False  # an automatic bump taken before its build finished
+    automatic_bump: bool = False  # the review bot's own bump PR, whose red head has unlimited rounds
     final_resolution: bool = False  # existing own-PR fix or rebase budget is spent; resolve or close
     close_at_review_cap: bool = False  # an owned PR whose review errored MAX_REVIEW_ERRORS times: close it
     partial_history: bool = False  # selected from PR facts; the agent/engine investigates missing history
@@ -1362,7 +1373,7 @@ def classify_survey(
             if published_at is None:
                 sv.reviewable.actionable.append(
                     Candidate(
-                        p.number, p.head_oid, "ready for review, head not cleanly reviewed", ready_at=p.build_status_at
+                        p.number, p.head_oid, "ready for review, head not cleanly reviewed", ready_at=p.review_ready_at
                     )
                 )
             continue
@@ -1377,7 +1388,7 @@ def classify_survey(
                     "ready for review; review history incomplete, investigate in review engine",
                     attempts=counters.read(f"review-err-{p.number}"),
                     budget=MAX_REVIEW_ERRORS,
-                    ready_at=p.build_status_at,
+                    ready_at=p.review_ready_at,
                     partial_history=True,
                 )
                 _file_review_candidate(sv, counters, p, c)
@@ -1397,7 +1408,7 @@ def classify_survey(
                 "ready for review, head not cleanly reviewed",
                 attempts=counters.read(f"review-err-{p.number}"),
                 budget=MAX_REVIEW_ERRORS,
-                ready_at=p.build_status_at,
+                ready_at=p.review_ready_at,
                 preferred_reviewer=_scoreboard_reviewer(m),
                 rereview=str(m.data.get("head_sha") or p.head_oid) != p.head_oid,
                 native_review=hasattr(sv, "source_repository"),
@@ -1475,6 +1486,10 @@ def classify_survey(
                 through = meta.data.get("replies_through")
                 through = through if isinstance(through, int) else 0
                 pending_contest = bool(reply and reply["id"] > through)
+            if not blocking and rs.ledger_approved(p.number, p.head_oid):
+                # The fix-round cap counts rounds without an approval in between, so the heads sent
+                # back before this approval no longer count (work_units._fix_cap_reached).
+                peer_claims.note_approved_head(peer_claims.scope_of(gh), p.number, p.head_oid)
             disp, why = fix_disposition(
                 meta,
                 p.head_oid,
@@ -1559,6 +1574,7 @@ def classify_survey(
             else "bump-mathlib, build red",
             bump_integration_failure=integration,
             bump_pending=pending,
+            automatic_bump=p.automatic_bump,
         )
         per_head = counters.read(f"bump-{p.number}-{p.head_oid[:12]}")
         per_pr = counters.read(f"bump-pr-{p.number}")
