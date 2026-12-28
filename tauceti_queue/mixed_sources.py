@@ -14,6 +14,7 @@ from . import chain, commands
 from .admission_state import AdmissionState
 from .controller import ControllerError
 from .mixed_identity import SourceNumber, source_record
+from .signers import evaluated_listing
 from .store import dumps, loads
 
 log = logging.getLogger(__name__)
@@ -226,6 +227,7 @@ class NativePoller:
         self._lock = threading.Lock()
         self.stopping = threading.Event()
         self._discovery_at = 0
+        self._listing = None  # the signer listing every standing evaluation was last checked against
         # Between full listings, the PRs Forgejo says changed since the newest update time seen
         # (its own clock, less a margin) are listed every pass (`forgejo_recent_listing`).
         self._recent_at = 0
@@ -448,6 +450,25 @@ class NativePoller:
             self.controller.store.update("admission_work", {"id": row["id"]}, observed_version=row["observed_version"])
         self.request_discovery()
 
+    def _signers_changed(self):
+        """Evaluates again what another signer listing decided, live acceptances first; until then
+        `is_current` holds them. Waits for a usable listing, so an outage re-evaluates nothing."""
+        signers = self.registry.native.admission_policy.signers
+        listing = signers.digest()
+        if listing == self._listing or not signers.listed():
+            return
+        with self.controller._lock, self.controller.store.transaction():
+            for row in self.controller.store.rows("admission_work", {"repository": self.state.repository}):
+                if (
+                    row["generation"] != row["evaluated_generation"]
+                    or row["disposition"] == "closed"
+                    or signers.stands(evaluated_listing(row))
+                ):
+                    continue
+                current = self.controller._input_for(self.registry.number(row["number"]))
+                self._reevaluate(row, urgent=bool(current and current["state"] in {"waiting", "reserved"}))
+        self._listing = listing
+
     def is_current(self, number, head):
         work = self.state.get(int(number))
         decision = loads(work["decision"], {}) if work else {}
@@ -457,6 +478,7 @@ class NativePoller:
             and work["generation"] == work["evaluated_generation"]
             and decision.get("review_safe")
             and head not in decision.get("recovery_heads", ())
+            and self.registry.native.admission_policy.signers.stands(evaluated_listing(work))
         )
 
     def invalidate(self, number, **kwargs):
@@ -595,6 +617,7 @@ class NativePoller:
             "approved": 0,
             "errors": [],
         }
+        self._signers_changed()
         if controller.clock() >= self._discovery_at:
             serial = self._serial
             try:
@@ -670,6 +693,8 @@ class NativePoller:
                 self.state.defer(work, retry, type(error).__name__)
             if time.monotonic() - started >= registry.poll_seconds:
                 break
+        # Every PR waits while the signers cannot be listed: say so, with the cause, not only per PR.
+        summary["signers"] = registry.native.admission_policy.signers.status()
         self.last_summary = summary
         controller.store.set_setting("state:forgejo_observation", summary, "native queue policy", controller.clock())
         if summary["evaluated"]:

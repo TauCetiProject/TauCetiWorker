@@ -127,6 +127,7 @@ def kiro_process_env(
         env.pop(key, None)
     for key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "OPENROUTER_MANAGEMENT_KEY"):
         env.pop(key, None)
+    env.pop("XAI_API_KEY", None)
     if env.get("TAUCETI_KIRO_HOME"):
         env["KIRO_HOME"] = env["TAUCETI_KIRO_HOME"]
     if env.get("TAUCETI_KIRO_PROCESS_HOME"):

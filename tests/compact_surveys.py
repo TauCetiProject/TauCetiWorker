@@ -116,6 +116,22 @@ with tempfile.TemporaryDirectory() as tmp:
         with patch("tauceti_worker.github_state.read_survey", return_value=(True, compact)):
             peer = mod.survey(cfg, gh, ReviewState(cfg, gh), counters, stages=["review"])
         assert 1 not in [c.pr for c in peer.reviewable.actionable]
+        # The compact facts reduce every account's boards and name no author. A worker that counts
+        # signers' boards only reads such a PR itself before a board can mark its head reviewed.
+        for author, reviewed in (("outsider", False), ("Reviewer", True)):
+            issues[1][0]["user"] = {"login": author}
+            calls.clear()
+            with (
+                patch.dict(os.environ, {"TAUCETI_SCOREBOARD_SIGNERS": "reviewer"}),
+                patch("tauceti_worker.github_state.read_survey", return_value=(True, compact)),
+            ):
+                state = ReviewState(cfg, gh)
+                signed = mod.survey(cfg, gh, state, counters, stages=["review"])
+                assert (state.ledger_clean_head(1) == head) is reviewed
+            assert (1 not in [c.pr for c in signed.reviewable.actionable]) is reviewed, author
+            assert ("issue", 1) in calls and ("issue", 2) not in calls, "only a PR with a board is read again"
+        del issues[1][0]["user"]
+        calls.clear()
         # A verified local assertion admits review without inventing a green build;
         # missing dedicated policy evidence returns the PR to ordinary CI.
         old_rollup = compact[1]["pr"]["statusCheckRollup"]

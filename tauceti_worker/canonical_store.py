@@ -575,6 +575,15 @@ class Guard:
             self._writable = open_for_writing()
         return self._writable
 
+    def rescan(self):
+        """Forget this guard's `/proc` scan, so the next check scans again.
+
+        A scan describes the moment it ran. An inode some process was writing then may since
+        have been closed and published under a new name, and a freed inode number is reused at
+        once (XFS), so an old scan can call a finished file busy.
+        """
+        self._writable = None
+
     def _count(self, key):
         self.report[key] = self.report.get(key, 0) + 1
 
@@ -644,7 +653,17 @@ def replace(canonical, path):
 
 # Files hashed and then converged together; small enough that one batch fits any budget.
 BATCH = 16
+# Report counters for a file a pass left for a later one; it keeps the pass incomplete.
+DEFERRALS = ("deferred", "deferred_slow", "deferred_busy", "deferred_changed")
 GRACE = 30
+
+
+def exhaustion(name, raw):
+    """The file an exhausted long retry was for: a rebuilt output gets a long retry of its own."""
+    try:
+        return [name, *fingerprint(Path(raw).lstat())]
+    except FileNotFoundError:
+        return None
 
 
 class Pass:
@@ -931,8 +950,11 @@ class Pass:
         elif private and name not in self.suspect and fingerprint(info) not in self.rejected:
             return None  # Private-store-only names are Lake's metadata; not hashed.
         elif private:
-            if self.lake(path, name, info) is False:
+            verdict = self.lake(path, name, info)
+            if verdict is False:
                 self.invalidate(path, name, info, private)  # A corrupt alias Lake could restore.
+            elif verdict is None:
+                self.count("deferred")  # A suspect stays pending until its verdict is known.
             return None
         if verdict is None:
             verdict = self.lake(path, name, info)
@@ -1101,10 +1123,19 @@ def _relink(work, build, sweep_private, delete_setup, limit):
     order = items[split:] + items[:split]
     # Files whose sha256 outlasted an earlier pass: skipped then, retried one per pass, first.
     slow = set(cursor.get("slow") or ()) & {raw for _, raw, _ in items}
-    retry = next((item for item in order if item[1] in slow), None)
+    # Slow files whose long retry timed out too: deferring them again leaves a pass complete.
+    name_of = {raw: name for name, raw, _ in items}
+    recorded_exhausted = cursor.get("exhausted")
+    recorded_exhausted = recorded_exhausted if isinstance(recorded_exhausted, dict) else {}
+    exhausted = {raw for raw, key in recorded_exhausted.items() if raw in slow and key == exhaustion(name_of[raw], raw)}
+    retry = next((item for item in order if item[1] in slow - exhausted), None) or next(
+        (item for item in order if item[1] in slow), None
+    )
     if retry is not None:
         order = [retry] + [item for item in order if item is not retry]
     done = 0
+    deferred = 0
+    swept = False
     last = None
     regranted = False
     deadline = work.deadline
@@ -1173,16 +1204,23 @@ def _relink(work, build, sweep_private, delete_setup, limit):
                         if work.expired():
                             raise TimeoutError("relink budget reached")
                         skipped = False
+                        before = sum(report.get(key, 0) for key in DEFERRALS)
+                        retried = retry is not None and (name, raw) == retry[:2]
                         try:
                             work.decide(Path(raw), name, is_private)
                             slow.discard(raw)
+                            exhausted.discard(raw)
                         except TimeoutError:
                             # Its sha256 did not fit: skip it, retry it first next pass.
                             slow.add(raw)
+                            if retried:
+                                exhausted.add(raw)
                             work.count("deferred_slow")
                             skipped = True
                         done += 1
-                        if retry is None or (name, raw) != retry[:2]:
+                        if sum(report.get(key, 0) for key in DEFERRALS) > before and not (skipped and raw in exhausted):
+                            deferred += 1
+                        if not retried:
                             last = (name, raw)
                             work.deadline = deadline  # The first file's grace is over.
                             if skipped and not regranted:
@@ -1202,9 +1240,14 @@ def _relink(work, build, sweep_private, delete_setup, limit):
             if work.private is not None and (work.private / name).exists():
                 if work.expired():
                     raise TimeoutError("relink budget reached")
+                before = sum(report.get(key, 0) for key in DEFERRALS)
                 with object_lock(work.directory, name, exclusive=True, deadline=work.deadline):
                     work.decide(work.private / name, name, True)
+                if sum(report.get(key, 0) for key in DEFERRALS) > before:
+                    deferred += 1
+                    continue  # A suspect alias stays pending.
             work.suspects_checked.add(name)
+        swept = True
     except TimeoutError:
         pass
     finally:
@@ -1215,8 +1258,10 @@ def _relink(work, build, sweep_private, delete_setup, limit):
             )
     work.deadline = deadline
     suspects = sorted(work.suspect - work.suspects_checked)
-    complete = done >= len(order) and not suspects
+    complete = done >= len(order) and swept and not suspects and not deferred
     report["remaining"] = len(order) - done
+    if deferred:
+        report["deferred_items"] = deferred
     if suspects:
         report["suspects_pending"] = len(suspects)
     state = {}
@@ -1225,6 +1270,9 @@ def _relink(work, build, sweep_private, delete_setup, limit):
         state["after"] = list(last) if last is not None else list(after)
     if slow:
         state["slow"] = sorted(slow)
+    bound = {raw: exhaustion(name_of[raw], raw) for raw in sorted(exhausted & slow)}
+    if bound := {raw: pinned for raw, pinned in bound.items() if pinned is not None}:
+        state["exhausted"] = bound
     if suspects:
         state["suspect"] = suspects
     if state:
@@ -1409,6 +1457,10 @@ def boundary(checkout, env, *, phase, prefix=()):
     )
     if phase == "round-end" and report is not None and not report.get("skipped"):
         (checkout / ".lake" / IN_PROGRESS).unlink(missing_ok=True)  # A quiescent end was relinked.
+    if report and (report.get("published_local") or report.get("published_ci")):
+        from .cache_storage import keep_floor
+
+        keep_floor(pool, prune=False)  # the round waits for this pass: only ask the collector
     return report
 
 
@@ -1464,14 +1516,33 @@ def _logged(phase, run):
 
 
 def sweep(
-    pool, report, *, dry=False, urgent=False, now=None, lifetime, remove, reconcile_budget=60, opened=(), deadline=None
+    pool,
+    report,
+    *,
+    dry=False,
+    urgent=False,
+    now=None,
+    lifetime,
+    remove,
+    reconcile_budget=60,
+    opened=(),
+    deadline=None,
+    stop=None,
+    housekeeping=True,
 ):
     """Evict canonical objects only their own pool names link to, under the exclusive object lock.
 
     Link counts are evidence, not a refcount: a checkout or private store that links an object
     keeps it alive. Names a checkout recorded at a recent relink are kept unless under pressure.
+    ``stop()`` turning true ends the sweep like its deadline; ``report["evicted_objects"]`` counts
+    the objects it evicted. ``housekeeping=False`` leaves expired leases and orphaned sidecars to
+    the collector: their unlocked deletion can race a relink renewing them.
     """
-    from .retention import note, past
+    from .retention import note
+    from .retention import past as expired
+
+    def past(deadline):
+        return expired(deadline) or (stop is not None and stop())
 
     now = time.time() if now is None else now
     directory = store(pool)
@@ -1484,7 +1555,7 @@ def sweep(
     guard = Guard(opened=opened)
     refused = rejected(pool)
     reconciling_until = time.monotonic() + reconcile_budget
-    for lease in (directory / "uses").glob("*.list"):
+    for lease in (directory / "uses").glob("*.list") if housekeeping else ():
         if past(deadline):
             break
         with contextlib.suppress(FileNotFoundError):
@@ -1538,17 +1609,18 @@ def sweep(
                 if dry:
                     freed += info.st_blocks * 512
                     continue
-                for alias in aliases:
-                    guard.unlink(alias, info, recent_ok=True)
+                unlinked = [guard.unlink(alias, info, recent_ok=True) for alias in aliases]
                 sidecar(directory, name).unlink(missing_ok=True)  # Our metadata for the evicted name.
                 freed += info.st_blocks * 512
+                if all(unlinked):
+                    report["evicted_objects"] = report.get("evicted_objects", 0) + 1
         except BlockingIOError:
             note(report, "protected", str(path))
         except FileNotFoundError:
             continue
         except OSError as error:
             note(report, "errors", f"{path}: {error}")
-    for meta in (directory / "meta").glob("*/*.json"):
+    for meta in (directory / "meta").glob("*/*.json") if housekeeping else ():
         if past(deadline):
             break
         with contextlib.suppress(FileNotFoundError):

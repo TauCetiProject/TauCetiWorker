@@ -172,6 +172,7 @@ class Releases(unittest.TestCase):
         self.origin = self.root / "origin"
         (self.origin / "services").mkdir(parents=True)
         shutil.copytree(REPO / "services/queue", self.origin / "services/queue")
+        shutil.copytree(REPO / "services/forgejo-backup", self.origin / "services/forgejo-backup")
         (self.origin / "tauceti_queue").mkdir()
         (self.origin / "tauceti_queue/__init__.py").write_text("")
         (self.origin / ".gitignore").write_text("/tauceti_queue/_revision.py\n/.venv/\n")
@@ -507,6 +508,50 @@ class Releases(unittest.TestCase):
         self.assertEqual(self.cwd(unit), str(release))
         self.assertFalse(hold.exists(), "the hold is lifted after the restart")
 
+    def test_when_idle_holds_claims_while_it_waits_and_through_the_handoff(self):
+        """The hold is placed before anything is installed, so a worker busy with a task takes no
+        other once it ends (the next one goes to another worker), and the release's copy keeps the
+        same hold up to the restart."""
+        import sqlite3
+
+        self.run_script("install-repair.sh", "--instance", "2", "--wait", "10")
+        unit = "tauceti-queue-repair@2.service"
+        pid = self.pid(unit)
+        second = self.commit("second")
+        heartbeat, hold = self.holding_worker()
+        self.claims(("repair-2@host", time.time() + 900, None))
+        seen: dict = {}
+
+        def worker():
+            """The running worker: busy with task 7 when the installer starts; when the task ends it
+            finds the hold and confirms it instead of claiming the next task."""
+            deadline = time.monotonic() + 60
+            while not hold.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            token = json.loads(hold.read_text())["token"]
+            seen["token"] = token
+            seen["releases_when_held"] = len(self.release_dirs(second))
+            time.sleep(2.5)
+            seen["pid_while_claimed"] = self.pid(unit)
+            with sqlite3.connect(self.home / "TauCetiQueue-data/queue.sqlite3") as db:
+                db.execute("UPDATE claims SET released_at = ? WHERE task_id = 7", (time.time(),))
+            beat = json.loads(heartbeat.read_text())
+            heartbeat.write_text(json.dumps({**beat, "state": "held", "hold": token}))
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        log = self.run_script("install-repair.sh", "--instance", "2", "--when-idle", "--wait", "10")
+        thread.join(10)
+        self.assertEqual(seen["releases_when_held"], 0, "the hold is placed before the release is made")
+        self.assertEqual(seen["pid_while_claimed"], pid, "not restarted while the worker held a claim")
+        self.assertEqual(log.count(f"holding new claims for {unit}"), 1, log)
+        self.assertIn(f"keeping the hold on new claims for {unit} (token {seen['token']})", log)
+        self.assertEqual(log.count(f"{unit} confirms the hold and holds no claim"), 2, log)
+        self.assertIn("lifted the hold", log)
+        [release] = self.release_dirs(second)
+        self.assertEqual(self.cwd(unit), str(release))
+        self.assertFalse(hold.exists(), "the hold is lifted after the restart")
+
     def test_when_idle_timeout_lifts_a_hold_the_worker_never_confirmed(self):
         self.run_script("install-repair.sh", "--instance", "2", "--wait", "10")
         unit = "tauceti-queue-repair@2.service"
@@ -518,6 +563,7 @@ class Releases(unittest.TestCase):
         self.assertIn("it has not confirmed the hold yet (worker.json shows state idle)", log)
         self.assertIn("was not restarted", log)
         self.assertEqual(self.pid(unit), pid)
+        self.assertEqual(len(self.release_dirs()), 1, "it gave up before making a release")
         self.assertFalse(hold.exists(), "the worker resumes claiming when the installer gives up")
 
     def test_when_idle_waits_for_another_installers_hold(self):
@@ -649,9 +695,9 @@ class Releases(unittest.TestCase):
         log = self.run_script("install.sh", "--safepoint-timeout", "soon", expect=1)
         self.assertIn("--safepoint-timeout takes a number of seconds", log)
 
-    def test_repair_workers_run_in_the_low_priority_slice(self):
-        """Every repair unit the installer writes runs niced, at the lowest best-effort IO priority and in tauceti-repair.slice, below
-        the fleet's VMs; the slice is installed as it is, naming no release."""
+    def test_repair_workers_run_in_the_repair_slice(self):
+        """Every repair unit the installer writes runs niced, at the lowest best-effort IO priority and in tauceti-repair.slice, whose
+        CPU weight is above the fleet slice's (ref-563); the slice is installed as it is, naming no release."""
         self.run_script("install-repair.sh", "--wait", "10")
         self.run_script("install-repair.sh", "--instance", "2", "--wait", "10")
         for unit in ("tauceti-queue-repair.service", "tauceti-queue-repair@2.service"):
@@ -663,7 +709,7 @@ class Releases(unittest.TestCase):
         slice_unit = (self.units / "tauceti-repair.slice").read_text()
         self.assertEqual(slice_unit, (REPO / "services/queue/tauceti-repair.slice").read_text())
         self.assertNotIn("TauCetiQueue-releases", slice_unit, "the slice must not keep a release alive")
-        self.assertEqual(re.findall(r"^CPUWeight=(\d+)$", slice_unit, re.M), ["10"])
+        self.assertEqual(re.findall(r"^CPUWeight=(\d+)$", slice_unit, re.M), ["1000"])
         self.assertEqual(re.findall(r"^IOWeight=(\d+)$", slice_unit, re.M), ["10"])
         # TauCetiFleet sets memory.high live under its shared ceiling; a unit value would fight it.
         self.assertNotRegex(slice_unit, r"(?m)^Memory(High|Max)=")

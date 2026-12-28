@@ -126,6 +126,7 @@ class GlobalMaintenance(unittest.TestCase):
             ) as query,
             patch.object(work, "dispatch", side_effect=perform),
             patch.object(work, "roadmap_areas", return_value=["NewArea"]) as areas,
+            patch.object(work, "roadmap_core_areas", return_value=frozenset()),
         ):
             result = run_round(self.w, self.opts)
         return result, query, areas
@@ -221,6 +222,7 @@ class GlobalMaintenance(unittest.TestCase):
             ),
             patch.object(work, "dispatch", side_effect=unavailable),
             patch.object(work, "roadmap_areas", return_value=["NewArea"]),
+            patch.object(work, "roadmap_core_areas", return_value=frozenset()),
         ):
             with self.assertRaises(ReviewSourceUnavailable):
                 run_round(self.w, self.opts, use_fleet_focus=False)
@@ -379,6 +381,55 @@ class GlobalMaintenance(unittest.TestCase):
             self.assertTrue(work._fix_cap_reached(self.w, Candidate(10, heads[-1])))
             self.assertNotIn(heads[-1], peer_claims.fixed_heads(scope, 10), "the capped head is not recorded")
 
+    def test_an_approval_resets_the_fix_cap_once(self):
+        from tauceti_worker import peer_claims
+        from tauceti_worker.constants import MAX_FIX_ROUNDS_WITHOUT_APPROVAL
+        from tauceti_worker.survey import Candidate
+
+        shared = tempfile.TemporaryDirectory()
+        self.addCleanup(shared.cleanup)
+        with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=shared.name):
+            scope = work._claim_scope(self.w)
+            heads = [f"{n:040x}" for n in range(1, 2 * MAX_FIX_ROUNDS_WITHOUT_APPROVAL + 2)]
+            for head in heads[:MAX_FIX_ROUNDS_WITHOUT_APPROVAL]:
+                self.assertFalse(work._fix_cap_reached(self.w, Candidate(10, head)))
+            approved = "a" * 40
+            self.assertTrue(peer_claims.note_approved_head(scope, 10, approved))
+            self.assertEqual(peer_claims.fixed_heads(scope, 10), set(), "the approval starts a fresh count")
+            after = heads[MAX_FIX_ROUNDS_WITHOUT_APPROVAL : 2 * MAX_FIX_ROUNDS_WITHOUT_APPROVAL]
+            for head in after[:2]:
+                self.assertFalse(work._fix_cap_reached(self.w, Candidate(10, head)))
+            # A survey replaying the same approval from a cached scoreboard keeps the later rounds.
+            self.assertFalse(peer_claims.note_approved_head(scope, 10, approved))
+            self.assertEqual(peer_claims.fixed_heads(scope, 10), set(after[:2]))
+            for head in after[2:]:
+                self.assertFalse(work._fix_cap_reached(self.w, Candidate(10, head)))
+            self.assertTrue(work._fix_cap_reached(self.w, Candidate(10, heads[-1])), "the cap is reached again")
+            self.assertFalse(peer_claims.note_approved_head(scope, 11, ""), "no head, no record")
+        self.assertFalse(peer_claims.note_approved_head("forgejo:one/project", 10, approved), "no shared directory")
+
+    def test_an_approval_during_the_claim_cancels_the_fix_cap_closure(self):
+        from tauceti_worker import peer_claims
+        from tauceti_worker.constants import MAX_FIX_ROUNDS_WITHOUT_APPROVAL
+
+        shared = tempfile.TemporaryDirectory()
+        self.addCleanup(shared.cleanup)
+        sv, c, _ = self.spent_fixture()
+        self.counter_values.clear()
+        with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=shared.name):
+            scope = work._claim_scope(self.w)
+            for n in range(MAX_FIX_ROUNDS_WITHOUT_APPROVAL):
+                peer_claims.note_fixed_head(scope, 10, f"{n:040x}")
+
+            def claim(*args, **kwargs):
+                peer_claims.note_approved_head(scope, 10, "a" * 40)  # a peer records an approval
+                return True
+
+            self.w.claims.begin_branch_work = Mock(side_effect=claim)
+            with patch.object(work, "gh_run") as mutation:
+                self.assertNotEqual(work._close_capped_pr(self.w, sv, c), 0)
+            mutation.assert_not_called()
+
     def test_the_fix_cap_closes_a_maintained_pr(self):
         from tauceti_worker import peer_claims
         from tauceti_worker.constants import MAX_FIX_ROUNDS_WITHOUT_APPROVAL
@@ -492,14 +543,32 @@ class GlobalMaintenance(unittest.TestCase):
 
         prepared = Survey(worker_id="test", roadmap_only="Algebra")
         prepared._round_scope = (False, True)
-        prepared.roadmap_backpressure = True
+        prepared.count_account({"forgejo": None})
         self.opts.only = ["roadmap"]
         with (
             patch.dict(os.environ, {"TAUCETI_WORKER_FORGES": "both", "TAUCETI_NEW_PR_FORGE": "github"}),
             patch("tauceti_worker.multi_source.run_round", return_value=0) as global_round,
+            patch.object(work, "log") as logged,
         ):
             self.assertEqual(run_round(self.w, self.opts, prepared_survey=prepared), 0)
         self.assertFalse(global_round.call_args.kwargs["use_fleet_focus"])
+        logged.assert_any_call("Fleet roadmap focus: open PR count incomplete; selecting global maintenance")
+
+    def test_missing_count_and_claimed_maintenance_preserve_collision(self):
+        from tauceti_worker.survey import Candidate, Survey
+
+        prepared = Survey(worker_id="test", roadmap_only="auto")
+        prepared._round_scope = (True, False)
+        prepared.count_account({"forgejo": None})
+        prepared.needs_fix.actionable = [Candidate(10, HEAD)]
+        self.opts.only = ["fix", "roadmap"]
+        with (
+            patch.object(work, "_branch_claimed_elsewhere", return_value=True),
+            patch.object(work, "dispatch") as dispatch,
+            self.assertRaisesRegex(ClaimCollision, "open PR count is incomplete"),
+        ):
+            run_round(self.w, self.opts, prepared_survey=prepared)
+        dispatch.assert_not_called()
 
     def test_priority_labelled_reviews_come_before_all_other_pr_work(self):
         from tauceti_worker.config import NoProgress as Declined

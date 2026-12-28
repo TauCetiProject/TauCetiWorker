@@ -99,6 +99,7 @@ roadmap pull requests across those member areas together.
 | `--roadmap-targets FILE` | The [target list](target-lists.md) chooses the item, restricted to the members a draw could pick (roadmap areas now, outside `--roadmap-skip`), as it is restricted to the area of `--roadmap-only AREA`. Items under a member that has not merged wait for it; when the list offers nothing else the round ends before any claim or model, naming the areas its eligible items are in. No area is drawn; the prompt names the umbrella but adds no section sentence, since the item is assigned. Maintenance still covers every member. |
 | `--pr N[,N...]` | The named pull requests override the umbrella, as they override an area. |
 | Fleet roadmap focus | Not applied: an umbrella is an explicit `--roadmap-only`. |
+| `--all-roadmaps` | Makes no difference: members are drawn whether or not they are core. |
 | `--extra-roadmap-prompt TEXT` | Still added, steering the choice of target within the drawn area. |
 | `--source PATH_OR_URL` | Refused before any model starts: it needs one roadmap area. |
 

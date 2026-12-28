@@ -33,6 +33,7 @@ from tauceti_queue.ci_requests import RequestLedger
 from tauceti_queue.controller import Controller
 from tauceti_queue.fakes import FakeClock
 from tauceti_queue.forgejo_source import ForgejoSourceAdapter, NativeAdmissionPolicy, NativePublishers
+from tauceti_queue.signers import Signers
 from tauceti_queue.source_ci import SourceCandidateCI
 from tauceti_queue.store import Store
 from tauceti_worker.source_identity import SourceActor
@@ -59,7 +60,9 @@ class Integration(unittest.TestCase):
             queue_actor = SourceActor.from_native(repository.forge, api.current_user())
             identity = RepositoryIdentity(repository, row["id"])
             publishers = NativePublishers(identity, frozenset({queue_actor.principal}))
-            admission = NativeAdmissionPolicy(publishers, rubrics=("proof",), prefix="Math/", allow_files=())
+            admission = NativeAdmissionPolicy(
+                publishers, rubrics=("proof",), prefix="Math/", allow_files=(), signers=Signers.unchecked()
+            )
             clone = root / "controller"
             subprocess.run(["git", "init", "-q", str(clone)], check=True, capture_output=True)
             source = ForgejoSourceAdapter(identity, api, clone, token=tokens["queue"], admission_policy=admission)

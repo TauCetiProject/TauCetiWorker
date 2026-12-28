@@ -19,10 +19,11 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from tauceti_tools.forge import RepositoryRef
+from tauceti_tools.roadmap_labels import label_key
 
-from . import peer_claims
+from . import incidents, peer_claims
 from .bump_push import service as bump_push_service
-from .config import Config, log, roadmap_only, roadmap_skip
+from .config import Config, log, progress_skip, progress_strategy, roadmap_only, roadmap_skip
 from .config import max_open_prs as configured_max_open_prs
 from .constants import (
     AUTO_STAGES,
@@ -45,6 +46,7 @@ from .constants import (
     PROGRESS,
     PROGRESS_ATTEMPT_GAP,
     PROGRESS_ERROR_KEY,
+    PROGRESS_FLAGS_KEY,
     PROGRESS_REF,
     PROGRESS_TTL,
     REVIEW_AFFINITY_GRACE_S,
@@ -473,7 +475,7 @@ def _review_error_state(counters, p, attempts: int, now: float) -> str:
 
 def _suppress_uncounted(kind, c, error) -> None:
     """Hold back a candidate whose attempts cannot be counted: its budget may be spent."""
-    kind.suppressed.append(replace(c, reason=f"{c.reason}; {error}", budget=0))
+    kind.suppressed.append(replace(c, reason=f"{c.reason}; {error}", budget=0, budget_unread=True))
 
 
 def _file_review_candidate(sv, counters, p, c) -> None:
@@ -577,6 +579,16 @@ class PRInfo:
         return self.build_success or (self.self_tested and not self.scope_failed)
 
     @property
+    def review_ready_at(self) -> int | None:
+        """When this head became reviewable, or None when unknown: when its `build` status was posted.
+
+        A self-tested head skips PR CI and never gets that status, so its last update stands in: a push,
+        label or comment restarts the clock, which can only understate the wait."""
+        if self.build_status_at is None and self.self_tested:
+            return _parse_iso8601(self.updated_at)
+        return self.build_status_at
+
+    @property
     def needs_ci_repair(self) -> bool:
         return self.build_failed and not self.self_tested
 
@@ -652,9 +664,11 @@ class Candidate:
     ready_at: int | None = None  # when this exact review unit became actionable
     preferred_reviewer: str = ""  # latest scoreboard publisher; gets a short first refusal
     rebase_budget_key: str = ""  # immutable budget chosen by this survey, including its verified progress epoch
+    budget_unread: bool = False  # attempts set to the cap only because the stored count could not be read
     foreign_repair_base: str = ""  # explicit one-PR operator scope; never adds the fork to other stages
     bump_integration_failure: bool = False
     bump_pending: bool = False  # an automatic bump taken before its build finished
+    automatic_bump: bool = False  # the review bot's own bump PR, whose red head has unlimited rounds
     final_resolution: bool = False  # existing own-PR fix or rebase budget is spent; resolve or close
     close_at_review_cap: bool = False  # an owned PR whose review errored MAX_REVIEW_ERRORS times: close it
     partial_history: bool = False  # selected from PR facts; the agent/engine investigates missing history
@@ -671,6 +685,8 @@ class Candidate:
     progress: dict | None = field(
         default=None, repr=False, compare=False
     )  # current claimed-PR baseline; never persisted
+    # A roadmap round's finding that its item is already in the library (credit_findings.Finding).
+    credit_finding: object | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -771,7 +787,7 @@ class Survey:
         if umbrella is None:
             return in_scope(pr.labels, pr.target_focuses, pr.head_ref, self.roadmap_only, self.roadmap_skip)
         areas = roadmap_focuses(pr.labels, pr.target_focuses, pr.head_ref)
-        return not areas or bool(areas & umbrella.scope)
+        return not areas or bool(areas & {label_key(area) for area in umbrella.scope})
 
     def owns(self, pr: PRInfo) -> bool:
         # Qualified source records cannot fall back to a GitHub display login.
@@ -821,6 +837,18 @@ class Survey:
     def own_open(self) -> int:
         """This survey's own forge's share of n_mine_open."""
         return self._own_open
+
+    @property
+    def open_count_complete(self) -> bool:
+        """Whether n_mine_open counts every project forge; an unknown count blocks authoring. A
+        failed survey's count is unknown."""
+        return not self.github_failed and None not in self._account_others.values()
+
+    @property
+    def open_totals_complete(self) -> bool:
+        """Whether n_open_nondraft and the status-label totals count every surveyed forge's
+        current listing; `_stale_totals` names the forges whose fallback listing they leave out."""
+        return not getattr(self, "_stale_totals", ())
 
     def count_account(self, others: dict[str, int | None]) -> None:
         """Judge authoring against the account's open PRs on every forge: `others` maps each other
@@ -896,19 +924,22 @@ def roadmap_open_count(prs: list[PRInfo], only: str, skip: list[str], within=Non
     or an unresolved ``roadmap/`` branch counts in every scope so the safety limit cannot fail open.
     A PR is counted once. ``within``, for an umbrella (docs/umbrellas.md), is its member areas
     outside the skip list: a PR in any of them counts, and ``only`` (the umbrella's name) does not.
+    Focuses are label keys, which shorten a name too long for a GitHub label, so every area name
+    here is compared through ``label_key``.
     """
 
     def focuses(p: PRInfo):
         return roadmap_focuses(p.labels, p.target_focuses, p.head_ref)
 
     if within is not None:
-        within = set(within) - set(skip)
+        within = {label_key(area) for area in set(within) - set(skip)}
         return sum((areas := focuses(p)) is None or bool(areas & within) for p in prs)
 
     if only not in ("", "any", "auto"):
-        return sum((areas := focuses(p)) is None or only in areas for p in prs)
+        key = label_key(only)
+        return sum((areas := focuses(p)) is None or key in areas for p in prs)
 
-    skipped = set(skip)
+    skipped = {label_key(area) for area in skip}
     return sum((areas := focuses(p)) is None or bool(areas - skipped) for p in prs)
 
 
@@ -1052,6 +1083,25 @@ def progress_argv(state: Path, *args: str) -> list[str]:
     ]
 
 
+def progress_flags_reason() -> str:
+    return (
+        f"{PROGRESS} at {PROGRESS_REF[:12]} rejected the `plan` flags that progress_strategy and "
+        "progress_skip add; set TAUCETI_PROGRESS_REF to a revision that has them, or unset both "
+        f"settings (not retried on this revision; clear state/{PROGRESS_FLAGS_KEY} to retry)"
+    )
+
+
+def progress_poll_wait(cfg: Config, counters: Counters, delay: float, reason: str) -> None:
+    """Under the threshold strategy, hold the next plan for `delay` seconds and keep why for the survey."""
+    counters.write("progress-poll-at", int(time.time() + delay))
+    try:
+        cache = cfg.state / "cache" / "progress-poll.json"
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps({"reason": reason}))
+    except OSError:
+        pass
+
+
 def progress_due(cfg: Config, counters: Counters) -> tuple[bool, str]:
     """Is a roadmap progress report due? `(due, reason)`.
 
@@ -1081,10 +1131,15 @@ def progress_due(cfg: Config, counters: Counters) -> tuple[bool, str]:
         if prepared["actor"] != selected:
             return False, "prepared progress belongs to another GitHub actor"
         if prepared.get("retry_at", 0) > time.time():
+            if prepared.get("place"):
+                return False, "prepared progress report waiting for a place under progress_max_open"
             return False, "prepared progress publication waiting for reconciliation"
         return True, "prepared progress report ready to resume publication"
     if (cfg.state / "progress/work/publication.json").exists():
         return False, "prepared progress receipt needs recovery; files preserved"
+    threshold = progress_strategy() == "threshold"
+    if (threshold or progress_skip()) and counters.read(PROGRESS_FLAGS_KEY):
+        return False, progress_flags_reason()
     if (retry_at := counters.read("progress-docs-retry-at")) > time.time():
         when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(retry_at))
         return (
@@ -1095,7 +1150,7 @@ def progress_due(cfg: Config, counters: Counters) -> tuple[bool, str]:
         return False, "progress mechanical work is cooling down; prose cadence remains unspent"
     cache = cfg.state / "cache" / "progress-due.json"
     try:
-        if cache.exists() and (time.time() - cache.stat().st_mtime) < PROGRESS_TTL:
+        if not threshold and cache.exists() and (time.time() - cache.stat().st_mtime) < PROGRESS_TTL:
             d = json.loads(cache.read_text())
             return bool(d.get("due")), str(d.get("reason") or "")
     except (OSError, ValueError):
@@ -1113,6 +1168,17 @@ def progress_due(cfg: Config, counters: Counters) -> tuple[bool, str]:
             f"progress rounds have failed {counters.read(PROGRESS_ERROR_KEY)}x; "
             f"backing off (clear state/{PROGRESS_ERROR_KEY} to retry)"
         )
+
+    if threshold:
+        # No `due` here: the strategy has no project-wide cadence to ask about. The round's `plan` is
+        # the poll, and the round sets when the next one is worth making (progress_poll_wait).
+        if (poll_at := counters.read("progress-poll-at")) > time.time():
+            try:
+                reason = str(json.loads((cfg.state / "cache" / "progress-poll.json").read_text())["reason"])
+            except (OSError, ValueError, KeyError, TypeError):
+                reason = "no roadmap qualified at the last threshold plan"
+            return False, f"{reason}; next plan after {time.strftime('%H:%M UTC', time.gmtime(poll_at))}"
+        return True, "threshold plan: looking for a roadmap to report on"
 
     try:
         proc = subprocess.run(progress_argv(cfg.state, "due"), capture_output=True, text=True, timeout=300)
@@ -1361,6 +1427,7 @@ def classify_survey(
     from .review_runtime import pending_reviews
 
     enabled = set(enabled)
+    source = incidents.source_of(gh)
     pending = (pending_reviews(cfg) if deep else set()) if pending is None else pending
     prs = sv.open_prs
 
@@ -1486,7 +1553,6 @@ def classify_survey(
         if foreign:
             c.foreign_repair_base = integration
             c.reason = "explicitly scoped foreign-fork integration repair"
-        unreadable = False
         try:
             if budget_error:
                 raise RebaseBudgetUnavailable(budget_error)
@@ -1500,11 +1566,13 @@ def classify_survey(
         except RebaseBudgetUnavailable as error:
             c.reason = f"{reason}; {error}"
             c.attempts = MAX_REBASE_ATTEMPTS
-            unreadable = True
+            c.budget_unread = True
         c.budget = 1 if foreign else MAX_REBASE_ATTEMPTS
-        if (
+        if held := incidents.declined("rebase", p.number, p.head_oid, source):
+            c.reason = incidents.HELD
+        elif (
             c.attempts >= c.budget
-            and not (foreign or handoff or unreadable)
+            and not (foreign or handoff or c.budget_unread)
             and sv.owns(p)
             # Closure waits until every reserved attempt has completed, as for fix: a peer's attempt in
             # progress may yet be refunded, and one a stopped worker abandoned never completes.
@@ -1515,7 +1583,7 @@ def classify_survey(
             c.reason = "rebase attempts spent; close the authored PR"
             sv.rebaseable.actionable.append(c)
             continue
-        (sv.rebaseable.suppressed if c.attempts >= c.budget else sv.rebaseable.actionable).append(c)
+        (sv.rebaseable.suppressed if held or c.attempts >= c.budget else sv.rebaseable.actionable).append(c)
 
     # 2) review: non-draft, build-green. Eligible when the head is NOT cleanly reviewed (a new commit
     #    or an errored round → normal review; no round budget here, CI retires a non-converging PR),
@@ -1571,7 +1639,7 @@ def classify_survey(
             if published_at is None:
                 sv.reviewable.actionable.append(
                     Candidate(
-                        p.number, p.head_oid, "ready for review, head not cleanly reviewed", ready_at=p.build_status_at
+                        p.number, p.head_oid, "ready for review, head not cleanly reviewed", ready_at=p.review_ready_at
                     )
                 )
             continue
@@ -1586,7 +1654,7 @@ def classify_survey(
                     "ready for review; review history incomplete, investigate in review engine",
                     attempts=counters.read(f"review-err-{p.number}"),
                     budget=MAX_REVIEW_ERRORS,
-                    ready_at=p.build_status_at,
+                    ready_at=p.review_ready_at,
                     partial_history=True,
                 )
                 _file_review_candidate(sv, counters, p, c)
@@ -1606,7 +1674,7 @@ def classify_survey(
                 "ready for review, head not cleanly reviewed",
                 attempts=counters.read(f"review-err-{p.number}"),
                 budget=MAX_REVIEW_ERRORS,
-                ready_at=p.build_status_at,
+                ready_at=p.review_ready_at,
                 preferred_reviewer=_scoreboard_reviewer(m),
                 rereview=str(m.data.get("head_sha") or p.head_oid) != p.head_oid,
                 native_review=hasattr(sv, "source_repository"),
@@ -1671,10 +1739,12 @@ def classify_survey(
                         continue
                     completed = completed_attempts(counters, f"fix-{p.number}-{p.head_oid[:12]}")
                     c.final_resolution = completed >= c.budget - 1 and sv.owns(p) and not p.automatic_bump
+                    if held := incidents.declined("fix", p.number, p.head_oid, source):
+                        c.reason, c.final_resolution = incidents.HELD, False
                     # With every attempt reserved, only closure is left, and only on completed attempts.
                     (
                         sv.needs_fix.suppressed
-                        if c.attempts >= c.budget and not (c.final_resolution and completed >= c.budget)
+                        if held or (c.attempts >= c.budget and not (c.final_resolution and completed >= c.budget))
                         else sv.needs_fix.actionable
                     ).append(c)
                 continue
@@ -1696,6 +1766,10 @@ def classify_survey(
                 through = meta.data.get("replies_through")
                 through = through if isinstance(through, int) else 0
                 pending_contest = bool(reply and reply["id"] > through)
+            if not blocking and rs.ledger_approved(p.number, p.head_oid):
+                # The fix-round cap counts rounds without an approval in between, so the heads sent
+                # back before this approval no longer count (work_units._fix_cap_reached).
+                peer_claims.note_approved_head(peer_claims.scope_of(gh), p.number, p.head_oid)
             disp, why = fix_disposition(
                 meta,
                 p.head_oid,
@@ -1706,6 +1780,12 @@ def classify_survey(
                 unlimited=p.automatic_bump,
             )
             if disp == "skip":
+                continue
+            if disp in ("actionable", "exhausted") and incidents.declined("fix", p.number, p.head_oid, source):
+                sv.fix_waiting.append((p.number, incidents.HELD))
+                sv.needs_fix.suppressed.append(
+                    Candidate(p.number, p.head_oid, incidents.HELD, attempts=per_head, budget=MAX_FIX_ATTEMPTS)
+                )
                 continue
             if disp == "actionable":
                 c = Candidate(
@@ -1751,7 +1831,9 @@ def classify_survey(
             _suppress_uncounted(sv.red_ci, c, error)
             continue
         c.attempts, c.budget = per_head, MAX_CI_ATTEMPTS
-        if per_head >= MAX_CI_ATTEMPTS or per_pr >= MAX_CI_PR_ATTEMPTS:
+        if held := incidents.declined("fix-ci", p.number, p.head_oid, source):
+            c.reason = incidents.HELD
+        if held or per_head >= MAX_CI_ATTEMPTS or per_pr >= MAX_CI_PR_ATTEMPTS:
             sv.red_ci.suppressed.append(c)
         else:
             sv.red_ci.actionable.append(c)
@@ -1790,6 +1872,7 @@ def classify_survey(
             else "bump-mathlib, build red",
             bump_integration_failure=integration,
             bump_pending=pending,
+            automatic_bump=p.automatic_bump,
         )
         try:
             per_head = counters.read(f"bump-{p.number}-{p.head_oid[:12]}")

@@ -21,7 +21,7 @@ from unittest.mock import Mock, patch
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 survey_mod = importlib.import_module("tauceti_worker.survey")
-from tauceti_worker import agents, work_units
+from tauceti_worker import agents, incidents, work_units
 from tauceti_worker import github_transport as transport
 from tauceti_worker.config import GitHubUnavailable, NoProgress
 
@@ -794,6 +794,15 @@ class SharedAttemptsTests(unittest.TestCase):
                 kind = classify()
                 self.assertEqual((kind.actionable, [c.pr for c in kind.suppressed]), ([], [7]))
                 self.assertIn(f"{name} is malformed", kind.suppressed[0].reason)
+                if stage in incidents.STAGES:
+                    # An uncounted budget is not a spent one: a round leaves no `budget-spent` record.
+                    records = self.root / "incidents"
+                    worker = SimpleNamespace(gh=None, counters=self.counters("surveyor"))
+                    sv = survey_mod.Survey(worker_id="test")
+                    sv.kind(stage).suppressed = kind.suppressed
+                    with patch.dict(os.environ, {"TAUCETI_INCIDENTS_DIR": str(records)}):
+                        work_units.note_spent_budgets(worker, sv, SimpleNamespace(dry_run=False, prs=()))
+                    self.assertFalse(records.exists())
                 (self.shared / name).unlink()
 
     def test_a_refund_leaves_an_unreadable_counter_charged(self):

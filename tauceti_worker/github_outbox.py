@@ -252,6 +252,9 @@ def prepare(argv, env, cwd=None, input=None):
     if args[:2] == ["pr", "create"]:
         context["repository"] = _flag(args, "--repo", "-R")
         context["head"] = _flag(args, "--head", "-H")
+        if owner := env.get("TAUCETI_CLAIM_OWNER"):
+            # The round's own lease (overlap-fix), released when the round ends: see drain().
+            context["claim_owner"] = owner
         if not context["head"]:
             git_dir = Path(cwd or os.getcwd()) / ".git"
             try:
@@ -848,6 +851,23 @@ def reconcile(value, env):
     return None
 
 
+def suppressed(value, env):
+    """The switch that turns off this retained worker-owned publication, or None if it may go out."""
+    from .config import reactions_enabled
+    from .constants import CONTEST_CLAIM_EMOJI
+
+    args = value["argv"]
+    if (
+        not reactions_enabled(env)
+        and args[:3] == ["api", "-X", "POST"]
+        and len(args) > 3
+        and re.fullmatch(r"/?repos/[^/]+/[^/]+/pulls/comments/\d+/reactions", args[3])
+        and "content=" + CONTEST_CLAIM_EMOJI in args
+    ):
+        return "TAUCETI_REACTIONS"
+    return None
+
+
 def drain(env=None):
     env = dict(os.environ if env is None else env)
     remaining = []
@@ -884,6 +904,12 @@ def drain(env=None):
                 # Older proxies retained label edits, which nothing can reconcile.
                 archive(path, value, "Label edits are not retained publications")
                 continue
+            switch = suppressed(value, env)
+            if switch:
+                # Dropped, not held: a later round re-posts the claim if wanted.
+                path.unlink()
+                tr.event({"kind": "publication_suppressed", "intent": path.stem, "switch": switch})
+                continue
             destination = target(value)
             if value.get("retry_at", 0) > time.time():
                 remaining.append(path.stem)
@@ -903,7 +929,11 @@ def drain(env=None):
             # A retained description is the whole text as it stood when written. Whatever became
             # of its last attempt, it is checked against the live one before it is sent again.
             description = bool(description_target(value))
-            if not allowed or optional_resolution or fork_operation or description:
+            # A PR creation made under a per-round lease (TAUCETI_CLAIM_OWNER, overlap-fix) is only
+            # reconciled, never sent again: the lease ended with its round, so another worker may
+            # already have taken the target and opened its own repair.
+            leased = value["argv"][:2] == ["pr", "create"] and bool(value.get("context", {}).get("claim_owner"))
+            if not allowed or optional_resolution or fork_operation or description or leased:
                 applied = reconcile(value, env)
                 if applied is True:
                     if fork_operation:
@@ -918,6 +948,9 @@ def drain(env=None):
                     continue
                 if applied == "permanent_failure":
                     archive(path, value, "Review-thread resolution unavailable for this account or target")
+                    continue
+                if leased and applied is False:
+                    archive(path, value, "Its round's claim lease has ended; PR creation not replayed")
                     continue
                 allowed = applied is False
             if not allowed:

@@ -279,14 +279,27 @@ def parked_window(cfg, plan):
     return None
 
 
-def save(cfg, actor, version):
+def save(cfg, actor, version, *, place=False):
+    """The receipt for freshly written bodies. `place`: the report has lost its place under
+    progress_max_open and is published only once a new count finds it one."""
     work = cfg.state / "progress/work"
     value = {"actor": actor.lower(), "files": fingerprints(work), "version": version, "retry_at": 0}
+    if place:
+        value["place"] = True
     tr.atomic(work / "publication.json", value)
     return value
 
 
+def wait_for_place(cfg, value, delay):
+    """No place under progress_max_open yet: look again in `delay` seconds, charging nothing."""
+    value = {**value, "place": True, "retry_at": time.time() + delay}
+    tr.atomic(cfg.state / "progress/work/publication.json", value)
+    return value
+
+
 def defer(cfg, value):
+    """Charge an attempt at publication, which is made with a place, whatever `save` said."""
+    value = {k: v for k, v in value.items() if k != "place"}
     value = {
         **value,
         "started": value.get("started") or time.time(),

@@ -230,6 +230,18 @@ class RoundResources:
             )
             current["cpu_complete"] = True
             self.publish(current, complete=True)
+            if self.activity_id:
+                from .activity import emit
+
+                # The same figures as the log line below, kept in the activity database (ref-441).
+                emit(
+                    "resource_report",
+                    key=self.activity_id + ":resources",
+                    round_id=self.activity_id,
+                    wall_seconds=current["elapsed_seconds"],
+                    cpu_seconds=current["cpu_seconds"],
+                    max_rss_bytes=current["max_process_rss_bytes"],
+                )
             log(
                 f"resources: {current['elapsed_seconds']:.1f}s wall, {current['cpu_seconds']:.1f}s CPU "
                 f"({current['average_cpu_percent']:.1f}% average; 100%=one core), "

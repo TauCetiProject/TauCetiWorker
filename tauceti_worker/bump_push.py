@@ -42,8 +42,8 @@ class Unavailable(Exception):
 PROMPT = (
     "\nPushes to this bump branch go through the queue service, which accepts only commits that descend "
     "from the branch head you started from, and files outside `TauCeti/` that match the branch or current "
-    "main. Integrate main with `git merge origin/main`, never `git rebase`; this overrides any earlier "
-    "statement that rebasing is fine. Do not change the pins, `.github/`, the lakefile or any file "
+    "main. When you integrate main, use `git merge origin/main`, never `git rebase`; this overrides any "
+    "earlier statement that rebasing is fine. Do not change the pins, `.github/`, the lakefile or any file "
     "outside `TauCeti/` yourself.\n"
 )
 

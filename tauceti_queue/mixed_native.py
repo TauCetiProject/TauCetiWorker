@@ -61,17 +61,20 @@ class MixedNativePolicy(NativeAdmissionPolicy):
 class MixedNativeSource(ForgejoSourceAdapter):
     def __init__(self, profile, config, clone, *, client=None, token=None, clock):
         from .mixed_profile import credential
+        from .signers import forgejo_signers
 
         root = config.admission_lean_root
+        client = client or profile.client()
         admission = MixedNativePolicy(
             profile.publishers(),
             rubrics=config.admission_rubrics.split(","),
             prefix=root.replace(".", "/") + "/",
             allow_files=policy.default_allow_files(root) + [s for s in config.admission_extra_files.split(",") if s],
+            signers=forgejo_signers(config.forgejo_admission_signers, client, clock=clock),
         )
         super().__init__(
             profile.forgejo,
-            client or profile.client(),
+            client,
             clone,
             token=token or credential(profile.token_file),
             admission_policy=admission,

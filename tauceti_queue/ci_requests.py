@@ -179,14 +179,17 @@ class RequestLedger:
                 raise MissingCandidateObjects(missing)
             raise ValueError("accepted source commit objects are unavailable")
         tree = self._git("rev-parse", attempt["head_sha"] + "^{tree}").decode("ascii").strip()
-        raw = commit = descriptor = None
-        if len(members) > cc.MAX_MEMBERS:
-            raw = cc.member_manifest_bytes(self.epoch, attempt["request_id"], members)
-            heads = tuple(dict.fromkeys(member.head for member in members))
-            _, commit = manifest_objects(raw, heads, epoch=self.epoch, request_id=attempt["request_id"])
-            descriptor = cc.MemberManifest(
-                git_object("commit", commit), hashlib.sha256(raw).hexdigest(), len(members), len(raw)
-            )
+        # Every new request retains its members through one manifest commit whose parents are the
+        # accepted heads, so retention is two refs (candidate and manifest) whatever the batch size.
+        # Forgejo runs its hooks once per new ref, at 2 to 4 s each when loaded, and its proxy cuts
+        # a push at 60 s; one ref per member made a 50-member batch six pushes (decision 391).
+        # Inline per-member requests frozen before this remain loadable and keep their refs.
+        raw = cc.member_manifest_bytes(self.epoch, attempt["request_id"], members)
+        heads = tuple(dict.fromkeys(member.head for member in members))
+        _, commit = manifest_objects(raw, heads, epoch=self.epoch, request_id=attempt["request_id"])
+        descriptor = cc.MemberManifest(
+            git_object("commit", commit), hashlib.sha256(raw).hexdigest(), len(members), len(raw)
+        )
         request = cc.CandidateRequest(
             attempt["request_id"],
             self.epoch,

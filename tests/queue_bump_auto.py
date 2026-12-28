@@ -25,6 +25,7 @@ from tauceti_queue import bump_auto  # noqa: E402
 from tauceti_queue.admission import AdmissionPolicy, AdmissionPoller  # noqa: E402
 from tauceti_queue.controller import VERDICT_CONTEXTS  # noqa: E402
 from tauceti_queue.fakes import make_controller  # noqa: E402
+from tauceti_queue.signers import Signers  # noqa: E402
 from tauceti_queue.store import loads  # noqa: E402
 
 PROJECT = "TauCetiProject/TauCeti"
@@ -608,7 +609,7 @@ class Admission(BumpAutoCase):
             self.controller,
             self.github,
             PROJECT,
-            AdmissionPolicy(rubrics=["correctness"], prefix="TauCeti/", allow_files=[]),
+            AdmissionPolicy(rubrics=["correctness"], prefix="TauCeti/", allow_files=[], signers=Signers.unchecked()),
             clock=self.clock,
         )
 

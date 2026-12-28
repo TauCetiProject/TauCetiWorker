@@ -149,6 +149,7 @@ elif args[0]=='rev-list': print('b'*40+'\\n'+'c'*40)
     assert not Path(launched[0][1]["env"]["LAKE_CONFIG"]).exists()  # cleaned after the agent exits
     assert all(r["cwd"] == str(co) for r in records)
     assert launched[0][1]["env"].get(agents.PR_CACHE_INSTALLED) == "1"  # the agent's wrapper skips its fetch
+    assert launched[0][1]["env"].get(agents.PR_CACHE_PREPARED) == "a" * 40  # HEAD is main: one commit
     print("[OK] TauCeti's cache fetched before launch in the selected workspace, Mathlib never")
 
     rc, records, _ = run("Mathlib-fail")
@@ -179,14 +180,17 @@ elif args[0]=='rev-list': print('b'*40+'\\n'+'c'*40)
     assert records[1]["args"][-4:] == ["--rev", "b" * 40, "--toolchain", "leanprover/lean4:v4.35.0-rc3"]
     assert records[2]["args"][-4:] == ["--rev", "c" * 40, "--toolchain", "leanprover/lean4:v4.35.0-rc3"]
     assert launched[0][1]["env"].get(agents.PR_CACHE_INSTALLED) == "1"
+    # tauceti-verify compares the checkout's merge base with these: HEAD, then main as prepared.
+    assert launched[0][1]["env"].get(agents.PR_CACHE_PREPARED) == "a" * 40 + " " + "b" * 40
     rc, records, text = run("workspace-error")
     assert rc == 0 and len(launched) == 1 and len(records) == 1
     # Nothing was installed, so the repair agent fetches itself once the workspace loads; an
     # inherited marker from an earlier round never survives into this one.
     for mode in ("workspace-error", "dependency-error", "invalid-toolchain"):
-        rc, records, _ = run(mode, **{agents.PR_CACHE_INSTALLED: "1"})
+        rc, records, _ = run(mode, **{agents.PR_CACHE_INSTALLED: "1", agents.PR_CACHE_PREPARED: "d" * 40})
         assert rc == 0 and len(launched) == 1 and len(records) == 1
         assert agents.PR_CACHE_INSTALLED not in launched[0][1]["env"], mode
+        assert agents.PR_CACHE_PREPARED not in launched[0][1]["env"], mode
     for mode in (
         "dependency-network",
         "dependency-network-connect",
@@ -458,6 +462,33 @@ with tempfile.TemporaryDirectory() as tmp:
                     raise AssertionError("round started without shared Mathlib")
             except agents.BuildCacheUnavailable as error:
                 assert "fixture refusal" in str(error)
+                assert error.log_file == co / "logs/shared-mathlib-prepare.log", error.log_file
+                assert "fixture refusal" in error.log_file.read_text()
+                assert not error.timed_out
+
+        # signature()'s `lake env lean --version` timing out (tauchonki, 15 Dec): the failure's log
+        # exists and records the timed-out command and the output it captured.
+        @contextlib.contextmanager
+        def timed_out(cwd, env, logdir, fetch):
+            try:
+                raise subprocess.TimeoutExpired(
+                    ["lake", "env", "lean", "--version"], 120, output=b"", stderr=b"fixture lake stderr \xff"
+                )
+            except subprocess.TimeoutExpired as error:
+                raise shared_mathlib.Unavailable(str(error)) from error
+            yield
+
+        with patch.object(shared_mathlib, "view", timed_out):
+            try:
+                with agents.host_build_cache_context(co, {}, co / "timeout-logs"):
+                    raise AssertionError("round started without shared Mathlib")
+            except agents.BuildCacheUnavailable as error:
+                assert "timed out after 120 seconds" in str(error), error
+                detail = error.log_file.read_text()
+                assert "'lake', 'env', 'lean', '--version'" in detail, detail
+                assert "timed out after 120 seconds" in detail, detail
+                assert "fixture lake stderr \ufffd" in detail, detail
+                assert error.timed_out
     assert entered == [co]
 print("[OK] a round without the TauCeti cache service still requires the shared Mathlib view")
 

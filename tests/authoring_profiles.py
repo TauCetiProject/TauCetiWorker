@@ -44,7 +44,7 @@ try:
     kiro = tc.resolve_authoring_profile("kiro")
     check("committed Codex default", (codex.model, codex.effort), ("gpt-6.1-sol", "high"))
     check("committed Codex fallback", codex.fallback_model, "gpt-6-luna")
-    check("committed Claude default is exact", (claude.model, claude.effort), ("claude-opus-5-5", "high"))
+    check("committed Claude default is exact", (claude.model, claude.effort), ("claude-opus-5-6", "high"))
     check("committed Agy default is exact Neon", (agy.model, agy.effort), ("gemini-pro-orchestrator-neon", None))
     check("committed Kiro default is exact Sol", (kiro.model, kiro.effort), ("gpt-5.6-sol", "high"))
     default_host, _ = tc.host_agent_argv("PROMPT", codex)
@@ -257,6 +257,20 @@ try:
     )
     child_profile = tc.resolve_authoring_profile("codex", cli_model="gpt-6.1-sol", resolved_fallback_model="gpt-6-luna")
     check("loop child restores fallback eligibility", child_profile.fallback_model, "gpt-6-luna")
+
+    opts_codex = tc.RoundOpts(only=["roadmap"], agent="codex", work_model="codex", sandbox_host=True, dry_run=False)
+    check("agent_name includes default model and effort", opts_codex.agent_name, "Codex (gpt-6.1-sol, effort=high)")
+    opts_agy = tc.RoundOpts(
+        only=["roadmap"],
+        agent="agy",
+        work_model="agy",
+        sandbox_host=True,
+        dry_run=False,
+        authoring_profile=tc.resolve_authoring_profile("agy", cli_model="gemini-helium-high"),
+    )
+    check("agent_name omits effort when None", opts_agy.agent_name, "Antigravity (gemini-helium-high)")
+    opts_auto = tc.RoundOpts(only=["roadmap"], agent="auto", work_model="auto", sandbox_host=True, dry_run=True)
+    check("agent_name keeps bare label for unresolved auto", opts_auto.agent_name, "auto")
 finally:
     for key, value in saved_env.items():
         if value is None:
