@@ -1,5 +1,8 @@
 """Offline author-side import handoff, claim and publication checks."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import importlib
 import os
 import subprocess
