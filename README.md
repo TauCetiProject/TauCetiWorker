@@ -61,6 +61,7 @@ gh auth login --scopes workflow
 codex login            # for --agent codex, or auto
 claude auth login      # for --agent claude, or auto
 kiro-cli login         # for explicit --agent kiro
+grok login             # for explicit --agent grok
 ```
 
 Without the `workflow` scope GitHub rejects any push that changes `.github/workflows/`,
@@ -603,7 +604,7 @@ rather than wandering onto other work.
 Claude authoring and reviews both default to exact `claude-opus-5-6`, on the host and in Bubble.
 Set `TAUCETI_CLAUDE_MODEL` to override reviews independently of the authoring profile.
 
-Set a default with `TAUCETI_AGENT`. Kiro and the OpenRouter agents are unpaced
+Set a default with `TAUCETI_AGENT`. Kiro, Grok and the OpenRouter agents are unpaced
 and never run on their own; you have to ask for them by name. Kiro always passes
 an exact model ID and first checks that the logged-in account advertises it—its
 Auto router is never used. For example:

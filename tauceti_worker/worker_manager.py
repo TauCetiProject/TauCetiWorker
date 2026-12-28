@@ -2714,7 +2714,7 @@ def add_workers_parser(subparsers) -> None:
     add.add_argument(
         "--ignore-quota",
         action="store_true",
-        help="ignore soft pacing for explicit codex/claude; Kiro/OpenRouter are already unpaced",
+        help="ignore soft pacing for explicit codex/claude; Kiro/Grok/OpenRouter are already unpaced",
     )
     add.add_argument(
         "--auto-refresh",
