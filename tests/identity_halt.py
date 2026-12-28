@@ -30,7 +30,7 @@ from tauceti_worker import cli, github, identity, loop
 from tauceti_worker import round as rounds_module
 from tauceti_worker import worker_manager as wm
 from tauceti_worker.config import AuthenticationWait, Die, Halted
-from tauceti_worker.constants import EX_AUTH_WAIT, EX_HALTED
+from tauceti_worker.constants import EX_AUTH_WAIT, EX_HALTED, IDENTITY_RECHECK_TTL
 
 # TEST_GH_MODE names the login /user answers with, or "<status> <message>" for a refusal, which is
 # printed the way gh prints it under GH_DEBUG=api: a request trace, then its one-line error.
@@ -153,22 +153,37 @@ class IdentityHaltTests(unittest.TestCase):
                 github.pin_github_account("alice")
             self.assertNotIsInstance(raised.exception, Halted, mode)
 
-    def test_each_round_asks_once_and_survives_an_unanswered_recheck(self):
+    def test_round_starts_share_a_recheck_and_survive_an_unanswered_one(self):
         self.assertEqual(github.pin_github_account("alice", recheck=True), "alice")
         self.assertEqual(self.requests(), 1)
         # A round child inherits the pinned credential. Other commands keep the hourly reuse.
         self.assertEqual(github.pin_github_account("alice"), "alice")
-        self.assertEqual(self.requests(), 1)
         self.assertEqual(github.pin_github_account("alice", recheck=True), "alice")
+        self.assertEqual(self.requests(), 1)
+
+        now = time.time()
+        with patch.object(time, "time", lambda: now + IDENTITY_RECHECK_TTL + 5):
+            self.assertEqual(github.pin_github_account("alice"), "alice")
+            self.assertEqual(self.requests(), 1)
+            self.assertEqual(github.pin_github_account("alice", recheck=True), "alice")
         self.assertEqual(self.requests(), 2)
 
-        for sent, mode in enumerate(("503 Service Unavailable", "404 Not Found", NOT_HALTS[0]), 3):
+        # A worker start and a recheck after a rejection ask GitHub whatever the host has stored.
+        self.assertEqual(github.pin_github_account("alice", recheck=True, fresh=True), "alice")
+        self.assertEqual(self.requests(), 3)
+        for name in ("_TAUCETI_PINNED_GITHUB_ACCOUNT", "GH_TOKEN"):
+            os.environ.pop(name, None)
+        self.assertEqual(github.pin_github_account("alice", recheck=True), "alice")
+        self.assertEqual(self.requests(), 4)
+
+        self.enterContext(patch.object(github, "IDENTITY_RECHECK_TTL", 0))
+        for sent, mode in enumerate(("503 Service Unavailable", "404 Not Found", NOT_HALTS[0]), 5):
             self.mode.write_text(mode)
             self.assertEqual(github.pin_github_account("alice", recheck=True), "alice")
             self.assertEqual(self.requests(), sent)
         # The secondary limit above left a cooldown: the next recheck is answered without a request.
         self.assertEqual(github.pin_github_account("alice", recheck=True), "alice")
-        self.assertEqual(self.requests(), 5)
+        self.assertEqual(self.requests(), 7)
         with patch.object(github.transport, "execute", side_effect=subprocess.TimeoutExpired("gh", 30)):
             self.assertEqual(github.pin_github_account("alice", recheck=True), "alice")
         self.assertEqual(self.naps, [])
@@ -189,6 +204,7 @@ class IdentityHaltTests(unittest.TestCase):
 
     def test_a_verdict_outranks_a_peer_exhausting_the_shared_quota(self):
         self.assertEqual(github.pin_github_account("alice", recheck=True), "alice")
+        self.enterContext(patch.object(github, "IDENTITY_RECHECK_TTL", 0))
         real_budget, real_execute = github.transport.observed_budget, github.transport.execute
         no_wait = SimpleNamespace(time=time.time, sleep=lambda nap: self.fail(f"waited {nap}s for the quota reset"))
         self.enterContext(patch.object(github, "time", no_wait))

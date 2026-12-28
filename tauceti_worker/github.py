@@ -34,6 +34,7 @@ from .constants import (
     GH_SECONDARY_BASE,
     GH_TRANSIENT_BASE,
     GH_TRANSIENT_TRIES,
+    IDENTITY_RECHECK_TTL,
     OPEN_PR_MAX_PAGES,
     OPEN_PR_PAGE,
     TAUCETI,
@@ -120,7 +121,8 @@ def pin_github_account(
     named stored credential; a token-only/headless launch may supply GH_TOKEN/GITHUB_TOKEN instead.
     No credential is persisted, included in argv, or copied into worker configuration.
 
-    `recheck` asks GitHub once more instead of reusing a verification from the last hour. A wrong
+    `recheck` reuses a verification of the credential this process tree already verified for only
+    IDENTITY_RECHECK_TTL seconds instead of an hour, and never any other credential's. A wrong
     login and a suspended or locked account raise `Halted`; a rejected credential (HTTP 401) raises
     `AuthenticationWait`; an unanswered recheck of the credential this process tree already verified
     returns that login. `fresh` looks the credential up again as a first selection would, ignoring
@@ -198,7 +200,7 @@ def pin_github_account(
             verified = transport.shared_read(
                 ["identity", "github.com"],
                 verify,
-                ttl=3600 if pinned and not recheck else 0,
+                ttl=(IDENTITY_RECHECK_TTL if carried else 0) if recheck else (3600 if pinned else 0),
                 identity=transport.scope(env),
                 immutable=True,
             )
@@ -1373,7 +1375,9 @@ class GitHub:
         # whole project, which is exactly the failure `--limit` used to hide.
         raise GitHubError(f"open PR query exceeded {OPEN_PR_MAX_PAGES} pages of {page} ({len(out)} PRs so far)")
 
-    def pr_list(self, fields: list[str], *, author: str | None = None, state: str = "open") -> list[dict]:
+    def pr_list(
+        self, fields: list[str], *, author: str | None = None, state: str = "open", limit: int = 200
+    ) -> list[dict]:
         from .github_state import read
 
         paced = contextlib.nullcontext()  # Only an open listing asks the state service first.
@@ -1386,7 +1390,7 @@ class GitHub:
                     for row in rows
                     if not author or row.get("author", {}).get("login") == author
                 ]
-        args = ["pr", "list", "--repo", self.repo, "--state", state, "--limit", "200", "--json", ",".join(fields)]
+        args = ["pr", "list", "--repo", self.repo, "--state", state, "--limit", str(limit), "--json", ",".join(fields)]
         if author:
             args += ["--author", author]
         with paced:

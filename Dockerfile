@@ -67,7 +67,9 @@ RUN curl -fsSL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y \
 # clients so rebuilding a deployment uses known client versions; the scheduled image build detects
 # when a pinned client or its service contract stops working. Keep this after Lean so a client-version
 # bump does not invalidate the much larger toolchain layer.
-ARG CLAUDE_CODE_VERSION=2.1.332
+# The default Claude model (claude-opus-5-6, tauceti_worker/constants.py) needs Claude Code 2.1.354 or later;
+# older clients report it as unrecognized_model and some review sessions then fail.
+ARG CLAUDE_CODE_VERSION=2.1.355
 ARG CODEX_VERSION=0.160.0
 RUN npm install -g \
     "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \

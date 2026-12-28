@@ -491,6 +491,10 @@ MISSING_SOURCE_FIRST_REFUSED = "missing_source_first_refused"
 # The cancellation reason of a `missing-source` refusal whose dependencies changed: admission reads
 # the PR again and, if it would still admit the head, restores the input (`restore_missing_source`).
 MISSING_SOURCE_RECHECK = "missing-source-recheck"
+# The `last_probe` of an input whose only import gaps in a batch are inherited (`_inherited_gaps`): the
+# PR changed neither the importer nor the source, so the batch's older base, or a batch-mate, made the
+# gap. The input waits and is probed against the next open batch, as after a textual conflict.
+MISSING_SOURCE_INHERITED = "missing-source-inherited"
 # The cancellation reason of a `no_repair` member the agent emptied: withdrawn until the PR it
 # interacts with lands on `main` (then `needs-rebase`) or leaves the queue (then re-admitted).
 PROBLEM_ANTICIPATED = "problem-anticipated"
@@ -510,7 +514,7 @@ STALLED_HEAD_UNCOUNTED = (*STALL_IGNORED_RELEASES, "superseded")
 STALLED_HEAD_MIN_RELEASES = 3
 # The actor the ejection's journal entries and withdrawal name.
 STALLED_HEAD_ACTOR = "controller:stalled-head"
-# The most findings a repair checkpoint carries (`repair_task`, `repair_checkpoint`).
+# The most findings a repair checkpoint carries (`repair_task.CHECKPOINT_FINDINGS`, `repair_checkpoint`).
 CHECKPOINT_FINDINGS = 20
 # The finding kinds that say what failed (`diagnostics`, the `conflict` of a rebase-conflict task);
 # the other diagnostics of a task are context for the agent (admission predictions, a pre-rebased
@@ -1120,6 +1124,8 @@ class Controller:
         self._recording_landing: int | None = None
         # The canonical commit and active batch tips `_recheck_missing_sources` last looked at.
         self._missing_source_signature: tuple[Any, ...] | None = None
+        # The `missing-source` refusals `_refused_for_inherited_gaps` found to have a gap of their own.
+        self._own_gap_refusals: set[tuple[int, str, str | None]] = set()
         # Labels this process has made sure exist in the repository (`_ensure_labels`).
         self._labels_ensured: set[tuple[str, str]] = set()
         # Where escalations are told to the operator besides the status page (`_notify`): the Zulip
@@ -2757,8 +2763,11 @@ class Controller:
         (`open` for `prepare`, `head` otherwise), with their batch, by kind priority then age. A
         `pre_rebase` task instead needs its batch open with the task's chain as a prefix and the head's
         tip unchanged (`_pre_rebase_task_current`): insertion may append to the batch meanwhile; a
-        `prepare` task of the pre-rebased chain likewise (`_pre_rebased_prepare_current`)."""
+        `prepare` task of the pre-rebased chain likewise (`_pre_rebased_prepare_current`). No own-base
+        preparation and no open batch's rebase onto `main` is offered while the critical prepare is
+        claimed or about to be (`_prepare_open_batches`)."""
         found = []
+        critical = None
         for task in self.store.rows("tasks", {"repository": self.repository, "state": TASK_OPEN}):
             try:
                 self._task_binding(task)
@@ -2783,6 +2792,11 @@ class Controller:
                 continue
             if self._stale_prepare(task):
                 continue  # superseded on the next pass; never started on a base `main` has moved past
+            if task["kind"] == TASK_PREPARE or self._open_rebase_current(task, batch):
+                if critical is None:
+                    critical = self._critical_prepare() or {}
+                if critical:
+                    continue  # waits until the next head's preparation is no longer open
             if task["kind"] != TASK_PREPARE and self._evicted_task_current(task, batch):
                 found.append((task, batch))
                 continue
@@ -3188,7 +3202,7 @@ class Controller:
                 if not (
                     self._can_checkpoint_repair(task)
                     and isinstance(findings, list)
-                    and 0 < len(findings) <= 20
+                    and 0 < len(findings) <= CHECKPOINT_FINDINGS
                     and all(
                         isinstance(finding, dict)
                         and finding.get("kind") in ("audit", "lint")
@@ -3201,7 +3215,13 @@ class Controller:
                 with self.store.transaction():
                     result = reject(REPAIR_CHECKPOINT)
                     self._release_claim(claim, REPAIR_CHECKPOINT, now)
-                    self._observe_repair_stall(task, batch, tip_sha, notes if isinstance(notes, dict) else {}, now)
+                    if task["kind"] == TASK_PREPARE:
+                        # A preparation's rounds are spent: it fails as an `agent_failed` release would, and
+                        # its chain and findings wait for the head's repair task (`_prepare_handoff`).
+                        self._settle_prepare_release(task, "agent_failed", now, notes)
+                        self._count("prepare_handoffs_retained")
+                    else:
+                        self._observe_repair_stall(task, batch, tip_sha, notes if isinstance(notes, dict) else {}, now)
                 self._wake.set()
                 return result
             if tip_sha == task["tip"] and (
@@ -3708,13 +3728,10 @@ class Controller:
             extra["can_checkpoint_repair"] = True
             checkpoint = self.store.row(
                 "submissions", {"task_id": task["id"], "reason": REPAIR_CHECKPOINT}, order="id DESC"
-            )
+            ) or self._prepare_handoff(task, batch)
             if checkpoint is not None:
                 tip = checkpoint["tip"]
-                extra["repair_checkpoint"] = {
-                    "tip": tip,
-                    "diagnostics": loads(checkpoint["worker_notes"])["repair_checkpoint"],
-                }
+                extra["repair_checkpoint"] = self._checkpoint_record(checkpoint)
                 refs.append(checkpoint["retained_ref"])
                 warm_revs = list(dict.fromkeys([tip, *warm_revs]))
         extra["lean_budget"] = self.lean_budget()
@@ -3785,7 +3802,79 @@ class Controller:
 
     def _can_checkpoint_repair(self, task: dict[str, Any]) -> bool:
         # Not a `pre_rebase`: it resolves conflicts only (decision 153, S1) and has nothing to checkpoint.
-        return self.candidate_ci is None and task["kind"] in (TASK_REPAIR, TASK_REBASE_CONFLICT)
+        # A `prepare` checkpoints only on its last round, and its checkpoint ends it: the chain goes to the
+        # head's repair task instead (`_prepare_handoff`).
+        return self.candidate_ci is None and task["kind"] in (TASK_REPAIR, TASK_REBASE_CONFLICT, TASK_PREPARE)
+
+    @staticmethod
+    def _checkpoint_record(checkpoint: dict[str, Any]) -> dict[str, Any]:
+        """A retained checkpoint as the worker's task carries it (`repair_checkpoint`): its tip and
+        findings, how many findings the worker left out of the list and the logs that hold them, and
+        the task that retained it."""
+        notes = loads(checkpoint["worker_notes"])
+        record: dict[str, Any] = {
+            "tip": checkpoint["tip"],
+            "diagnostics": notes["repair_checkpoint"],
+            "task_id": checkpoint["task_id"],
+        }
+        omitted = notes.get("repair_checkpoint_omitted")
+        if isinstance(omitted, dict) and type(omitted.get("count")) is int and omitted["count"] > 0:
+            logs = omitted.get("logs")
+            record["omitted"] = omitted["count"]
+            record["logs"] = [str(log)[:200] for log in logs[:10]] if isinstance(logs, list) else []
+        return record
+
+    def _prepare_handoff(self, task: dict[str, Any], batch: dict[str, Any]) -> dict[str, Any] | None:
+        """The checkpoint a failed preparation of the batch retained, for the head's `repair` task to
+        start from, else None. Only when the repair starts from the very chain that preparation started
+        from (the same `onto` and tip: no member came, went or was rebased since, and `main` did not move
+        under the head), and the retained chain still passes the checks a checkpoint of this task would
+        (`_checkpoint_valid`). Its own checkpoint, once it has one, replaces it."""
+        if task["kind"] != TASK_REPAIR or self.candidate_ci is not None:
+            return None
+        rows = self.store.query(
+            "SELECT s.* FROM submissions s JOIN tasks t ON t.id = s.task_id"
+            " WHERE t.batch_id = ? AND t.kind = ? AND t.resolution = 'failed' AND t.onto = ? AND t.tip = ?"
+            " AND s.reason = ? AND s.retained_ref != '' ORDER BY s.id DESC LIMIT 1",
+            (task["batch_id"], TASK_PREPARE, task["onto"], task["tip"], REPAIR_CHECKPOINT),
+        )
+        if not rows or not self._checkpoint_valid(task, batch, rows[0]["tip"]):
+            return None
+        return rows[0]
+
+    def _checkpoint_valid(self, task: dict[str, Any], batch: dict[str, Any], tip: str) -> bool:
+        """Whether `tip` passes, for `task`, the chain checks `submit_task` makes of a checkpoint: a
+        chain on the task's `onto` of its current members, a rewrite of its own chain, every edited
+        member explained, no member that opted out of repair edited, and, for a batch source-candidate
+        CI would build, a scope it supports."""
+        try:
+            if not chain.object_exists(self.clone, tip):
+                return False
+            members = self._task_members(task)
+            records = [self._chain_member(member) for member in members]
+            if not chain.validate(self.clone, task["onto"], tip, records).ok:
+                return False
+            comparison = chain.compare(self.clone, task["base"], task["tip"], task["onto"], tip)
+        except (chain.ChainError, subprocess.SubprocessError, OSError) as error:
+            self.log.warning("checkpoint %s for task %s could not be checked: %s", tip, task["id"], error)
+            return False
+        if not comparison.ok:
+            return False
+        if any(m.provenance == chain.EDITED and not m.explanation.strip() for m in comparison.members):
+            return False
+        if self._no_repair_edits(task, members, comparison):
+            return False
+        if (
+            self.mixed is not None
+            and self.mixed.mode == "admit"
+            and self._candidate_coordinator(batch_id=batch["id"]) is not None
+        ):
+            try:
+                return self._scope_supported(task["onto"], tip, self._batch_grants(batch))
+            except chain.ChainError as error:
+                self.log.warning("scope of checkpoint %s for task %s could not be read: %s", tip, task["id"], error)
+                return False
+        return True
 
     def _create_task(
         self,
@@ -5419,6 +5508,8 @@ class Controller:
         scope_supported = True
         held: str | None = None
         grants = self._batch_grants(batch, row)
+        canonical = self._canonical
+        inherited: set[tuple[str, str]] = set()
         try:
             with self._lock.unlocked():
                 if not self._fetch_head(row["number"], row["head_sha"]):
@@ -5427,6 +5518,8 @@ class Controller:
                 gaps, scan_unavailable, scope_supported = self._replay_preflight(
                     batch["base"], batch["tip"], result, grants
                 )
+                if gaps:
+                    inherited = self._inherited_gaps(canonical, row["head_sha"], gaps, tip=result.tip) or set()
                 check = getattr(self.admission, "insertion_check", None)
                 if result.status == chain.CLEAN and callable(check):
                     held = check(row["number"], row["head_sha"])
@@ -5591,6 +5684,40 @@ class Controller:
             self.store.journal(
                 now, "probe-import-scan-unavailable", batch["id"], number=row["number"], reason=scan_unavailable
             )
+        if gaps and all(gap in inherited for gap in gaps):
+            # Every new gap is inherited: the PR's own head changed neither the importer nor the
+            # source, so the batch's older base, or a batch-mate's removal, made it. That is no reason
+            # to refuse the PR; it waits and is probed against the next open batch, as after a
+            # textual conflict. The batch's journal names the gap for its repair.
+            listed = [{"path": path, "module": module} for path, module in gaps[:8]]
+            with self.store.transaction():
+                open_ids = {str(b["id"]) for b in self._open_batches()}
+                conflicts = {k: v for k, v in loads(row["probe_conflicts"], {}).items() if k in open_ids}
+                conflicts[str(batch["id"])] = batch["base"]
+                self.store.update(
+                    "inputs",
+                    {"id": row["id"]},
+                    state=INPUT_WAITING,
+                    batch_id=None,
+                    last_probe=MISSING_SOURCE_INHERITED,
+                    last_probe_tip=batch["tip"],
+                    last_probe_base=batch["base"],
+                    probe_conflicts=dumps(conflicts),
+                )
+                self._release_claim(claim, MISSING_SOURCE_INHERITED, now)
+                self._count("missing_source_inherited")
+                self.store.journal(
+                    now,
+                    "probe-missing-source-inherited",
+                    batch["id"],
+                    number=row["number"],
+                    tip=batch["tip"],
+                    gaps=listed,
+                    removed_by=self._source_removals(batch, gaps),
+                )
+            return False
+        # A gap the PR inherited does not count against it beside one of its own.
+        gaps = [gap for gap in gaps if gap not in inherited]
         if gaps:
             # The replay is clean but the prospective tree has an import with no source that the
             # current tip does not have: this PR removed the source or added the import. CI's
@@ -5816,6 +5943,69 @@ class Controller:
             if holder["id"] not in found:
                 found.append(holder["id"])
         return found
+
+    def _inherited_gaps(
+        self, canonical: str | None, head: str, gaps: list[tuple[str, str]], tip: str | None = None
+    ) -> set[tuple[str, str]] | None:
+        """The `(importer, module)` gaps the PR's own `head` did not make: the head carries the importer
+        exactly as at its merge base with `canonical` (so the import is not the PR's), the source is as
+        it was there (present or absent: the PR did not remove it), and, given the probe's prospective
+        `tip`, the importer there is the head's own blob (not a PR edit that git carried across a rename
+        to this path). None when git fails, which the caller treats as nothing inherited.
+
+        A probe squashes the head against its merge base with the batch's tip, so on a batch whose
+        base is older than the head's, everything `main` gained since (an importer of a module a
+        batch-mate renamed, say) appears as the PR's own change.
+        """
+        if not canonical or not gaps:
+            return set()
+        found = chain._git(self.clone, "merge-base", canonical, head)
+        since = found.stdout.strip() if found.returncode == 0 else ""
+        if not since:
+            return None
+
+        def provider(module: str) -> str:
+            return module.replace(".", "/") + ".lean"
+
+        # `cat-file --batch-check` reads one spec per line, so a path with a line break cannot be asked.
+        askable = [(path, module) for path, module in gaps if not any(c in path + module for c in "\r\n")]
+        commits = [since, head, *([tip] if tip else [])]
+        try:
+            ids = self._blob_ids(
+                [f"{c}:{p}" for path, module in askable for c in commits for p in (path, provider(module))]
+            )
+        except chain.ChainError:
+            return None
+        inherited = set()
+        for path, module in askable:
+            importer = ids.get(f"{head}:{path}", "")
+            if not importer or importer != ids.get(f"{since}:{path}", ""):
+                continue
+            if tip and ids.get(f"{tip}:{path}", "") != importer:
+                continue
+            if ids.get(f"{head}:{provider(module)}", "") != ids.get(f"{since}:{provider(module)}", ""):
+                continue
+            inherited.add((path, module))
+        return inherited
+
+    def _source_removals(self, batch: dict[str, Any], gaps: list[tuple[str, str]]) -> list[dict[str, Any]]:
+        """The batch's commits that delete a missing source of `gaps`, with their member's PR where known:
+        for the `probe-missing-source-inherited` journal entry, which the batch's repair can read."""
+        providers = sorted({module.replace(".", "/") + ".lean" for _, module in gaps[:8]})
+        log = chain._git(
+            self.clone,
+            "log",
+            "--no-renames",
+            "--diff-filter=D",
+            "--format=%H",
+            f"{batch['base']}..{batch['tip']}",
+            "--",
+            *(f":(literal){p}" for p in providers),
+        )
+        if log.returncode != 0:
+            return []
+        numbers = {m["commit_sha"]: m["number"] for m in self._members(batch["id"])}
+        return [{"commit": sha, "pr": numbers.get(sha)} for sha in log.stdout.split()[:8]]
 
     def _tree_has(self, commit: str, path: str) -> bool:
         """Whether `commit` carries a blob at `path` (`rev:path` cannot take a `^{blob}` peel)."""
@@ -6057,11 +6247,29 @@ class Controller:
         for (row, gaps), fingerprint in zip(refusals, prints, strict=True):
             evidence = loads(row["evidence"], {})
             recorded = before[row["id"]] if row["id"] in before else evidence.get(MISSING_SOURCE_WATCH)
-            if fingerprint != recorded:
+            if fingerprint != recorded or self._refused_for_inherited_gaps(row, gaps):
+                # Changed dependencies, or a refusal whose every gap is inherited (refused before
+                # probes told inherited gaps apart): the head is probed again.
                 self._readmit_missing_source(row, gaps, fingerprint, now)
             elif row["id"] in before:
                 evidence[MISSING_SOURCE_WATCH] = fingerprint  # from now on, active batches count
                 self.store.update("inputs", {"id": row["id"]}, evidence=dumps(evidence))
+
+    def _refused_for_inherited_gaps(self, row: dict[str, Any], gaps: list[dict[str, Any]]) -> bool:
+        """Whether every gap of this refusal is inherited (`_inherited_gaps`), which a probe no longer
+        refuses. A refusal found to have a gap of its own is not examined again while the canonical
+        commit stays where it was (the merge base, and so the answer, can only move with it)."""
+        key = (row["id"], row["head_sha"], self._canonical)
+        if key in self._own_gap_refusals:
+            return False
+        pairs = {(g["path"], g["module"]) for g in gaps}
+        inherited = self._inherited_gaps(self._canonical, row["head_sha"], sorted(pairs))
+        if inherited is None:
+            return False  # asked again on the next recheck
+        if inherited == pairs:
+            return True
+        self._own_gap_refusals.add(key)
+        return False
 
     def _readmit_missing_source(
         self, row: dict[str, Any], gaps: list[dict[str, Any]], fingerprint: str, now: float
@@ -7786,6 +7994,13 @@ class Controller:
         of the batch's two background kinds (`BACKGROUND_TASKS`): it waits while a worker holds the
         batch's `pre_rebase` task, since adopting it rewrites the chain that task works on, and it
         supersedes an unclaimed one, which `_pre_rebase` recreates from the prepared chain.
+
+        While the next head's pre-rebased preparation (the critical prepare, `_critical_prepare`) is
+        claimed or about to be, no own-base preparation is created and no batch is replayed onto `main`
+        for one, and `_claimable_tasks` offers neither those preparations nor open batches' rebases
+        onto `main`: on tauchonki2 they took a worker and Lean jobs beside the head's prepare for 1.5
+        to 3 h and were superseded unused (ref-563). One already claimed runs on. The setting itself
+        stays on, since `_pre_rebased_prepare_blocked` requires it.
         """
         for task in self.store.rows("tasks", {"repository": self.repository, "state": TASK_OPEN, "kind": TASK_PREPARE}):
             batch = self.store.row("batches", {"id": task["batch_id"]})
@@ -7854,6 +8069,14 @@ class Controller:
                 # Behind an evicted batch: its pre-rebase onto that batch's tip is carried when the
                 # evicted batch returns; an own-base preparation would rewrite the chain under it.
                 continue
+            # Read again for every batch: `_onto_canonical` releases the lock while it replays.
+            critical = self._critical_prepare()
+            if critical is not None:
+                self._note_reason(
+                    f"open batch {batch['id']}: no own-base preparation or rebase onto main while the next "
+                    f"head's preparation (task {critical['id']}) is open"
+                )
+                continue
             if not self._prepare_due(batch, now):
                 if batch["prepared_version"] == batch["version"]:
                     # Prepared on a base `main` has moved past: kept when its replay onto `main` is clean,
@@ -7875,6 +8098,8 @@ class Controller:
                 continue
             if not self._onto_canonical(batch, now):
                 continue
+            if self._critical_prepare() is not None:
+                continue  # claimed or created while the replay ran unlocked: next pass
             batch = self.store.row("batches", {"id": batch["id"]})
             if pre_rebase is not None:
                 with self.store.transaction():
@@ -7884,6 +8109,25 @@ class Controller:
                     )
             self._create_task(batch, TASK_PREPARE, batch["base"], [], now)
             self._note_reason(f"open batch {batch['id']} waits for a worker to prepare it")
+
+    def _critical_prepare(self) -> dict[str, Any] | None:
+        """The open preparation of a pre-rebased chain (the next head's, the queue's critical path, which
+        the workers boost: `repair_lean_budget`) that a worker holds the claim of, or that is current
+        and so about to be claimed (also while its ref is still being published, `_ref_publishing`);
+        None when there is none. Own-base preparations wait for it (`_prepare_open_batches`)."""
+        for claim in self._active_task_claims():
+            if claim["operation"] != f"task:{TASK_PREPARE}":
+                continue
+            task = self.store.row("tasks", {"id": claim["task_id"]})
+            if task is not None and task["state"] == TASK_OPEN and self._pre_rebased_prepare(task):
+                return task
+        for task in self.store.rows("tasks", {"repository": self.repository, "state": TASK_OPEN, "kind": TASK_PREPARE}):
+            if not self._pre_rebased_prepare(task):
+                continue
+            batch = self.store.row("batches", {"id": task["batch_id"]})
+            if batch is not None and self._pre_rebased_prepare_current(task, batch):
+                return task
+        return None
 
     def _successor_rebase_held(self, head: dict[str, Any] | None) -> bool:
         """R1 (decision 153): whether the next batch, when behind `main`, gets no rebase onto `main` (and so

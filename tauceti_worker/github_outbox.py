@@ -252,6 +252,9 @@ def prepare(argv, env, cwd=None, input=None):
     if args[:2] == ["pr", "create"]:
         context["repository"] = _flag(args, "--repo", "-R")
         context["head"] = _flag(args, "--head", "-H")
+        if owner := env.get("TAUCETI_CLAIM_OWNER"):
+            # The round's own lease (overlap-fix), released when the round ends: see drain().
+            context["claim_owner"] = owner
         if not context["head"]:
             git_dir = Path(cwd or os.getcwd()) / ".git"
             try:
@@ -926,7 +929,11 @@ def drain(env=None):
             # A retained description is the whole text as it stood when written. Whatever became
             # of its last attempt, it is checked against the live one before it is sent again.
             description = bool(description_target(value))
-            if not allowed or optional_resolution or fork_operation or description:
+            # A PR creation made under a per-round lease (TAUCETI_CLAIM_OWNER, overlap-fix) is only
+            # reconciled, never sent again: the lease ended with its round, so another worker may
+            # already have taken the target and opened its own repair.
+            leased = value["argv"][:2] == ["pr", "create"] and bool(value.get("context", {}).get("claim_owner"))
+            if not allowed or optional_resolution or fork_operation or description or leased:
                 applied = reconcile(value, env)
                 if applied is True:
                     if fork_operation:
@@ -941,6 +948,9 @@ def drain(env=None):
                     continue
                 if applied == "permanent_failure":
                     archive(path, value, "Review-thread resolution unavailable for this account or target")
+                    continue
+                if leased and applied is False:
+                    archive(path, value, "Its round's claim lease has ended; PR creation not replayed")
                     continue
                 allowed = applied is False
             if not allowed:

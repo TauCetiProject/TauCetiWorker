@@ -104,12 +104,16 @@ def _reclaimable(stats):
     # Active clean file pages are reclaimable too. Counting them as
     # permanently used could stall every waiter on a warm artifact cache
     # until a new allocation triggers reclaim, which none would start.
+    # Reclaimable kernel slab (mostly the dentry and inode caches) is charged to
+    # memory.current but freed under pressure, like clean file cache. Leaving it
+    # out stalled every waiter while several GiB of it sat in an idle cgroup.
     return max(
         0,
         int(stats["file"])
         - int(stats.get("shmem", 0))
         - int(stats.get("file_dirty", 0))
-        - int(stats.get("file_writeback", 0)),
+        - int(stats.get("file_writeback", 0))
+        + int(stats.get("slab_reclaimable", 0)),
     )
 
 
