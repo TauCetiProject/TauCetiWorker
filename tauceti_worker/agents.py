@@ -581,6 +581,36 @@ GROK_ENV = {
 }
 
 
+# The only inherited GROK_* variables a round keeps: which gateway and sign-in service the operator uses,
+# and limits on what may be used. Any other could replace the selected login, billing, model or agent:
+# GROK_AUTH and GROK_AUTH_PATH, GROK_CODE_XAI_API_KEY, GROK_DEPLOYMENT_KEY, GROK_CONFIG, GROK_AGENT, ...
+GROK_INHERITED = (
+    "GROK_CLI_CHAT_PROXY_BASE_URL",
+    "GROK_XAI_API_BASE_URL",
+    "GROK_MODELS_BASE_URL",
+    "GROK_MODELS_LIST_URL",
+    "GROK_EXTRA_CA_BUNDLE",
+    "GROK_OIDC_",
+    "GROK_OAUTH2_",
+    "GROK_FORCE_LOGIN_TEAM_ID",
+    "GROK_DISABLE_API_KEY_AUTH",
+)
+
+
+def _grok_home(env: Mapping[str, str]) -> Path:
+    home = (env.get("TAUCETI_GROK_HOME") or "").strip() or env.get("GROK_HOME")
+    return Path(home or Path(env.get("HOME") or os.path.expanduser("~")) / ".grok").absolute()
+
+
+def grok_auth_file(env: Mapping[str, str]) -> Path:
+    """The login file for Grok: ``TAUCETI_GROK_HOME``'s (the worker's own copy once isolate_home has run),
+    else the one the operator's own `grok` reads, where ``GROK_AUTH_PATH`` outranks ``GROK_HOME``."""
+    override = env.get("GROK_AUTH_PATH")
+    if override and not (env.get("TAUCETI_GROK_HOME") or "").strip():
+        return Path(override).absolute()
+    return _grok_home(env) / "auth.json"
+
+
 def grok_login_problem(env: Mapping[str, str], auth: Path) -> str | None:
     """Why the Grok login ``auth`` exists but cannot be used, or None: also when there is no login, or
     API billing was asked for. A round must not fall back to ``XAI_API_KEY`` then: nobody chose to pay."""
@@ -592,37 +622,44 @@ def grok_login_problem(env: Mapping[str, str], auth: Path) -> str | None:
             with open(auth, "rb"):
                 return None
         except (FileNotFoundError, NotADirectoryError):
-            return None
+            other = next((name for name in ("GROK_AUTH", "GROK_AUTH_PROVIDER_COMMAND") if env.get(name)), None)
+            if other is None:
+                return None
+            problem = f"there is no Grok login {auth}, and rounds do not use ${other}"
         except OSError as error:
             problem = f"cannot read the Grok login {auth}: {error.strerror}"
     return f"{problem}. Fix that and restart the worker, or set TAUCETI_GROK_BILLING=api to bill $XAI_API_KEY instead."
 
 
 def grok_process_env(env: dict[str, str] | None = None) -> dict[str, str]:
-    """Environment for `grok` subprocesses: disable telemetry/compat loaders and keep isolated GROK_HOME.
+    """Environment for `grok` subprocesses: telemetry and compat loaders off, and one chosen credential.
 
-    Strips ``XAI_API_KEY`` when a subscription ``auth.json`` is present in ``GROK_HOME``, preventing
-    accidental pay-per-token API billing on subscription workers. Grok itself prefers a login to the
-    key, so ``TAUCETI_GROK_BILLING=api`` moves ``GROK_HOME`` to a subdirectory without the login.
+    That is the login in ``grok_auth_file``, with ``XAI_API_KEY`` removed so that a subscription worker
+    cannot bill the API by accident, or the key when there is no login. Grok itself prefers a login to the
+    key, so ``TAUCETI_GROK_BILLING=api`` moves ``GROK_HOME`` to a subdirectory without one.
+    Inherited ``GROK_*`` variables are dropped, except ``GROK_INHERITED``.
     Raises Die for a login that exists but cannot be used (``grok_login_problem``).
     """
-    out = _without_usage_credentials(dict(os.environ if env is None else env))
+    source = _without_usage_credentials(dict(os.environ if env is None else env))
+    out = {k: v for k, v in source.items() if not k.startswith("GROK_") or k.startswith(GROK_INHERITED)}
     out.pop("ANTHROPIC_API_KEY", None)
     out.pop("OPENAI_API_KEY", None)
     out.update(GROK_ENV)
-    grok_home = (out.get("TAUCETI_GROK_HOME") or "").strip()
-    if grok_home:
-        out["GROK_HOME"] = grok_home
-    effective_grok_home = Path(out.get("GROK_HOME") or (Path(out.get("HOME") or os.path.expanduser("~")) / ".grok"))
-    if problem := grok_login_problem(out, effective_grok_home / "auth.json"):
+    auth = grok_auth_file(source)
+    if problem := grok_login_problem(source, auth):
         raise Die(problem)
-    if _safe_exists(effective_grok_home / "auth.json"):
-        if out.get("TAUCETI_GROK_BILLING") == "api":
-            api_home = effective_grok_home / "tauceti-api"
-            api_home.mkdir(mode=0o700, exist_ok=True)
-            out["GROK_HOME"] = str(api_home)
-        else:
+    grok_home = _grok_home(source)
+    if source.get("TAUCETI_GROK_BILLING") == "api":
+        grok_home /= "tauceti-api"
+        try:
+            grok_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as error:
+            raise Die(f"cannot create the Grok API home {grok_home}: {error.strerror}") from error
+    else:
+        out["GROK_AUTH_PATH"] = str(auth)
+        if _safe_exists(auth):
             out.pop("XAI_API_KEY", None)
+    out["GROK_HOME"] = str(grok_home)
     return out
 
 
@@ -4600,8 +4637,6 @@ def isolate_home(wid: str) -> Path:
     real_agy = _agy_auth_dir(Path(configured_agy) if configured_agy else real)
     real_claude = claude_dir(real)  # honors the operator's $CLAUDE_CONFIG_DIR before we repoint it
     real_kiro_data = kiro_data_dir(real)
-    configured_grok = (os.environ.get("TAUCETI_GROK_HOME") or os.environ.get("GROK_HOME") or "").strip()
-    real_grok = Path(configured_grok) if configured_grok else real / ".grok"
     iso_claude.mkdir(parents=True, exist_ok=True)
     iso_codex.mkdir(parents=True, exist_ok=True)
     (home / ".gemini").mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -4610,7 +4645,7 @@ def isolate_home(wid: str) -> Path:
     os.chmod(iso_agy, 0o700)
     iso_grok.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(iso_grok, 0o700)
-    grok_auth_src, grok_auth_dst = real_grok / "auth.json", iso_grok / "auth.json"
+    grok_auth_src, grok_auth_dst = grok_auth_file(os.environ), iso_grok / "auth.json"
     os.environ.pop("TAUCETI_GROK_LOGIN_ERROR", None)
     if not grok_auth_dst.exists():
         try:

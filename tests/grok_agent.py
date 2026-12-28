@@ -185,6 +185,55 @@ check("TAUCETI_GROK_BILLING=api uses the key despite an uncopyable login", got["
 got, _, _ = isolated_launch(login=True, provider="claude")
 check("an uncopyable grok login does not stop another agent", isinstance(got, dict))
 
+# The child uses the one selected credential whatever GROK_* the operator exported, isolated or not, and in a
+# loop child, which runs isolate_home again.
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    (root / "real" / ".grok").mkdir(parents=True)
+    (root / "real" / ".grok" / "auth.json").write_text('{"token":"home"}')
+    external = root / "external.json"
+    external.write_text('{"token":"external"}')
+    stray = {
+        name: f"stray-{name}"
+        for name in (
+            *("GROK_AUTH", "GROK_AUTH_PROVIDER_COMMAND", "GROK_CODE_XAI_API_KEY", "GROK_DEPLOYMENT_KEY"),
+            *("GROK_CONFIG", "GROK_CONFIG_PATH", "GROK_DEFAULT_MODEL", "GROK_AGENT", "GROK_LEADER_SOCKET"),
+        )
+    }
+    gateway = {"GROK_CLI_CHAT_PROXY_BASE_URL": "https://gateway.example/v1", "GROK_OIDC_ISSUER": "https://idp.example"}
+    operator = {"HOME": str(root / "real"), "XAI_API_KEY": "xai-key", "GROK_AUTH_PATH": str(external)}
+    for isolated in (False, True):
+        for billing in ("", "api"):
+            iso = root / f"iso-{billing}"
+            with (
+                patch.object(agents, "_worker_iso_home", return_value=iso),
+                patch.dict(os.environ, {**operator, **stray, **gateway, "TAUCETI_GROK_BILLING": billing}),
+            ):
+                for k in ("TAUCETI_DATA_HOME", "TAUCETI_GROK_HOME", "GROK_HOME"):
+                    os.environ.pop(k, None)
+                if isolated:
+                    agents.isolate_home("w-grok-test")
+                    agents.isolate_home("w-grok-test")
+                _, env = tc.host_agent_argv("DO WORK", "grok")
+            case = f"isolated={isolated} billing={billing or 'login'}"
+            login = Path(env.get("GROK_AUTH_PATH") or Path(env["GROK_HOME"]) / "auth.json")  # as grok resolves it
+            if billing:
+                check(f"{case}: the key and no login", (env.get("XAI_API_KEY"), login.exists()), ("xai-key", False))
+            else:
+                check(f"{case}: no key", "XAI_API_KEY" in env, False)
+                check(f"{case}: the login of GROK_AUTH_PATH", login.read_text(), '{"token":"external"}')
+                check(f"{case}: a worker's own copy", login == iso / ".grok" / "auth.json", isolated)
+            check(f"{case}: stray GROK_* dropped", [k for k in stray if k in env], [])
+            check(f"{case}: gateway kept", {k: env.get(k) for k in gateway}, gateway)
+
+    # A login that only $GROK_AUTH holds is not replaced by the key.
+    lone = {"HOME": str(root), "XAI_API_KEY": "xai-key", "GROK_AUTH": '{"key":"grok-secret"}'}
+    try:
+        agents.grok_process_env(lone)
+        check("a login in $GROK_AUTH alone stops the launch", False)
+    except tc.Die as exc:
+        check("a login in $GROK_AUTH alone stops the launch", "$GROK_AUTH" in str(exc) and "secret" not in str(exc))
+
 # Doctor and preflight agree with the launch. A directory in the login's place is unreadable even to root.
 with tempfile.TemporaryDirectory() as td:
     auth = Path(td) / "auth.json"
@@ -224,6 +273,12 @@ with tempfile.TemporaryDirectory() as td:
         auth.rmdir()
         row = grok_row()
         check("doctor reports the key when there is no grok login", "ok" in row and "$XAI_API_KEY" in row)
+        external = Path(td) / "external.json"
+        external.write_text("{}")
+        with patch.dict(os.environ, {"TAUCETI_GROK_HOME": "", "GROK_AUTH_PATH": str(external)}):
+            check("doctor reports the login of GROK_AUTH_PATH", str(external) in grok_row())
+            os.environ["TAUCETI_GROK_BILLING"] = "api"
+            check("doctor reports the key under API billing", "$XAI_API_KEY" in grok_row())
 
 # 5. Oversized prompt uses --prompt-file and cleans up
 with tempfile.TemporaryDirectory() as td:

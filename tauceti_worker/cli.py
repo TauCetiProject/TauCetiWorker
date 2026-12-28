@@ -45,6 +45,7 @@ from .agents import (
     bubble_supports_lake_cache_service,
     bubble_version_meets_minimum,
     ensure_fork_proxy_current,
+    grok_auth_file,
     grok_login_problem,
     grok_process_env,
     installed_bubble_version,
@@ -2088,18 +2089,18 @@ def cmd_host_doctor(args) -> int:
             "$KIRO_API_KEY" if (os.environ.get("KIRO_API_KEY") or "").strip() else str(kiro_db),
         )
     )
-    grok_home_env = (os.environ.get("TAUCETI_GROK_HOME") or os.environ.get("GROK_HOME") or "").strip()
-    grok_auth = (Path(grok_home_env) if grok_home_env else cfg.home / ".grok") / "auth.json"
+    grok_auth = grok_auth_file(os.environ)
     grok_key = bool((os.environ.get("XAI_API_KEY") or "").strip())
     # The credential a round would use (see grok_process_env): the login, unless API billing is asked for.
-    grok_login = _safe_exists(grok_auth) and os.environ.get("TAUCETI_GROK_BILLING") != "api"
+    grok_api = os.environ.get("TAUCETI_GROK_BILLING") == "api"
+    grok_login = _safe_exists(grok_auth) and not grok_api
     grok_problem = grok_login_problem(os.environ, grok_auth)
     uses_key = grok_key and not grok_login
     rows.append(
         (
             "grok auth",
             not grok_problem and (uses_key or grok_login),
-            grok_problem or ("$XAI_API_KEY" if uses_key else str(grok_auth)),
+            grok_problem or ("$XAI_API_KEY" if uses_key or grok_api else str(grok_auth)),
         )
     )
     if legacy_project():
