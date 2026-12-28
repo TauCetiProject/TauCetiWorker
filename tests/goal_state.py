@@ -64,10 +64,12 @@ def pull(number=10, state="MERGED", **marker):
 
 class Forge:
     """A forge source: `recent` is its listing of landings, `older` what only a search reaches, or how a
-    search shows a listed one whose description was edited since."""
+    search shows a listed one whose description was edited since, `late` the open ones its open listing
+    `opened` leaves out."""
 
-    def __init__(self, recent=(), older=(), opened=(), proves=(), url=None):
+    def __init__(self, recent=(), older=(), opened=(), proves=(), url=None, late=()):
         self.recent, self.older, self.opened, self.proves = list(recent), list(older), list(opened), set(proves)
+        self.late = list(late)
         self.reads = []
         if url is not None:
             self.repository = SimpleNamespace(url=url)
@@ -84,6 +86,9 @@ class Forge:
         self.reads.append("search " + t.search_id(phrases))
         found = {r["number"]: r for r in (*self.recent, *self.older)}
         return [r for r in found.values() if t.body_matches(r["body"], phrases)]
+
+    def open_beyond_listing(self, search):
+        return [r for r in self.late if t.body_matches(r["body"], t.search_phrases(search))]
 
     def target_queue_landed(self, number, _branch):
         self.reads.append(f"proof {number}")
@@ -533,6 +538,27 @@ class Sources(Fixture):
         self.assertEqual(self.states(native, self.github("proof", rows=[row])), ("inflight", "unseen", []))
         self.assertEqual(self.states(native, self.github(rows=[row], proves=[10])), ("done", "", ["Alg.2"]))
 
+    def test_an_open_pull_request_found_by_an_items_own_search_is_a_landing_no_more(self):
+        native = Forge(url="https://forge.invalid/org/lib")
+        memory = self.tmp / gs.LANDINGS_FILE
+        full = [pull(500 + n, slug=f"Other.{n}") for n in range(t.MERGED_LIMIT)]
+        third = f"- [ ] `Alg.3` — third (fp: {'3' * 12}; needs: Alg.1)\n"
+        text = body() + body("Alg.2", FP2, partial=True)
+        closed = {**pull(state="CLOSED"), "title": "[Merged by Bors] - x", "body": text}
+        self.assess(("confirms", ["10"], R3))
+        for listed in (goal() + third, V2 + third):
+            with self.subTest(v2=V2 in listed):
+                memory.unlink(missing_ok=True)
+                self.states(native, self.github(rows=[closed], proves=[10]), listed=listed, memory=memory)
+                github = self.github(rows=full, older=[{**closed, "state": "OPEN"}], proves=[10])
+                view = self.view(native, github, listed=listed, memory=memory)
+                live = view.targets()
+                self.assertEqual([it.status for it in live.items()], ["done", "open", "open"])
+                self.assertEqual(view.settle(live.find("Alg.2")), "is inflight by marker:10")
+                self.assertEqual(view.settle(live.find("Alg.3")), "needs Alg.1, which is not done")
+                self.assertEqual([it.status for it in view.targets().items()], ["inflight", "inflight", "open"])
+                self.assertEqual(json.loads(memory.read_text())["rows"], [])
+
     def test_an_unreadable_github_neither_forgets_a_landing_nor_counts_as_searched(self):
         memory, now = self.tmp / gs.LANDINGS_FILE, gs.time.time()
         native = Forge(url="https://forge.invalid/org/lib")
@@ -668,6 +694,59 @@ class Round(Fixture):
                         self.claims.begin_target_work.assert_called_once_with("Alg", taken)
                     rows = json.loads((self.tmp / gs.LANDINGS_FILE).read_text())["rows"]
                     self.assertEqual(len(rows), 1 if taken == "Alg.2" else 0)
+
+    def break_chain(self):
+        """Make the credit chain of Alg.1 one that cannot be read: a confirmation of no credit of it."""
+        store, pair = cr.store_for(self.tmp), cr.Pair("Alg", "Alg.1", 1, FP1)
+        evidence = {"declarations": [{"name": "Lib.thm", "in": "TauCeti"}], "coverage": "Lib.thm is the section."}
+        credit = cr.credit_record(pair, repository="org/lib", revision=R2, evidence=evidence, author="alice")
+        store.append(pair, cr.record_credit(store, pair, credit), cr.confirmation_record("f" * 40, "bob"))
+
+    def test_a_chain_found_to_hold_the_list_by_an_items_own_search_starts_no_ordinary_round(self):
+        def both(partial):
+            return {**pull(), "body": body(partial=partial) + body("Alg.2", FP2, partial=True)}
+
+        def edited():  # the listing is from before #10's marker for Alg.1 was corrected
+            return Forge([both(False)], older=[both(True)])
+
+        def opened():  # an open pull request for Alg.4 that only its own search reaches
+            return Forge([both(True)], late=[pull(30, "OPEN", slug="Alg.4", fp="4" * 12)])
+
+        self.assess(("confirms", ["10"], R3))
+        fourth = f"- [ ] `Alg.4` — fourth (fp: {'4' * 12}; needs: none)\n"
+        path = self.tmp / "targets.md"
+        env = {"TAUCETI_GOAL": "", "TAUCETI_ROADMAP_TARGETS": str(path), "TAUCETI_ROADMAP_TARGETS_FALLBACK": "1"}
+        chain = r"Alg/Alg\.1: record [0-9a-f]{12}: names no credit"
+        ordinary, stopped = "an ordinary round", "no round"
+        for broken in (False, True):
+            if broken:
+                self.break_chain()
+            for listed in (goal(), V2):
+                for items, forge, held, readable, unreadable in (
+                    (listed, edited(), None, ([], ordinary), ([], stopped)),
+                    # Unrelated work goes on, and the list is not out of it while another worker has the item.
+                    (listed + fourth, edited(), None, (["Alg.4"], "Alg.4"), (["Alg.4"], "Alg.4")),
+                    (listed + fourth, edited(), "Alg.4", (["Alg.4"], ordinary), (["Alg.4"], ordinary)),
+                    (listed + fourth, opened(), None, (["Alg.1"], "Alg.1"), ([], stopped)),
+                ):
+                    claims, end = unreadable if broken else readable
+                    with self.subTest(broken=broken, v2=listed == V2, claims=claims, end=end):
+                        path.write_text(items)
+                        (self.tmp / gs.LANDINGS_FILE).unlink(missing_ok=True)
+                        self.w.gh = forge
+                        self.claims.begin_target_work.reset_mock()
+                        self.claims.begin_target_work.side_effect = lambda _area, slug, held=held: int(slug == held)
+                        self.prompts.clear()
+                        with patch.dict(os.environ, env), patch.object(work, "random_roadmap_area", return_value="Alg"):
+                            if end == stopped:
+                                with self.assertRaisesRegex(NoProgress, chain) as ended:
+                                    self.author()
+                                self.assertIs(type(ended.exception), NoProgress)
+                            else:
+                                self.author()
+                        assigned = [re.findall(r"Your target is assigned: `([^`]+)`", p) for p in self.prompts]
+                        self.assertEqual(assigned, {ordinary: [[]], stopped: []}.get(end, [[end]]))
+                        self.assertEqual([c.args[1] for c in self.claims.begin_target_work.call_args_list], claims)
 
     def test_a_forgejo_only_worker_authors_without_github(self):
         self.w.gh = Forge([pull()], url="https://forge.invalid/org/lib")

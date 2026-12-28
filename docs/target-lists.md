@@ -280,11 +280,13 @@ out when an assessment confirms a landing the round could not see (with
 `TAUCETI_ROADMAP_TARGETS_GITHUB=0` too), unless an assessment of a library that held
 that landing rejects it or finds the section incomplete, or when GitHub lists a landing
 whose queue proof cannot be read, and what needs such an item waits. Any other GitHub
-landing is then unknown to the round, as on a list without fingerprints. A
-credit chain that cannot be read holds only its own item; when the round then finds
-nothing eligible and such a chain holds an item in its scope, or a prerequisite such
-an item still needs in any area, it ends as `no-progress` naming the chain and its
-problem, never as `no-eligible-target`, so a goal round does not fall back to an
+landing is then unknown to the round, as on a list without fingerprints.
+
+A credit chain that cannot be read holds only its own item; when the round finds
+nothing eligible, at first or after its candidates' own searches, and such a chain
+holds an item in its scope, or a prerequisite such an item still needs in any area, it
+ends as `no-progress` naming the chain and its problem, never as `no-eligible-target`,
+so neither a goal round nor one under `--roadmap-targets-fallback` falls back to an
 ordinary round.
 
 Each round reads one open and one landed listing per forge, a queue proof for each
@@ -314,8 +316,8 @@ For each candidate in turn the worker first searches each forge's closed pull
 requests for that slug's marker (on Forgejo, the keyword search), and passes over an item that a merged pull request of
 any age completed, logging the pull request so the file can be ticked. On a list
 [with fingerprints](#sections-with-fingerprints) that search can also show that a
-pull request, its description edited, no longer completes another item it names;
-a candidate that needs that item is passed over too. The worker then
+pull request, its description edited or itself open again, no longer completes another
+item it names; a candidate that needs that item is passed over too. The worker then
 acquires `author/<Area>/<slug>` in its
 [claim namespace](reference.md#the-claim-namespace) and keeps the lease renewed
 until the round ends. Author claims stay in that GitHub namespace when the pull
@@ -356,8 +358,9 @@ area and slug, as from any other worker. The round is admitted by the same rules
 as any authoring round, `max_open_prs` among them, and logs
 `→ ROADMAP open work (--roadmap-targets-fallback): <why>`. Every round asks the
 list first, so the next round the list offers an item is targeted again. A file
-that cannot be read or is not a target list, and pull requests that cannot be
-read, still author nothing. Off by default; without a list it does nothing,
+that cannot be read or is not a target list, pull requests that cannot be
+read, and nothing eligible while an [unreadable credit chain](#sections-with-fingerprints)
+holds an item still author nothing. Off by default; without a list it does nothing,
 and a goal (above) falls back on its own terms instead.
 
 A roadmap round under a list costs, on each forge it reads, one listing of

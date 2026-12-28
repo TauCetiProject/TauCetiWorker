@@ -760,13 +760,18 @@ def landed_pr(item: TargetItem, gh) -> int | None:
     return found
 
 
-def open_pr(item: TargetItem, gh) -> int | None:
-    """An open pull request for `item`, against any branch, that the source's open listing may not
-    have held (`open_beyond_listing`); None when there is none or the source's open listing is complete."""
+def open_beyond(item: TargetItem, gh) -> list[dict]:
+    """The open pull requests for `item`, against any branch, that the source's open listing may not
+    have held (`open_beyond_listing`); none when the source's open listing is complete."""
     beyond = getattr(gh, "open_beyond_listing", None)
     search = '"' + _ID_TERM.format(item.slug.replace('"', "")) + f'" {MERGED_SEARCH}'
     rows = beyond(search) if beyond is not None else []
-    return next((d.get("number") for d in rows if (item.area, item.slug) in marker_keys(d.get("body"))[0]), None)
+    return [d for d in rows if (item.area, item.slug) in marker_keys(d.get("body"))[0]]
+
+
+def open_pr(item: TargetItem, gh) -> int | None:
+    """The first of `open_beyond`, or None."""
+    return next((d.get("number") for d in open_beyond(item, gh)), None)
 
 
 def eligible_items(targets: Targets, area: str) -> list[TargetItem]:

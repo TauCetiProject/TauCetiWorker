@@ -4490,8 +4490,9 @@ def assign_target(
     """Choose and claim this round's item of the operator's target list (docs/target-lists.md).
     Returns the list under its live statuses and the item. NoEligibleTarget when the list has no item
     this round may take; TargetsPassedOver when every candidate it tried is claimed, has landed or
-    needs an item no longer done; plain NoProgress when pull requests or credits cannot be read; Die when
-    the file cannot be.
+    needs an item no longer done; plain NoProgress when pull requests or credits cannot be read, or when
+    nothing is eligible, at first or after the candidates' own searches, and a credit chain that cannot be
+    read holds an item (targets.candidates); Die when the file cannot be.
     `within` restricts the list to an umbrella's areas, which `only` then names (targets.candidates).
     `listed` is the list already read from `path`. A list whose items carry fingerprints takes their
     state from the records about them (goal_view), read from the state directory's roadmap checkout,
@@ -4565,12 +4566,17 @@ def assign_target(
                 live = overlay_live(view.targets(), elsewhere, set())
                 item = live.find(item.slug)
             return live, item
+        following = order[MAX_TARGET_TRIES] if len(order) > MAX_TARGET_TRIES else None
+        _leave_scan(w.cfg.state, path, following)
+        if view is not None:
+            # The candidates' own searches may have left nothing eligible while a credit chain that cannot
+            # be read holds an item: `candidates` raises for that, as it does before any search.
+            with contextlib.suppress(NoEligibleTarget):
+                candidates(overlay_live(view.targets(), elsewhere, set()), only, skip, within)
     except (GitHubError, SourceUnavailable) as e:
         raise NoProgress(f"roadmap: cannot read pull requests for the target list ({e})") from None
     except AuditQueueError as e:
         raise NoProgress(f"roadmap: cannot compute the state of the list's sections ({e})") from None
-    following = order[MAX_TARGET_TRIES] if len(order) > MAX_TARGET_TRIES else None
-    _leave_scan(w.cfg.state, path, following)
     raise TargetsPassedOver(
         f"roadmap: none of the {min(len(offered), MAX_TARGET_TRIES)} eligible target(s) of {path.name} tried this "
         f"round can be taken ({len(offered)} eligible; each is claimed by another worker, has landed or needs an "

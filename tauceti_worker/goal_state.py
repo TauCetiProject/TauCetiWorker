@@ -42,7 +42,7 @@ from .targets import (
     _markers,
     content_base,
     landed,
-    open_pr,
+    open_beyond,
 )
 
 LANDINGS_FILE = "goal-landings.json"
@@ -308,6 +308,19 @@ class View:
                     if _unreadable(source):
                         self.unsettled |= {k for k, m in _markers(row["body"]) if m.get("partial") is not True}
 
+    def _opened(self, rows: Iterable[dict], name: str) -> list[dict]:
+        """The rows of pull requests shown open that name a listed item, as facts. Whatever its markers
+        say, one shown open is a landing no more: it was reopened since."""
+        out = []
+        for row in rows:
+            pull, body = (name, row["number"]), row.get("body") or ""
+            self.open.add(pull)
+            for landings in (self.memory.rows, self.facts):
+                landings.pop(pull, None)
+            if any(key in self.items for key, _ in _markers(body)):
+                out.append({**row, "state": "OPEN", "body": body, "verified": False, "source": name})
+        return out
+
     def observe(self, sources: Iterable) -> None:
         """The open pull requests of each source, its recent landings, the landings earlier rounds
         found there, and at most PREREQUISITE_SEARCHES searches for older ones (`_search_unseen`)."""
@@ -320,14 +333,7 @@ class View:
             rows = source.open_prs()
             if rows is None:
                 raise SourceUnavailable("open pull requests are unavailable for the target list")
-            opened = []
-            for row in rows:
-                pull, body = (name, row["number"]), row.get("body") or ""
-                self.open.add(pull)
-                self.memory.rows.pop(pull, None)  # reopened since, whatever its markers say now
-                self.facts.pop(pull, None)
-                if any(key in self.items for key, _ in _markers(body)):
-                    opened.append({**row, "state": "OPEN", "body": body, "verified": False, "source": name})
+            opened = self._opened(rows, name)
             recent = source.merged_prs(f"{MERGED_SEARCH} base:{content_base()} sort:updated-desc", limit=MERGED_LIMIT)
             self._add_landed(recent, source)
             for row in opened:
@@ -405,6 +411,21 @@ class View:
             if named and pull[0] in names and self.memory.stale(row):
                 del self.memory.rows[pull]
                 self.facts.pop(pull, None)
+
+    def _search_open(self, item: TargetItem) -> bool:
+        """Whether a source has an open pull request for the item beyond its open listing, which is then
+        among the facts as if listed. A merged row already read is the later one and stands."""
+        found = False
+        for source in self.sources:
+            name = _source_name(source)
+            rows = [
+                row
+                for row in open_beyond(item, source)
+                if self.facts.get((name, row["number"]), {}).get("state") != "MERGED"
+            ]
+            self.facts |= {(name, row["number"]): row for row in self._opened(rows, name)}
+            found = found or bool(rows)
+        return found
 
     def _refresh(self) -> None:
         self.inputs.landings = [
@@ -544,9 +565,16 @@ class View:
     def settle(self, item: TargetItem) -> str | None:
         """Why `item` is not to be taken once its own pull requests, of any age, are searched; None
         when it is open and what it needs is still done. A pull request found there may no longer
-        complete another item it names, so what the item needs is judged again."""
+        complete another item it names, or be open again, so what the item needs is judged again."""
         listed = self.items[(item.area, item.slug)]
         self._search(listed)
+        why = self._withheld(listed)
+        if why is None and self._search_open(listed):
+            why = self._withheld(listed)
+        return why
+
+    def _withheld(self, listed: TargetItem) -> str | None:
+        """`settle`'s answer from what has been read so far."""
         self._refresh()
         self.memory.save(set(self.items))
         found, basis = self._judge(listed)
@@ -555,9 +583,6 @@ class View:
         for slug in listed.needs:
             if (dep := self.listed.find(slug)) is None or self._judge(dep)[0].status != "done":
                 return f"needs {slug}, which is not done"
-        for source in self.sources:
-            if (number := open_pr(listed, source)) is not None:
-                return f"is open in {_source_name(source)}#{number}"
         return None
 
 
