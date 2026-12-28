@@ -4270,6 +4270,11 @@ _WORKER_CLAUDE_SETTINGS = {
     "permissions": {"defaultMode": "bypassPermissions"},
     # An unattended round has no one to show an artifact to, and publishing one is outward-facing.
     "enableArtifact": False,
+    # The task prompts give the PR sign-off and the commit trailer (`__AGENT__`, which names the
+    # model). Claude Code's own versions would be added beside them, or used in their place. Empty
+    # strings rather than `"attribution": false`: Claude Code before 2.1.281 rejects the latter and
+    # then ignores this whole file.
+    "attribution": {"commit": "", "pr": "", "sessionUrl": False},
     "alwaysThinkingEnabled": True,
     # host_agent_argv already passes --dangerously-skip-permissions, and a clean home was verified to
     # run a tool-using headless round without this. Set anyway: it is the documented setting for
@@ -4280,7 +4285,11 @@ _WORKER_CLAUDE_SETTINGS = {
 }
 # Earlier generated versions. A settings.json still exactly equal to one of them was never edited
 # by the operator, so it is upgraded in place (and discarded like the current one).
-_PREVIOUS_WORKER_CLAUDE_SETTINGS = ({**_WORKER_CLAUDE_SETTINGS, "cleanupPeriodDays": 36500},)
+_WORKER_CLAUDE_SETTINGS_BEFORE_ATTRIBUTION = {k: v for k, v in _WORKER_CLAUDE_SETTINGS.items() if k != "attribution"}
+_PREVIOUS_WORKER_CLAUDE_SETTINGS = (
+    _WORKER_CLAUDE_SETTINGS_BEFORE_ATTRIBUTION,
+    {**_WORKER_CLAUDE_SETTINGS_BEFORE_ATTRIBUTION, "cleanupPeriodDays": 36500},
+)
 
 
 def _config_sources(real_claude: Path | None, iso_claude: Path) -> tuple[Path, ...]:
