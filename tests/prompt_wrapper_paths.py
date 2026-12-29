@@ -290,9 +290,10 @@ def main():
         missing = [phrase for phrase in no_wait if phrase not in text]
         check(f"roadmap.md: never waits in-round for a landing (TAUCETI_VERIFY_HELPER={helper})", not missing)
 
-    # 8) Agents run the duplicate and proof-length checks and decline the others unless the operator
-    # chose --full-quality (TAUCETI_FULL_QUALITY=1), in every quality-pass prompt of either variant.
-    for full in (None, "0", "1"):
+    # 8) Agents run every check by default (TAUCETI_FULL_QUALITY unset or 1), and only the duplicate and
+    # proof-length checks, declining the others, when the operator chose --not-full-quality
+    # (TAUCETI_FULL_QUALITY=0), in every quality-pass prompt of either variant.
+    for full, reduced in ((None, False), ("1", False), ("", False), ("true", False), ("0", True), ("false", True)):
         environment = {k: v for k, v in os.environ.items() if k != "TAUCETI_FULL_QUALITY"}
         if full is not None:
             environment["TAUCETI_FULL_QUALITY"] = full
@@ -302,13 +303,46 @@ def main():
                 scope = tc.agents.quality_scope()
                 for name in QUALITY_PASS:
                     text = fill_prompt(PROMPTS / name, **dict(CALL_SITES[name], QUALITY_SCOPE=scope))
-                    if full == "1":
-                        ok = "Run every check." in text and "Run only" not in text
-                    else:
+                    if reduced:
                         ok = "Run only the Mathlib duplicates" in text and "`declined — not run`" in text
+                    else:
+                        ok = (
+                            "Run every check." in text and "Run only" not in text and "`declined — not run`" not in text
+                        )
                     check(f"{name}: quality scope (TAUCETI_FULL_QUALITY={full}, TAUCETI_VERIFY_HELPER={helper})", ok)
 
-    # 9) The default picks its checks by their titles, and the numbers it gives agree with both
+    # 8b) The flags reach the prompt through the environment the driver exports to its rounds: no flag
+    # leaves the full default, --not-full-quality (or its older spelling --no-full-quality) exports 0,
+    # --full-quality exports 1 and overrides an inherited 0, and the last of the flags given wins.
+    for argv, exported, reduced in (
+        ([], None, False),
+        (["--not-full-quality"], "0", True),
+        (["--no-full-quality"], "0", True),
+        (["--full-quality"], "1", False),
+        (["--not-full-quality", "--full-quality"], "1", False),
+        (["--full-quality", "--not-full-quality"], "0", True),
+    ):
+        for inherited in (None, "0"):
+            environment = {k: v for k, v in os.environ.items() if k != "TAUCETI_FULL_QUALITY"}
+            if inherited is not None:
+                environment["TAUCETI_FULL_QUALITY"] = inherited
+            with patch.dict(os.environ, environment, clear=True):
+                tc.apply_full_quality(tc.build_parser().parse_args(["work", *argv]))
+                expect_env = exported if exported is not None else inherited
+                expect_reduced = reduced if exported is not None else inherited == "0"
+                check(
+                    f"work {' '.join(argv) or '(no flag)'} with TAUCETI_FULL_QUALITY={inherited}: exports {expect_env}",
+                    os.environ.get("TAUCETI_FULL_QUALITY") == expect_env
+                    and tc.agents.quality_scope().startswith("Run only") == expect_reduced,
+                )
+        # A loop's _round children accept the same flags.
+        check(
+            f"_round {' '.join(argv) or '(no flag)'} parses",
+            tc.build_parser().parse_args(["_round", *argv]).full_quality
+            == {None: None, "0": False, "1": True}[exported],
+        )
+
+    # 9) The reduced scope picks its checks by their titles, and the numbers it gives agree with both
     # template shapes. A PR keeps the template its branch was cut with: five checks, with proof
     # length Q5, or the three of TauCeti#40207, with proof length Q3.
     shapes = {
@@ -335,9 +369,9 @@ def main():
     for shape, rows in shapes.items():
         run = [row.split(" ", 1)[0] for row in rows if row.split(" ", 1)[1].split(",")[0] in selected]
         numbers, stated = expected[shape]
-        check(f"default scope runs {', '.join(numbers)} of the {shape}-check template", run == numbers)
-        check(f"default scope numbers the {shape}-check template's checks the same way", stated in rest)
-    check("default scope declines every other check", "Each other line" in rest and "`declined — not run`" in rest)
+        check(f"reduced scope runs {', '.join(numbers)} of the {shape}-check template", run == numbers)
+        check(f"reduced scope numbers the {shape}-check template's checks the same way", stated in rest)
+    check("reduced scope declines every other check", "Each other line" in rest and "`declined — not run`" in rest)
 
     # 10) A supersession closure names its replacement unambiguously and closes only after its
     # evidence comment is visible. A `#N` in a commit subject is usually a Forgejo PR number, and

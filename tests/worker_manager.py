@@ -239,14 +239,18 @@ try:
     legacy.write_text(
         "./tauceti work --loop --worker-id worker2 --agent codex --only rebase,review --ignore-quota --auto-refresh\n"
         "./tauceti work --loop --worker-id worker3 --full-quality --all-roadmaps\n"
+        "./tauceti work --loop --worker-id worker4 --not-full-quality\n"
+        "./tauceti work --loop --worker-id worker5 --no-full-quality\n"
     )
     imported = wm.parse_legacy_config(legacy)
     assert imported[0].id == "worker2"
     assert imported[0].only == ("rebase", "review")
     assert imported[0].ignore_quota is True
     assert imported[0].auto_refresh is True
-    assert imported[0].full_quality is False
-    assert imported[1].full_quality is True
+    # No flag inherits the environment; an explicit --full-quality stays explicit.
+    assert imported[0].full_quality is None and imported[1].full_quality is True
+    assert imported[1] == wm.WorkerSpec(id="worker3", all_roadmaps=True, full_quality=True)
+    assert imported[2].full_quality is False and imported[3].full_quality is False
     assert imported[0].all_roadmaps is None and imported[1].all_roadmaps is True
 
     # The full semantic model must remain parseable by the real work CLI.
@@ -268,7 +272,7 @@ try:
         reactions=False,
         extra_roadmap_prompt="Work on the material relevant to Higher Topos Theory",
         self_tested=True,
-        full_quality=True,
+        full_quality=False,
         source="https://example.invalid/source",
         author_model="gpt-5",
         author_effort="high",
@@ -307,16 +311,79 @@ try:
     )
     assert "--self-tested" not in wm.WorkerSpec(id="plain").work_argv()
     assert build_parser().parse_args(["work", "--no-self-tested"]).self_tested is False
-    # --full-quality: all five quality-pass checks instead of Q1, Q2 and Q5. Like --self-tested it
-    # only changes prompts, so turning it on waits for a round boundary.
-    assert parsed.full_quality is True
-    assert wm.WorkerSpec.from_dict({"id": "full", "full_quality": True}, 0).as_dict()["full_quality"] is True
-    assert "full_quality" not in wm.WorkerSpec(id="plain").as_dict()
-    assert wm._defer_read_policy_reload(
-        wm.WorkerSpec(id="attest", full_quality=True), {"applied_spec": before, "state": "running"}
+    # The quality pass is full by default; full_quality = false (--not-full-quality) runs only Q1, Q2 and
+    # Q5. Like --self-tested it only changes prompts, so a change waits for a round boundary.
+    assert parsed.full_quality is False
+    assert wm.WorkerSpec(id="plain").full_quality is None
+    for raw, expected in (({}, None), ({"full_quality": True}, True), ({"full_quality": False}, False)):
+        spec = wm.WorkerSpec.from_dict({"id": "q", **raw}, 0)
+        assert spec.full_quality is expected, raw
+        # Serialisation keeps an explicit choice and omits an absent one, and round-trips.
+        assert spec.as_dict() == {"id": "q", "enabled": True, **raw}
+        assert wm.WorkerSpec.from_dict(spec.as_dict(), 0) == spec
+        # An explicit choice reaches the command line, so it wins over an inherited
+        # $TAUCETI_FULL_QUALITY; an absent one adds no flag and inherits it.
+        argv = spec.work_argv()
+        assert ("--full-quality" in argv) is (expected is True), argv
+        assert ("--not-full-quality" in argv) is (expected is False), argv
+        assert build_parser().parse_args(argv[3:]).full_quality is expected
+    # Upgrading the manager changes no existing definition's fingerprint: an entry with
+    # full_quality = true serialises as it did before the default flipped (so a worker stopped under
+    # restart = "never" or "on-failure" stays stopped), and so does an entry without the field.
+    assert wm.WorkerSpec.from_dict({"id": "q", "full_quality": True}, 0).as_dict() == {
+        "id": "q",
+        "enabled": True,
+        "full_quality": True,
+    }
+    assert wm.WorkerSpec.from_dict({"id": "q"}, 0).as_dict() == {"id": "q", "enabled": True}
+    assert wm.WorkerSpec.from_dict({"id": "q", "full_quality": True}, 0).fingerprint() != (
+        wm.WorkerSpec.from_dict({"id": "q"}, 0).fingerprint()
     )
-    assert "--full-quality" not in wm.WorkerSpec(id="plain").work_argv()
+    # An explicit true overrides an inherited TAUCETI_FULL_QUALITY=0 through the work CLI.
+    with patch.dict(os.environ, {"TAUCETI_FULL_QUALITY": "0"}):
+        from tauceti_worker import cli as _cli
+
+        _cli.apply_full_quality(build_parser().parse_args(wm.WorkerSpec(id="q", full_quality=True).work_argv()[3:]))
+        assert os.environ["TAUCETI_FULL_QUALITY"] == "1"
+    # A definition without the field adds no flag, so the inherited value stands.
+    with patch.dict(os.environ, {"TAUCETI_FULL_QUALITY": "0"}):
+        _cli.apply_full_quality(build_parser().parse_args(wm.WorkerSpec(id="q").work_argv()[3:]))
+        assert os.environ["TAUCETI_FULL_QUALITY"] == "0"
+    try:
+        wm.WorkerSpec.from_dict({"id": "typo", "full_quality": "false"}, 0)
+    except wm.WorkersError as error:
+        assert "workers[0].full_quality must be true or false" in str(error)
+    else:
+        raise AssertionError("full_quality accepted a string")
+    assert wm._defer_read_policy_reload(
+        wm.WorkerSpec(id="attest", full_quality=False), {"applied_spec": before, "state": "running"}
+    )
+    # Removing an explicit full_quality = true from a running worker's definition also defers.
+    assert wm._defer_read_policy_reload(
+        wm.WorkerSpec(id="attest"), {"applied_spec": {**before, "full_quality": True}, "state": "running"}
+    )
     assert build_parser().parse_args(["work"]).full_quality is None
+    assert build_parser().parse_args(["work", "--full-quality"]).full_quality is True
+    assert build_parser().parse_args(["work", "--not-full-quality"]).full_quality is False
+    assert build_parser().parse_args(["work", "--not-full-quality", "--full-quality"]).full_quality is True
+    assert build_parser().parse_args(["work", "--full-quality", "--not-full-quality"]).full_quality is False
+    # `workers add`: neither flag leaves the field unset; each flag writes its explicit value.
+    assert build_parser().parse_args(["workers", "add"]).full_quality is None
+    assert build_parser().parse_args(["workers", "add", "--full-quality"]).full_quality is True
+    assert build_parser().parse_args(["workers", "add", "--not-full-quality"]).full_quality is False
+    # Existing files keep loading, and rewriting the file keeps each explicit value and adds none.
+    quality_config = root / "quality-workers.toml"
+    quality_config.write_text(
+        'version = 1\n\n[[workers]]\nid = "absent"\n\n[[workers]]\nid = "on"\nfull_quality = true\n\n'
+        '[[workers]]\nid = "off"\nfull_quality = false\n'
+    )
+    loaded = wm.load_worker_specs(quality_config)
+    assert [spec.full_quality for spec in loaded] == [None, True, False]
+    wm._write_worker_specs(quality_config, loaded)
+    assert quality_config.read_text().count("full_quality = false") == 1
+    assert quality_config.read_text().count("full_quality = true") == 1
+    assert quality_config.read_text().count("full_quality") == 2
+    assert wm.load_worker_specs(quality_config) == loaded
     # --all-roadmaps: rounds that choose their own area choose among every roadmap, not only the core ones.
     assert parsed.all_roadmaps is True
     assert wm.WorkerSpec.from_dict({"id": "all", "all_roadmaps": True}, 0).as_dict()["all_roadmaps"] is True
@@ -789,6 +856,146 @@ raise SystemExit(w.run_manager(Path(sys.argv[2]),interval=.05))
         if probe.poll() is None:
             probe.terminate()
             probe.wait(5)
+
+    # Upgrade with stopped workers, from a literal TOML file (saving it with the older manager would
+    # erase `full_quality = false`). The older manager left `false` out of the serialised definition,
+    # so its stopped records carry the hash without the field. One reconciliation of the unchanged
+    # file must launch only what the older manager would have launched: the `always` worker. A
+    # `never` worker and a cleanly exited `on-failure` worker stay stopped whatever `full_quality`
+    # says, a halted one waits for a person, and a definition that really changed still launches.
+    #
+    # The older hash of `full_quality = false` is also the current hash of the same definition with
+    # the field unset, so the tolerance must not reach three further cases, each run through the
+    # manager's own drain and the reconciliation after it:
+    # - `live-*-off`: a worker still running under the older record. The manager drains it to apply
+    #   the opt-out; the record it leaves is not a terminal decision, and the replacement launches.
+    # - `edit-live-cur`: a worker running under a current record whose definition is edited from
+    #   unset to false. The same, on the new release alone.
+    # - `edit-stopped-cur`: the same edit for a worker that had exited cleanly. A real edit launches.
+    import hashlib
+    import json
+
+    upgrade_config = root / "upgrade-workers.toml"
+    upgrade_ids = [
+        f"{policy}-{quality}" for policy in ("never", "onfailure", "always") for quality in ("off", "on", "unset")
+    ]
+    upgrade_config.write_text(
+        "version = 1\n"
+        + "".join(
+            f'\n[[workers]]\nid = "{wid}"\nrestart = "{ {"onfailure": "on-failure"}.get(wid.split("-")[0], wid.split("-")[0]) }"\n'
+            + {"off": "full_quality = false\n", "on": "full_quality = true\n", "unset": ""}[wid.split("-")[1]]
+            for wid in upgrade_ids
+        )
+        + '\n[[workers]]\nid = "halted-off"\nrestart = "always"\nfull_quality = false\n'
+        + '\n[[workers]]\nid = "edited-off"\nrestart = "never"\nfull_quality = false\nagent = "codex"\n'
+        + "".join(
+            f'\n[[workers]]\nid = "{wid}"\nrestart = "{policy}"\nfull_quality = false\n'
+            for wid, policy in (
+                ("live-never-off", "never"),
+                ("live-onfailure-off", "on-failure"),
+                ("edit-live-cur", "never"),
+                ("edit-stopped-cur", "on-failure"),
+            )
+        )
+    )
+    running = {"live-never-off", "live-onfailure-off", "edit-live-cur"}
+    current_records = {"edit-live-cur", "edit-stopped-cur"}
+    upgrade_run, upgrade_state = root / "upgrade-run", root / "upgrade-state"
+    upgrade_state.mkdir(parents=True, exist_ok=True)
+    launched = root / "upgrade-launched"
+
+    def older_hash(spec):
+        # What the manager on main wrote: `true` kept, `false` and absent both left out.
+        older = {key: value for key, value in spec.as_dict().items() if key != "full_quality" or value is True}
+        payload = json.dumps(older, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+    for spec in wm.load_worker_specs(upgrade_config):
+        if spec.id == "edited-off":
+            spec = dataclasses.replace(spec, agent="claude")  # the record is for the definition before the edit
+        (upgrade_state / f"{spec.id}.json").write_text(
+            json.dumps(
+                {
+                    "id": spec.id,
+                    "managed": True,
+                    "spec_hash": older_hash(spec),
+                    "restart_count": 0,
+                    # `edit-*-cur` were written by this release for the definition before the edit
+                    # (field unset); every other record predates the version field.
+                    **({"spec_record_version": wm.SPEC_RECORD_VERSION} if spec.id in current_records else {}),
+                    **(
+                        {"state": "idle", "next_action_at": time.time() + 3600, "started_at": time.time() - 60}
+                        if spec.id in running
+                        else {
+                            "state": "stopped",
+                            "exit_code": wm.EX_HALTED if spec.id == "halted-off" else 0,
+                            "stopped_at": time.time() - 3600,
+                        }
+                    ),
+                }
+            )
+        )
+    # Launches are recorded and refused. A running wrapper is simulated from its status file: it is
+    # alive until the manager drains it, and then leaves the record a real wrapper leaves after a
+    # clean drain (same hash and version, exit 0, a stop time).
+    code = """
+import json,sys,time
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from tauceti_worker import worker_manager as w
+alive=set(sys.argv[4].split(","))
+def record(spec,*args,**kwargs):
+    with open(sys.argv[3],"a") as handle:
+        handle.write(spec.id+"\\n")
+    raise OSError("launches are mocked")
+def status(wid,state_dir=None,runtime_dir=None):
+    value=w.read_json(w.status_path(wid,state_dir))
+    value["alive"]=wid in alive
+    return value
+def drain(wid,runtime_dir=None):
+    alive.discard(wid)
+    path=w.status_path(wid)
+    value=json.loads(path.read_text())
+    value.update(state="stopped",exit_code=0,stopped_at=time.time())
+    path.write_text(json.dumps(value))
+    with open(sys.argv[3]+".drained","a") as handle:
+        handle.write(wid+"\\n")
+    return True
+w._launch_runner=record
+w.runner_status=status
+w._drain_runner=drain
+raise SystemExit(w.run_manager(Path(sys.argv[2]),interval=.05))
+"""
+    drained = Path(str(launched) + ".drained")
+    probe = subprocess.Popen(
+        [sys.executable, "-c", code, str(REPO), str(upgrade_config), str(launched), ",".join(sorted(running))],
+        env=dict(os.environ, TAUCETI_RUNTIME_DIR=str(upgrade_run), TAUCETI_WORKERS_STATE_DIR=str(upgrade_state)),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        expected = {"always-off", "always-on", "always-unset", "edited-off", "edit-stopped-cur"} | running
+        wait_for(lambda: launched.exists() and set(launched.read_text().split()) >= expected)
+        time.sleep(1)  # several further reconciliations: nothing else may follow
+        assert set(launched.read_text().split()) == expected, launched.read_text()
+        # Each running worker was drained once by the manager, and nothing else was.
+        assert sorted(drained.read_text().split()) == sorted(running), drained.read_text()
+        # An explicit restart is still honoured for a legacy stopped record.
+        assert wm._socket_request(upgrade_run / "manager.sock", {"action": "restart", "id": "never-off"}, timeout=2)
+        wait_for(lambda: "never-off" in launched.read_text().split())
+        assert set(launched.read_text().split()) == expected | {"never-off"}, launched.read_text()
+        assert wm._socket_request(upgrade_run / "manager.sock", {"action": "shutdown"}, timeout=2)
+        probe.wait(5)
+    finally:
+        if probe.poll() is None:
+            probe.terminate()
+            probe.wait(5)
+    # The hashes behind the cases above.
+    off = wm.WorkerSpec.from_dict({"id": "live", "full_quality": False}, 0)
+    assert older_hash(off) != off.fingerprint() and older_hash(off) in off.recorded_fingerprints()
+    for raw in ({}, {"full_quality": True}):
+        same = wm.WorkerSpec.from_dict({"id": "live", **raw}, 0)
+        assert same.recorded_fingerprints() == {same.fingerprint()} == {older_hash(same)}
 
     print("worker manager: OK")
 finally:
