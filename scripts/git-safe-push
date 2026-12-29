@@ -65,7 +65,17 @@ claim() {
 [[ -n "$REF" ]] || die "no destination branch (set TAUCETI_PUSH_REF or pass it as an argument)"
 
 # 1) Lease check (fail closed if we no longer hold the claim someone may have taken over).
-if [[ -n "$CLAIM_KEY" && -x "$CLAIM_SH" ]]; then
+if [[ -n "${TAUCETI_IMPORT_REPAIR:-}" ]]; then
+    [[ -n "$CLAIM_KEY" && -x "$CLAIM_SH" ]] && claim holds "$CLAIM_KEY" \
+        || die "import repair requires a live branch lease"
+    # The checkout and claim store can have different URL rewrite rules.
+    # Resolve a literal-URL probe here, without inheriting origin.pushurl.
+    probe="tauceti-import-$$-$RANDOM"
+    # Some Git versions omit command-line-only remotes from remote get-url.
+    resolved=$(LC_ALL=C git -c "remote.$probe.url=$REMOTE" remote -v |
+        awk -v name="$probe" '$1 == name && $NF == "(push)" {print}') \
+        && [[ "$resolved" == "$probe"$'\t'"$REMOTE (push)" ]] || die "import repair destination was rewritten"
+elif [[ -n "$CLAIM_KEY" && -x "$CLAIM_SH" ]]; then
     if ! claim holds "$CLAIM_KEY"; then
         claim renew "$CLAIM_KEY" >/dev/null 2>&1 \
             || die "lease '$CLAIM_KEY' lost (another agent took over) — refusing to push"
@@ -75,6 +85,10 @@ fi
 # 2) Branch-level CAS push. expected="" ⇒ create-only; else must still equal the observed oid.
 # Resolve HEAD once: the oid pushed is the oid later recorded as published, even if HEAD moves.
 OID="$(git rev-parse --verify "${TAUCETI_PUSH_OID:-HEAD}^{commit}")" || infra_die "publication does not name a commit"
+if [[ -n "${TAUCETI_IMPORT_REPAIR:-}" ]]; then
+    "${TAUCETI_IMPORT_PYTHON:-}" -I "${TAUCETI_IMPORT_CHECK:-}" "$REF" "$EXPECT" "$REMOTE" "$OID" \
+        && claim holds "$CLAIM_KEY" || die "import repair authorization or lease no longer valid"
+fi
 DEST="$REF"
 [[ "$DEST" == refs/* ]] || DEST="refs/heads/$REF"
 echo "git-safe-push: $REMOTE ${OID:0:12}:$REF (--force-with-lease=$REF:${EXPECT:-<create-only>})" >&2

@@ -273,6 +273,7 @@ RUN_STDLIB=(
   queue_bors_import.py
   queue_approval_poll.py
   rebase_handoff.py
+  import_repair.py
   scoped_repair_route.py
   rebase_budget.py
   review_sync_failure.py

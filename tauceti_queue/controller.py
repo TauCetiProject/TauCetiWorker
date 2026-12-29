@@ -5310,6 +5310,9 @@ class Controller:
 
     def _waiting(self) -> list[dict[str, Any]]:
         rows = self.store.rows("inputs", {"repository": self.repository, "state": INPUT_WAITING})
+        return self._waiting_order(rows)
+
+    def _waiting_order(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         from .mixed_identity import SourceNumber
 
         rows = [
@@ -15454,7 +15457,12 @@ class Controller:
         with self._lock:
             now = self.clock()
             settings = self.effective_settings()
-            waiting = self._waiting()
+            # A probe releases the lock after reserving an input but before adding
+            # a member. Expose all pending numbers without changing the draw.
+            pending_inputs = self.store.rows(
+                "inputs", {"repository": self.repository, "state": [INPUT_WAITING, INPUT_RESERVED]}
+            )
+            waiting = self._waiting_order([row for row in pending_inputs if row["state"] == INPUT_WAITING])
             open_batches = self._open_batches(include_inert=True)
             open_batch = open_batches[0] if open_batches else None
             head = self._head()
@@ -15532,6 +15540,7 @@ class Controller:
                     else {}
                 ),
                 "inference_hold": hold,
+                "pending_input_numbers": sorted({int(row["number"]) for row in pending_inputs}),
                 "waiting": {
                     "count": len(waiting),
                     "urgent": sum(1 for row in waiting if row["urgent"]),

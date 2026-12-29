@@ -435,6 +435,8 @@ class Candidate:
     rebase_budget_key: str = ""  # immutable budget chosen by this survey, including its verified progress epoch
     budget_unread: bool = False  # attempts set to the cap only because the stored count could not be read
     foreign_repair_base: str = ""  # explicit one-PR operator scope; never adds the fork to other stages
+    import_repair: bool = False  # keep ordinary CI on every publication from the import-only route
+    live_conflict: bool = False  # set only by dispatch's fresh check of the selected head
     bump_integration_failure: bool = False
     bump_pending: bool = False  # an automatic bump taken before its build finished
     automatic_bump: bool = False  # the review bot's own bump PR, whose red head has unlimited rounds
@@ -1279,18 +1281,25 @@ def classify_survey(
             and p.mergeable != "CONFLICTING"
             and "needs-rebase" in labels
             and not facts.get(p.number, {}).get("issue_complete")
+            and not isinstance(gh, GitHub)
         ):
             gaps.add(p.number)
             continue
-        handoff = foreign or (
-            p.mergeable != "CONFLICTING"
-            and "needs-rebase" in labels
-            and (
-                p.head_oid in rs._survey_facts[p.number]["rebase_heads"]
-                if getattr(rs, "_survey_facts", {}).get(p.number, {}).get("issue_complete")
-                else gh.rebase_requested(p.number, p.head_oid)
-            )
-        )
+        handoff = foreign
+        pending_handoff = False
+        if not foreign and p.mergeable != "CONFLICTING" and "needs-rebase" in labels:
+            compact = getattr(rs, "_survey_facts", {}).get(p.number, {})
+            handoff = compact.get("issue_complete") and p.head_oid in compact["rebase_heads"]
+            # Old compact records deliberately omit import-specific requests. A negative
+            # generic match cannot rule them out. Planning-only passes may not go online.
+            if not handoff and (not compact.get("issue_complete") or isinstance(gh, GitHub)):
+                if cached_only:
+                    gaps.add(p.number)
+                    # The cache is a scheduling hint only. Dispatch requires a fresh
+                    # exact-head request (or an independently verified Git conflict).
+                    pending_handoff = handoff = True
+                else:
+                    handoff = gh.rebase_requested(p.number, p.head_oid)
         # Healthy tended PRs must be observed too: they replenish the budget
         # before a later main change makes them conflicting again. Test doubles
         # without persistent state retain the legacy counter interface.
@@ -1317,7 +1326,11 @@ def classify_survey(
         if p.mergeable != "CONFLICTING":
             if not handoff:
                 continue
-            reason = "authenticated request for integration repair"
+            reason = (
+                "check integration repair request"
+                if pending_handoff
+                else "authenticated request for integration repair"
+            )
         c = Candidate(p.number, p.head_oid, reason)
         if foreign:
             c.foreign_repair_base = integration
