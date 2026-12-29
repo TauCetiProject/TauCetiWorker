@@ -836,6 +836,13 @@ ci="one/project"
             self.assertFalse(w.gh.rebase_requested(1, "not-a-sha"))
         with patch.dict(os.environ, {"TAUCETI_FORGEJO_RECOVERY_AUTHOR_IDS": "9"}):
             self.assertTrue(w.gh.rebase_requested(1, head))
+            # Too long for a prompt: the text is left out, the request stays one (the conflict round
+            # of work_units._do_fixlike keeps its scope on this answer).
+            long = request(9, head)
+            long["body"] += "\n" + "x" * 32768
+            w.gh.issue_comments = Mock(return_value=[long])
+            self.assertTrue(w.gh.rebase_requested(1, head))
+            self.assertEqual(w.gh.rebase_request_body(1, head), "")
 
     def test_unavailable_history_never_becomes_unreviewed_work(self):
         result = self.native_survey([self.row()], metadata=Meta({}, "fetch_failed"))

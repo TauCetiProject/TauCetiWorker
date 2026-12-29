@@ -3083,7 +3083,9 @@ def _do_fixlike(
     # Rebase is offered before fix (survey.LANDING_TIERS) and its push moves the head, so review
     # findings left in place are all reviewed again and come back (TauCeti PRs 23237 and 23391 on
     # Forgejo). When this survey would also send a fixer to this head of our own PR, the conflict
-    # round settles the findings too, on its own rebase budget. A request keeps its narrow scope.
+    # round settles the findings too, on its own rebase budget. A request keeps its narrow scope,
+    # and it is a request whether or not its text is in the prompt: one over the size limit, or an
+    # import request this conflict made obsolete, leaves `evidence` empty.
     if (
         live_conflict
         and may_close
@@ -3092,6 +3094,7 @@ def _do_fixlike(
             f.pr == pr and f.head == head and f.attempts < f.budget and not f.partial_history
             for f in sv.needs_fix.actionable
         )
+        and not w.gh.rebase_requested(pr, head)
     ):
         prompt += "\n" + fill_prompt(HERE / "prompts" / "rebase-findings.md", PR=pr)
     # The roadmaps, read-only, for a repair that finds the PR's roadmap statement wrong. They are
