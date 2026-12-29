@@ -83,6 +83,7 @@ class GlobalMaintenance(unittest.TestCase):
         )
         self.counter_values = {}
         self.merged_heads = {}  # the head each PR's last fix-ci attempt pushed after merging main
+        self.merged_base = "main"  # the base branch those attempts merged
         self.declined = []  # (pr, head) found to fail differently from the repaired failure
         self.w = SimpleNamespace(
             cfg=cfg,
@@ -94,6 +95,7 @@ class GlobalMaintenance(unittest.TestCase):
                 write=lambda k, v: self.counter_values.update({k: v}),
                 ci_main_merge_head=lambda pr: self.merged_heads.get(pr, ""),
                 ci_main_merge_failure=lambda pr: VERDICT if self.merged_heads.get(pr) else "",
+                ci_main_merge_base=lambda pr: self.merged_base if self.merged_heads.get(pr) else "",
                 decline_ci_main_merge=lambda pr, head: self.declined.append((pr, head)),
             ),
         )
@@ -1147,9 +1149,12 @@ class GlobalMaintenance(unittest.TestCase):
         bubble=False,
         recorded=None,
         source=None,
+        base="main",
+        retargeted=None,
     ):
         """Run do_fix_ci with the agent replaced: it moves the live head to `pushed`. `recorded` is a
-        head an earlier last attempt recorded; `source` the round's source binding."""
+        head an earlier last attempt recorded; `source` the round's source binding; `base` the PR's
+        live base at launch (None: absent), and `retargeted` its base once the agent has pushed."""
         from tauceti_worker.survey import Counters
 
         main = "c" * 40
@@ -1159,8 +1164,10 @@ class GlobalMaintenance(unittest.TestCase):
         for key, value in before.items():
             self.w.counters.write(key, value)
         if recorded:
-            self.w.counters.record_ci_main_merge(10, start="0" * 40, head=recorded, main=main, failure=VERDICT)
-        live = {"state": "OPEN", "headRefOid": HEAD}
+            self.w.counters.record_ci_main_merge(
+                10, start="0" * 40, head=recorded, base="main", main=main, failure=VERDICT
+            )
+        live = {"state": "OPEN", "headRefOid": HEAD} | ({"baseRefName": base} if base else {})
         reads = []
 
         def api_jq(path, jq):
@@ -1181,6 +1188,8 @@ class GlobalMaintenance(unittest.TestCase):
         def agent(_w, _sv, c, *args, extra_prompt="", **kwargs):
             prompts.append(extra_prompt)
             live["headRefOid"] = pushed
+            if retargeted:
+                live["baseRefName"] = retargeted
             if published is None and pushed != HEAD:
                 c.progress = {"published": pushed}  # this round's git-safe-push receipt
             elif published:
@@ -1225,6 +1234,22 @@ class GlobalMaintenance(unittest.TestCase):
     def test_last_fix_ci_attempt_on_another_authors_pr_does_not_merge_main(self):
         extra, reads, _ = self.ci_attempt(before={"ci-pr-10": 4}, pushed="d" * 40, owner="peer")
         self.assertEqual((extra, reads), ("", []))
+        self.assertEqual(self.w.counters.ci_main_merge_head(10), "")
+
+    def test_last_fix_ci_attempt_on_another_base_does_not_merge_main(self):
+        # Its build is against that other base, so it is no evidence even once the PR targets main,
+        # whether the PR is retargeted later or while the attempt runs.
+        for base, retargeted in (("release", None), ("release", "main"), (None, None)):
+            with self.subTest(base=base, retargeted=retargeted):
+                extra, reads, _ = self.ci_attempt(
+                    before={"ci-pr-10": 4}, pushed="d" * 40, base=base, retargeted=retargeted
+                )
+                self.assertEqual((extra, reads), ("", []))
+                self.assertEqual(self.w.counters.ci_main_merge_head(10), "")
+
+    def test_a_pr_retargeted_during_the_last_fix_ci_attempt_is_not_recorded(self):
+        extra, _, _ = self.ci_attempt(before={"ci-pr-10": 4}, pushed="d" * 40, retargeted="release")
+        self.assertIn("git merge --no-edit origin/main", extra)
         self.assertEqual(self.w.counters.ci_main_merge_head(10), "")
 
     def test_failure_after_the_last_attempts_main_merge_closes_the_pr(self):
@@ -1302,6 +1327,38 @@ class GlobalMaintenance(unittest.TestCase):
                     self.assertIsNone(work._close_spent_pr(self.w, sv, c, stage="fix-ci"))
                 mutation.assert_not_called()
                 self.assertEqual(self.declined, [(10, HEAD)] if declined else [])
+
+    def test_spent_fix_ci_closure_needs_the_base_the_last_attempt_merged(self):
+        # A retarget leaves the head and its failed status as they were, and starts no build.
+        def absent(live):
+            del live["baseRefName"]
+
+        cases = {
+            "retargeted": ("main", "main", lambda live: live.update(baseRefName="release")),
+            "base absent": ("main", "main", absent),
+            "base null": ("main", "main", lambda live: live.update(baseRefName=None)),
+            "attempt merged another base": ("main", "release", lambda live: None),
+            "record without a base": ("main", "", lambda live: None),
+            "worker serves another base": ("release", "main", lambda live: None),
+        }
+        for name, (served, merged, change) in cases.items():
+            with self.subTest(name), patch.dict(os.environ, {"TAUCETI_BASE_BRANCH": served}):
+                self.declined.clear()
+                sv, c, live = self.ci_fixture()
+                self.merged_base = merged
+                change(live)
+                with patch.object(work, "gh_run") as mutation:
+                    self.assertIsNone(work._close_spent_pr(self.w, sv, c, stage="fix-ci"))
+                mutation.assert_not_called()
+                # Targeting the merged base again makes the evidence good again.
+                self.assertEqual(self.declined, [])
+        # Another configured base closes on its own evidence, and the comment names it.
+        with patch.dict(os.environ, {"TAUCETI_BASE_BRANCH": "release"}):
+            sv, c, live = self.ci_fixture(baseRefName="release")
+            self.merged_base = "release"
+            with patch.object(work, "gh_run", side_effect=lambda *a, **k: live.update(state="CLOSED")) as mutation:
+                self.assertEqual(work._close_spent_pr(self.w, sv, c, stage="fix-ci"), 0)
+        self.assertIn("last attempt that merged `release`", mutation.call_args.args[0][-1])
 
     def test_spent_fix_ci_closure_ignores_the_repair_output_note(self):
         sv, c, live = self.ci_fixture()
@@ -1459,8 +1516,10 @@ class GlobalMaintenance(unittest.TestCase):
 
         counters = Counters(SimpleNamespace(state=Path(self.tmp.name)))
         pushed = "d" * 40
-        counters.record_ci_main_merge(10, start=HEAD, head=pushed, main="c" * 40, failure=VERDICT)
+        self.assertEqual(counters.ci_main_merge_base(10), "")
+        counters.record_ci_main_merge(10, start=HEAD, head=pushed, base="main", main="c" * 40, failure=VERDICT)
         self.assertEqual((counters.ci_main_merge_head(10), counters.ci_main_merge_failure(10)), (pushed, VERDICT))
+        self.assertEqual(counters.ci_main_merge_base(10), "main")
         self.assertTrue(ci_failure_recurred_after_main_merge(counters, 10, pushed))
         counters.decline_ci_main_merge(10, "e" * 40)  # another head: the record stands
         self.assertEqual(counters.ci_main_merge_head(10), pushed)
@@ -1468,7 +1527,7 @@ class GlobalMaintenance(unittest.TestCase):
         self.assertEqual(counters.ci_main_merge_head(10), "")
         self.assertFalse(ci_failure_recurred_after_main_merge(counters, 10, pushed))
         # A record that names no failure is never evidence.
-        counters.record_ci_main_merge(11, start=HEAD, head=pushed, main="c" * 40, failure="")
+        counters.record_ci_main_merge(11, start=HEAD, head=pushed, base="main", main="c" * 40, failure="")
         self.assertEqual(counters.ci_main_merge_head(11), "")
 
     def test_spent_fix_ci_budget_closes_without_another_model_call(self):

@@ -198,14 +198,12 @@ class Counters:
             json.dumps({"pr": pr, "head": head, "evidence_main": evidence, "integration_main": main}),
         )
 
-    def record_ci_main_merge(self, pr: int, *, start: str, head: str, main: str, failure: str) -> None:
+    def record_ci_main_merge(self, pr: int, *, start: str, head: str, base: str, main: str, failure: str) -> None:
         """Remember that a fix-ci attempt launched at head `start`, failing with `failure` (its
-        `ci_failure_signature`), pushed `head`, which contains `main`, the base branch tip read before
-        the attempt started."""
-        self._atomic_write(
-            f"ci-main-merge-{pr}.json",
-            json.dumps({"start": start, "head": head, "main": main, "failure": failure, "at": time.time()}),
-        )
+        `ci_failure_signature`), pushed `head`, which contains `main`, the tip of the PR's base branch
+        `base` read before the attempt started."""
+        value = {"start": start, "head": head, "base": base, "main": main, "failure": failure, "at": time.time()}
+        self._atomic_write(f"ci-main-merge-{pr}.json", json.dumps(value))
 
     def _ci_main_merge(self, pr: int) -> dict:
         try:
@@ -229,6 +227,11 @@ class Counters:
         """The `ci_failure_signature` the recorded attempt set out to repair, or ""."""
         failure = self._ci_main_merge(pr).get("failure")
         return failure if isinstance(failure, str) else ""
+
+    def ci_main_merge_base(self, pr: int) -> str:
+        """The base branch the recorded attempt merged and its head was built against, or ""."""
+        base = self._ci_main_merge(pr).get("base")
+        return base if isinstance(base, str) else ""
 
     def decline_ci_main_merge(self, pr: int, head: str) -> None:
         """`head` failed differently from the recorded failure: it is no longer evidence for closing."""

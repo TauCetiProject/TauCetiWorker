@@ -3457,6 +3457,16 @@ def _close_owned_pr(w, sv, c, *, explicit, detail, comment, stage="fix", still_d
                     or info.head_ref.startswith((BUMP_HEAD_PREFIX, LINT_REPAIR_HEAD_PREFIX))
                 ):
                     return None
+                # A retarget moves neither the head nor its status, and starts no build: the failure is
+                # evidence only while the PR still targets the base the last attempt merged.
+                base = _base_branch()
+                repaired = getattr(w.counters, "ci_main_merge_base", lambda pr: "")(c.pr)
+                if live.get("baseRefName") != base or repaired != base:
+                    log(
+                        f"fix-ci #{c.pr}: base is {live.get('baseRefName')!r}, last attempt merged {repaired!r}, "
+                        f"this worker serves {base!r}; leaving the PR open"
+                    )
+                    return None
                 # The same failure the last attempt set out to repair, not a new or infrastructure one.
                 if not _same_ci_failure(w, c):
                     return None
@@ -3635,7 +3645,10 @@ def _ci_closure_supported(sv) -> bool:
 def _ci_closure_base(w, sv, c) -> str:
     """The base branch tip before an owned PR's last fix-ci attempt, or "" if it cannot be closed.
 
-    Only a PR this worker could close later asks its last attempt to merge the base branch."""
+    Only a PR this worker could close later asks its last attempt to merge the base branch. A PR that
+    targets another branch now is not one, even if it is retargeted before its build fails."""
+    from .github_transport import read_context
+
     p = next((x for x in sv.open_prs if x.number == c.pr), None)
     if (
         p is None
@@ -3649,6 +3662,11 @@ def _ci_closure_base(w, sv, c) -> str:
         log(f"fix-ci #{c.pr}: automatic red-CI closure is GitHub-only for now; last attempt runs as an ordinary one")
         return ""
     try:
+        with read_context(fresh=True, direct=True, retry=False):
+            target = (w.gh.pr_view(c.pr, ["baseRefName"]) or {}).get("baseRefName")
+        if target != _base_branch():
+            log(f"fix-ci #{c.pr}: base is {target!r}, not {_base_branch()!r}; last attempt runs as an ordinary one")
+            return ""
         main = w.gh.api_jq(f"repos/{TAUCETI}/git/ref/heads/{_base_branch()}", ".object.sha")
     except Exception as error:  # noqa: BLE001 - optional: without it the attempt runs as before
         log(f"fix-ci #{c.pr}: base branch tip unreadable ({error}); last attempt will not merge it")
@@ -3660,8 +3678,8 @@ def _record_ci_main_merge(w, c, main, failure) -> None:
     """Record the head a last fix-ci attempt pushed, if it contains the base tip read before launch.
 
     Only a failure on that head is evidence for closing the PR (`ci_failure_recurred_after_main_merge`).
-    The head must be this round's own scoped push (`git-safe-push`'s receipt), still live: a peer's
-    push, or a round without a receipt, is never recorded."""
+    The head must be this round's own scoped push (`git-safe-push`'s receipt), still live, on a PR that
+    still targets that base: a peer's push, or a round without a receipt, is never recorded."""
     from .github_transport import read_context
 
     pr, start = c.pr, c.head
@@ -3671,10 +3689,13 @@ def _record_ci_main_merge(w, c, main, failure) -> None:
         return
     try:
         with read_context(fresh=True, direct=True, retry=False):
-            live = w.gh.pr_view(pr, ["headRefOid", "state"]) or {}
+            live = w.gh.pr_view(pr, ["headRefOid", "state", "baseRefName"]) or {}
             head = live.get("headRefOid") or ""
             if live.get("state") != "OPEN" or head != published:
                 log(f"fix-ci #{pr}: live head is not this round's push {published[:12]}; not recorded")
+                return
+            if live.get("baseRefName") != _base_branch():
+                log(f"fix-ci #{pr}: base is now {live.get('baseRefName')!r}, not {_base_branch()!r}; not recorded")
                 return
             if w.gh.api_jq(f"repos/{TAUCETI}/compare/{main}...{head}", ".status") not in {"ahead", "identical"}:
                 log(f"fix-ci #{pr}: pushed head {head[:12]} does not contain base {main[:12]}; not recorded")
@@ -3682,7 +3703,7 @@ def _record_ci_main_merge(w, c, main, failure) -> None:
     except Exception as error:  # noqa: BLE001 - without a record the PR is never closed automatically
         log(f"fix-ci #{pr}: could not confirm the base merge ({error}); not recorded")
         return
-    record(pr, start=start, head=head, main=main, failure=failure)
+    record(pr, start=start, head=head, base=_base_branch(), main=main, failure=failure)
 
 
 def do_rebase(w, sv, c, opts, bubble) -> int | None:

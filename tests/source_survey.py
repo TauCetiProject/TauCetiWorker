@@ -610,7 +610,9 @@ class SharedIndexSurveys(unittest.TestCase):
         counters = Counters(self.cfg)
         counters.write("ci-pr-1", MAX_CI_PR_ATTEMPTS)
         verdict = "sandboxed build, audit, or simp-NF lint failed"
-        counters.record_ci_main_merge(1, start="0" * 40, head=self.heads[1], main="c" * 40, failure=verdict)
+        counters.record_ci_main_merge(
+            1, start="0" * 40, head=self.heads[1], base="main", main="c" * 40, failure=verdict
+        )
         apply = forgejo_builds.apply
 
         def failure_only(*args, **kwargs):
