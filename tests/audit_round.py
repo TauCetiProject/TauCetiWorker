@@ -925,6 +925,59 @@ class Round(unittest.TestCase):
     def test_a_round_suspended_before_its_slot_is_extended_publishes_nothing_once_the_last_audit_is_taken(self):
         self.assertEqual(self.overtaken("receipt"), ["Alg.1.2", "Num.1.1"])
 
+    def test_a_round_whose_slot_cannot_be_extended_publishes_nothing_once_the_last_audit_is_taken(self):
+        """The round is suspended before it extends its slot, and then cannot read the claim repository:
+        claim.sh's 2 does not tell it that its slot ran out and the last audit went to another worker."""
+        os.environ["TAUCETI_AUDITS_PER_DAY"] = "1"
+        claims, away, codes = self.tmp / "claims-repo.git", self.tmp / "unreachable.git", []
+        acquire = wu._ProgressClaim.acquire
+
+        def unreachable_once(claim, key, ttl=None):
+            if codes or key != "audit-slot/auditor/Alg" or ttl != ar.PENDING_S:
+                return acquire(claim, key, ttl)
+            claims.rename(away)
+            codes.append(acquire(claim, key, ttl))
+            away.rename(claims)
+            return codes[0]
+
+        with (
+            self.suspended("receipt") as (audit, judged),
+            patch.object(wu._ProgressClaim, "acquire", unreachable_once),
+        ):
+            with self.assertRaisesRegex(NoProgress, r"Alg waits .* could not be extended \(claim rc=2\)"):
+                audit()
+            self.assertEqual((codes, self.titles()), ([2], ["Assess Num.1.1 at 1234567"]))
+            with self.assertRaisesRegex(NoProgress, "no audits left today"):
+                audit()
+            self.assertEqual(self.titles(), ["Assess Num.1.1 at 1234567"])
+            os.environ["TAUCETI_AUDITS_PER_DAY"] = "2"
+            self.assertEqual(audit(), 0)
+        self.assertEqual(self.titles(), ["Assess Num.1.1 at 1234567", "Assess Alg.1.2 at 1234567"])
+        self.assertEqual(judged, ["Alg.1.2", "Num.1.1"])
+
+    def test_an_assessment_is_published_only_once_its_slot_is_extended_without_a_lapse(self):
+        acquire, clone = Claim.acquire, ar.clone_dir(self.worker.cfg)
+        # claim.sh's exit code for the extension, whether the slot had lapsed, whether the assessment is kept
+        for code, lapsed, kept in ((0, True, False), (1, True, False), (2, False, True)):
+
+            def extend(claim, key, ttl=None, code=code, lapsed=lapsed):
+                if ttl != ar.PENDING_S:
+                    return acquire(claim, key, ttl)
+                claim.lapsed = lapsed
+                return code
+
+            why = "its audit slot could not be extended" if kept else "this round's audit slot lapsed"
+            with patch.object(Claim, "acquire", extend), self.assertRaisesRegex(NoProgress, why):
+                self.run_round(["GOOD"])
+            self.assertEqual(self.roadmap.published, [], code)
+            self.assertEqual(ar.local_branches(clone), ["assess/1234567/Alg"] if kept else [], code)
+            self.assertEqual(len(list(ar._pending_dir(self.worker.cfg).glob("*.json"))), kept, code)
+            self.assertEqual(set(Claim.live), {"audit-slot/auditor/Alg"} if kept else set(), code)
+            self.assertFalse(self.counters.get(AUDIT_ERROR_KEY), code)
+        rc, model = self.run_round([])  # the next round publishes the one kept
+        self.assertEqual((rc, model.prompts, self.titles()), (0, [], ["Assess Alg.1.2 at 1234567"]))
+        self.assertEqual(Claim.live, {})
+
     def test_an_unpublished_assessment_waits_when_the_last_audit_is_taken_as_it_is_published(self):
         os.environ["TAUCETI_AUDITS_PER_DAY"] = "1"
         with self.suspended("checkout") as (audit, judged):

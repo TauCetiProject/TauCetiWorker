@@ -1153,13 +1153,19 @@ class _Reservation:
     def kept(self) -> bool:
         return all([self.lease.kept(), self.slot.kept()])
 
-    def park(self) -> bool:
-        """Leave the slot in place on release, for as long as an unpublished assessment is retried; False
-        when it had lapsed. When that term cannot be written, the slot lapses with its present one and
-        `resume` reserves anew."""
+    def park(self) -> None:
+        """Extend the slot for as long as an unpublished assessment is retried, and leave it in place on
+        release. Contended when it had lapsed. NoProgress when claim.sh fails, which says nothing about
+        who holds the slot: it lapses with its present term, and `resume` reserves anew."""
         self.parked = True
-        self.slot.acquire(self.slot_key, PENDING_S)
-        return not self.slot.lapsed
+        rc = self.slot.acquire(self.slot_key, PENDING_S)
+        if rc == 1 or self.slot.lapsed:
+            raise Contended("this round's audit slot lapsed")
+        if rc:
+            raise NoProgress(
+                f"audit: the assessment of {self.area} waits for a later round:"
+                f" its audit slot could not be extended (claim rc={rc})"
+            )
 
     def release(self) -> None:
         self.lease.release()
@@ -1300,12 +1306,12 @@ def _git(clone: Path, *args: str) -> subprocess.CompletedProcess:
 def _publish(cfg, roadmap, clone: Path, saved: dict, login: str, claim) -> str:
     """Publish the committed assessment `saved` describes, keeping it in `pending` until that has
     succeeded or another writer has the area, so a failed push or pull request costs no second model
-    run; `claim`'s audit slot is kept as long. The branch is checked out and the caller holds `claim`."""
+    run; `claim`'s audit slot is kept as long. Nothing is pushed before that slot is extended. The
+    branch is checked out and the caller holds `claim`."""
     kept = _pending_dir(cfg) / f"{_BRANCH.fullmatch(saved['branch']).group(2)}.json"
     _write_json(kept, {**saved, "owner": claim.owner})
     try:
-        if not claim.park():
-            raise Contended("this round's audit slot lapsed")
+        claim.park()
         url = roadmap.publish(clone, saved["branch"], saved["title"], saved["body"], login)
     except Contended:
         kept.unlink(missing_ok=True)

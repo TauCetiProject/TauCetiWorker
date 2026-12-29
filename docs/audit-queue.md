@@ -419,9 +419,11 @@ the worker's state from before the push until the pull request is open. When
 the push or the pull request fails, the round fails, and a later one takes the
 roadmap's lease and publishes the same commit. Its audit slot, extended to a
 day just before the push, stays meanwhile, so the account's other workers still
-count it. The later round takes the slot up again under the owner kept beside
-the commit; where the slot has expired, it needs an audit left today like any
-other. If the slot or the roadmap's lease runs out again before the push, the
+count it. When the claim repository cannot be read or written for that
+extension, the slot may have run out and its audit be another worker's: nothing
+is pushed, and the assessment waits for a later round too. The later round takes
+the slot up again under the owner kept beside the commit; where the slot has
+expired, it needs an audit left today like any other. If the slot or the roadmap's lease runs out again before the push, the
 assessment waits for the next round. When a pull request with that head commit
 exists already, open or not, only the receipt is dropped. The assessment is
 dropped with its branch when it is more than a day old; when the worker's
