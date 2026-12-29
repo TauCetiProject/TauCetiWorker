@@ -99,9 +99,12 @@ to pin a namespace of your own anyway, for instance to keep two fleets under
 different `gh` accounts from contending with each other. Free-choice roadmap
 agents on the GitHub host path receive that resolved namespace for their own
 `author/<area>/<slug>` claims; a failed namespace lookup falls back to the
-already selected authoring fork. With a target list, the worker takes its claim
-before launching the agent instead. Native sources retain their own claim
-wrapper and source identity.
+already selected authoring fork. Nothing renews such a claim, so the prompt has
+the agent ask for a lease as long as a round's limit (`TAUCETI_ROUND_TIMEOUT`),
+or as long as `CLAIM_TTL` when that is longer, and release it when it gives the
+target up. With a target list, the worker takes its claim before launching the
+agent instead, and renews it. Native sources retain their own claim wrapper and
+source identity.
 
 Claims are cooperative. Honouring one only avoids duplicate work; the guarantee
 that two workers cannot clobber each other's branch is the `--force-with-lease`
@@ -546,7 +549,7 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_INCIDENTS_DIR` | _(unset)_ | Directory, shared by a fleet's workers, for [incident records](incidents.md): a `rebase`, `fix`, or `fix-ci` round that left nothing on GitHub writes the agent's final message there, and a spent attempt budget is noted once per head. Unset writes nothing. |
 | `TAUCETI_HOLD_DECLINED` | _(unset)_ | `1` keeps a stage off a pull request head that such a `declined` record names, until the head moves or the record is deleted. Needs `TAUCETI_INCIDENTS_DIR`. |
 | `CLAIM_REPO` | automatic | The repository holding this worker's cooperative claim leases. Without an override it is the shared namespace `TauCetiProject/tauceti-claims` once your account can push there, and your own fork until then. See [the claim namespace](#the-claim-namespace). |
-| `CLAIM_TTL` / `CLAIM_HEARTBEAT` | `1500` / `300` | Branch-claim lease TTL and heartbeat interval (seconds). |
+| `CLAIM_TTL` / `CLAIM_HEARTBEAT` | `1500` / `300` | Branch-claim lease TTL and heartbeat interval (seconds). The claim a free-choice roadmap agent takes itself is not renewed and lasts the longer of `CLAIM_TTL` and `TAUCETI_ROUND_TIMEOUT`. |
 
 Worker configuration paths (`TAUCETI_WORKERS_CONFIG`, `TAUCETI_CONFIG_HOME`,
 `TAUCETI_WORKERS_STATE_DIR`, `TAUCETI_RUNTIME_DIR`) are documented in
