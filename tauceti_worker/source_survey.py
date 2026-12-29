@@ -406,10 +406,22 @@ def refresh_index(rs, entries):
 
 
 def worker_survey(
-    cfg, source, rs, counters, *, roadmap, skip, deep, stages, numbers, count_all_roadmaps, umbrella=None
+    cfg,
+    source,
+    rs,
+    counters,
+    *,
+    roadmap,
+    skip,
+    deep,
+    stages,
+    numbers,
+    count_all_roadmaps,
+    umbrella=None,
+    progress=None,
 ):
     """Schedule review and owned-branch repair without asserting native CI authority."""
-    from .survey import classify_survey
+    from .survey import _report_progress, classify_survey
 
     result = inventory_survey(
         cfg,
@@ -456,6 +468,8 @@ def worker_survey(
         resolved = {}
         ambiguous = [pr for pr in (_tended(result) if resolve else ()) if pr.mergeable == "UNKNOWN"]
         random.shuffle(ambiguous)
+        if ambiguous:
+            _report_progress(progress, "checking mergeability")
         for pr in ambiguous if numbers else ambiguous[:MERGEABILITY_CHECKS]:
             # Advisory: the workers on this host share one answer per head (`source_mergeability`).
             resolved[pr.number] = resolver(source, cfg.state, pr.number, pr.head_oid, shared=True)
@@ -465,6 +479,7 @@ def worker_survey(
             replace(pr, mergeable=resolved[pr.number]) if pr.number in resolved else pr for pr in result.open_prs
         ]
         if deep and callable(getattr(type(rs), "cache_only", None)):
+            _report_progress(progress, "checking review state")
             result.detail_reads, result.detail_deferred = refresh_index(
                 rs, index_order(result, counters, stages, pending, peer_claims.scope_of(source))
             )
@@ -484,6 +499,7 @@ def worker_survey(
                 review_without_ci=not with_ci,
                 supports_external_repair=False,
                 pending=pending,
+                progress=progress,
             )
         result.omit_stale_totals()  # classification recounts the totals from every listed row
     for stage in ("rebase", "review", "fix", "fix-ci", "bump", "lint-repair"):
