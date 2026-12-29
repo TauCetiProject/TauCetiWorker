@@ -56,7 +56,7 @@ from .constants import (
 )
 from .github import GitHub, GitHubError, _parse_iso8601, can_push, me
 from .github_state import StateQueryError
-from .review_state import Meta, ReviewState, contest_is_pending
+from .review_state import Meta, ReviewState
 from .survey_facts import in_scope, roadmap_focuses, target_focuses
 
 # ============================================================================
@@ -236,15 +236,6 @@ def review_error_retry_at(counters, pr: int, errors: int) -> float:
     if errors <= 0:
         return 0.0
     return counters.read(review_error_key(pr)) + REVIEW_ERROR_BACKOFF_S * 2 ** min(errors - 1, 16)
-
-
-def _published_board(rs, pr: int, head: str, fallback: Meta) -> Meta:
-    """Current-head scoreboard when the review state can read one, else `fallback`."""
-    reader = getattr(rs, "published_at_head", None)
-    if not callable(reader):
-        return fallback
-    got = reader(pr, head)
-    return got if isinstance(got, Meta) else fallback
 
 
 def _review_error_state(counters, p, attempts: int, now: float) -> str:
@@ -1437,9 +1428,6 @@ def classify_survey(
             if published_at is None:
                 gaps.add(p.number)
             continue
-        published = _published_board(rs, p.number, p.head_oid, m)
-        if published.provenance == "deferred":
-            continue
         if published_at is None and rs.ledger_clean_head(p.number) != p.head_oid:
             # normal review path: the head moved or the last round errored.
             c = Candidate(
@@ -1456,22 +1444,24 @@ def classify_survey(
             _file_review_candidate(sv, counters, p, c)
             continue
         # Head is cleanly reviewed, or its verdict was found published: only a NEW author contest
-        # reply re-opens it. The engine records the highest reply id it has adjudicated as
-        # `replies_through` on the scoreboard published at this head. A board for an earlier
-        # head does not answer contests at the current head.
+        # reply re-opens it. The engine records
+        # the highest reply id it has adjudicated as `replies_through` in the scoreboard meta, so a
+        # reply with a higher id is one no review round has answered yet — precise (monotonic id),
+        # with no second-resolution ambiguity, and self-clearing (the contest round advances
+        # replies_through past it).
         reply = rs.newest_contest_reply(p.number)
         if not reply:
             continue
-        board = published.data or m.data
-        contest_open = contest_is_pending(
-            reply,
-            board,
-            p.head_oid,
-            published_at=published_at,
-            parse_time=_parse_iso8601,
-        )
-        if not contest_open:
-            continue  # already adjudicated by some review round
+        through = m.data.get("replies_through")
+        if isinstance(through, int):
+            if reply["id"] <= through:
+                continue  # already adjudicated by some review round
+        elif published_at is not None:
+            # No watermark to compare with: a reply older than the published-verdict record was
+            # there for the round that made it, and offering it would repeat on every survey.
+            created = _parse_iso8601(reply.get("created_at"))
+            if created is None or created < int(published_at):
+                continue
         # A 👀 on the contesting reply claims an in-flight re-review: it suppresses a re-fire in the
         # window before the new scoreboard lands, across the WHOLE fleet (the claim is on GitHub, not
         # in a per-worker store). A claim left by a crashed worker frees itself after CONTEST_CLAIM_TTL.
@@ -1521,11 +1511,11 @@ def classify_survey(
             blocking = rs.ledger_blocking(p.number, p.head_oid)
             per_head = counters.read(f"fix-{p.number}-{p.head_oid[:12]}")
             pending_contest = False
-            published = _published_board(rs, p.number, p.head_oid, meta)
-            board = published.data if published.data else meta.data
-            if blocking and str(board.get("head_sha") or "") == p.head_oid:
+            if blocking and str(meta.data.get("head_sha") or "") == p.head_oid:
                 reply = rs.newest_contest_reply(p.number)
-                pending_contest = contest_is_pending(reply, board, p.head_oid)
+                through = meta.data.get("replies_through")
+                through = through if isinstance(through, int) else 0
+                pending_contest = bool(reply and reply["id"] > through)
             if not blocking and rs.ledger_approved(p.number, p.head_oid):
                 # The fix-round cap counts rounds without an approval in between, so the heads sent
                 # back before this approval no longer count (work_units._fix_cap_reached).

@@ -37,8 +37,7 @@ means the open PR inventory is complete. Per-row history flags determine which
 facts can replace full histories. Global automatic discovery requests `stages=""`
 so the broader scan creates no per-PR history hydration demand. Only completely
 cached histories enter review/fix classification; contest reaction claims are
-checked for the selected candidate at dispatch. An author contest is pending only
-when its reply id is past the current-head scoreboard's `replies_through`. Missing necessary coverage is
+checked for the selected candidate at dispatch. Missing necessary coverage is
 reported and prevents new authoring, while known actionable work can proceed.
 The configured shared service becoming unavailable pauses global discovery;
 it never triggers a bulk direct-history fallback. The round exits as a typed

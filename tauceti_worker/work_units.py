@@ -1843,15 +1843,11 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
         # that landed after the survey means the scoreboard is about to be re-adjudicated, and sending
         # a fixer at the identical finding would just burn the per-head budget.
         pending_contest = False
-        board = meta.data
-        if str(board.get("head_sha") or "") != c.head:
-            published = getattr(w.rs, "published_at_head", lambda *_a, **_k: meta)(c.pr, c.head, force=True)
-            board = published.data if getattr(published, "data", None) else meta.data
-        if blocking and str(board.get("head_sha") or "") == c.head:
+        if blocking and str(meta.data.get("head_sha") or "") == c.head:
             reply = w.rs.newest_contest_reply(c.pr, force=True)
-            from .review_state import contest_is_pending
-
-            pending_contest = contest_is_pending(reply, board, c.head)
+            through = meta.data.get("replies_through")
+            through = through if isinstance(through, int) else 0
+            pending_contest = bool(reply and reply["id"] > through)
         attempts = w.counters.read(f"fix-{c.pr}-{c.head[:12]}")
         disp, why = fix_disposition(
             meta,
@@ -1877,26 +1873,10 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
         # The same two tests the survey made, against state that has moved since it made them: a peer's
         # review may have adjudicated this reply already (its watermark passes the reply id), and a
         # peer's 👀 claim may have landed on it after the survey looked.
-        from .review_state import contest_is_pending
-
-        board = meta.data
-        if str(board.get("head_sha") or "") != c.head:
-            published = getattr(w.rs, "published_at_head", lambda *_a, **_k: meta)(c.pr, c.head, force=True)
-            board = published.data if getattr(published, "data", None) else meta.data
-        marker_through = 0
-        if not (
-            isinstance(board, dict)
-            and str(board.get("head_sha") or "") == c.head
-            and isinstance(board.get("replies_through"), int)
-        ):
-            marker_through = getattr(w.rs, "contest_marker_through", lambda *_a, **_k: 0)(c.pr, force=True)
-            if not isinstance(marker_through, int):
-                marker_through = 0
-        if not contest_is_pending(reply, board, c.head, marker_through=marker_through):
+        through = meta.data.get("replies_through")
+        if isinstance(through, int) and reply["id"] <= through:
             log(f"  review #{c.pr}: this contest was adjudicated since the survey — skipping")
-            if w.rs.ledger_clean_head(c.pr) == c.head or getattr(w.rs, "board_reviewed_at", lambda *_: False)(
-                c.pr, c.head, board
-            ):
+            if w.rs.ledger_clean_head(c.pr) == c.head:
                 # Spare the next surveys the same fresh reads: a survey without the scoreboard
                 # compares the reply with this record's time.
                 _note_published(w, c.pr, c.head, time.time())

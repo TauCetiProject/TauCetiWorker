@@ -132,7 +132,6 @@ RUN_STDLIB=(
   codex_fallback.py
   grok_agent.py
   contest_claim.py
-  contest_answered.py
   compact_surveys.py
   cost_model.py
   declined_incidents.py
