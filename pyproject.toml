@@ -24,7 +24,7 @@ dependencies = [
 # image) deliberately keep following TauCetiTools main: the shared CI harness and TauCeti's
 # workflows run Tools main, and the queue's admission and result checks must agree with them.
 [tool.tauceti-ci]
-tools-rev = "123129d1b2a6b975405f2b74dc64647e201b2d68"
+tools-rev = "f980ec8c5f325a8ea8f5aa8b187f042234713cb2"
 
 [project.scripts]
 tauceti = "tauceti_worker.cli:cli_main"
