@@ -338,6 +338,7 @@ RUN_STDLIB=(
   credits.py
   audit_queue.py
   audit_round.py
+  goal_state.py
   roadmap_reports.py
   target_landings.py
   target_maintenance.py

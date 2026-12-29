@@ -1,0 +1,52 @@
+{
+  "measured_on": "2026-12-29",
+  "repository": "TauCetiProject/TauCeti",
+  "revision": "6eb5ff9da9da0e6c1b2f2798046e081b773cecc8",
+  "toolchain": "leanprover/lean4:v4.38.0-rc2",
+  "method": "Linux wait4 ru_maxrss * 1024 for each individual Lean compiler invocation",
+  "command": "LAKE_OVERRIDE_LEAN=true LEAN=<measurement-toolchain>/bin/lean lake build --iofail +<module>, after the module's imports were fetched from the published cache and a comment line was appended to its source",
+  "coverage": "partial: 4 of the 101759 Lean files under TauCeti/, each compiled alone. Not a measurement of the whole library: a file that was not measured can need more",
+  "selection": "the four files with the highest peaks among the modules sampled earlier on 16 GiB GitHub runners (VmRSS from /proc, for example journeyseeker29-dotcom/lean-check runs 52406432337 and 52406427255, TauCeti 14737300615988e4a23e528695ecfb9b40c5c189)",
+  "module_builds_completed": 4,
+  "source_files_measured": 4,
+  "failed_compiler_invocations": 0,
+  "peak_rss_bytes": 11129126912,
+  "peak_rss_gib": 10.36480712890625,
+  "worst_file": "TauCeti/GroupTheory/SpecificGroups/CFSG/BasicProperties/Tits/Order.lean",
+  "worst_file_seconds": 96.590221128,
+  "files": [
+    {
+      "file": "TauCeti/GroupTheory/SpecificGroups/CFSG/BasicProperties/Tits/Order.lean",
+      "ru_maxrss_kib": 10868288,
+      "proc_vmhwm_kib": 10868432,
+      "seconds": 96.590221128,
+      "lowest_host_mem_available_kib": 5279060
+    },
+    {
+      "file": "TauCeti/GroupTheory/SpecificGroups/Sporadic/Rudvalis/Order.lean",
+      "ru_maxrss_kib": 10105408,
+      "proc_vmhwm_kib": 10105520,
+      "seconds": 47.89026854200006,
+      "lowest_host_mem_available_kib": 6081364
+    },
+    {
+      "file": "TauCeti/GroupTheory/SpecificGroups/Sporadic/Conway/Two/Order.lean",
+      "ru_maxrss_kib": 9190708,
+      "proc_vmhwm_kib": 9190728,
+      "seconds": 123.84129356600002,
+      "lowest_host_mem_available_kib": 6995000
+    },
+    {
+      "file": "TauCeti/GroupTheory/SpecificGroups/Sporadic/Fischer/TwentyTwo/Order/Graph.lean",
+      "ru_maxrss_kib": 7669908,
+      "proc_vmhwm_kib": 7670096,
+      "seconds": 108.40168485099997,
+      "lowest_host_mem_available_kib": 8417344
+    }
+  ],
+  "unit_check": "VmHWM of the same process in /proc/<pid>/status, sampled every 0.2 s, is within 200 kB of ru_maxrss for every file, so ru_maxrss is in KiB",
+  "host": "GitHub-hosted ubuntu-24.04 runner, 4 CPUs, MemTotal 16366484 kB, SwapTotal 3145724 kB; no measured process used swap",
+  "measurement_concurrency": "1",
+  "earlier_observation": "On 14737300615988e4a23e528695ecfb9b40c5c189 (2026-12-28, same toolchain) the sampled VmRSS of Sporadic/Conway/Two/Order.lean and Sporadic/Fischer/TwentyTwo/Order/Graph.lean peaked at 13873 MiB and 13867 MiB. TauCetiProject/TauCeti#74145 rewrote both files later that day; they are at 9190708 and 7669908 KiB above",
+  "full_measurement_logs": "https://github.com/journeyseeker29-dotcom/TauCetiWorker/actions/runs/52528322369 (workflow and wrapper: branch measure/lean-rss of that fork, commit 5d3becc6)"
+}
