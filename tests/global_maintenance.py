@@ -1625,11 +1625,12 @@ class GlobalMaintenance(unittest.TestCase):
             ("complete history", row(10, "Other", blocking=False, contest=fresh), [(10, "reuse", 901)]),
             # Without a watermark only the record's time says whether the reply was there before.
             ("complete history, no watermark, old reply", row(10, "Other", contest=old), []),
-            # A watermark is exact, whatever the record's time.
+            # A receipt still closes a reply created before it, even when a stale
+            # integer watermark sits below that reply.
             (
                 "complete history, old reply past watermark",
                 watermark(row(10, "Other", contest=old), 899),
-                [(10, "reuse", 900)],
+                [],
             ),
             ("complete history, reply answered", watermark(row(10, "Other", contest=fresh), 901), []),
             ("partial history, new reply", partial(row(10, "Other", contest=fresh)), [(10, "reuse", 901)]),

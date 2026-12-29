@@ -288,6 +288,24 @@ def _unchanged_review_recent(counters, pr: int, head: str, scope: str = "") -> b
     return _unchanged_review_at(counters, pr, head, scope) is not None
 
 
+def contest_reply_pending(reply, through, published_at=None) -> bool:
+    """Whether an author contest reply is still unanswered at this head.
+
+    A reply is pending only when it is past the scoreboard watermark and, if an
+    unchanged-review receipt exists for this head, newer than that receipt. The
+    receipt check is independent of the watermark: a stale integer
+    `replies_through` must not hide a valid receipt.
+    """
+    if not isinstance(reply, dict) or not isinstance(reply.get("id"), int):
+        return False
+    if isinstance(through, int) and reply["id"] <= through:
+        return False
+    if published_at is None:
+        return True
+    created = _parse_iso8601(reply.get("created_at"))
+    return created is not None and created >= int(published_at)
+
+
 def target_marker_focuses(body: str) -> tuple[str, ...]:
     """Concrete roadmap focuses in target markers; all/auto are scopes, not roadmap area names."""
     return tuple(target_focuses(body))
@@ -1477,15 +1495,8 @@ def classify_survey(
         if not reply:
             continue
         through = m.data.get("replies_through")
-        if isinstance(through, int):
-            if reply["id"] <= through:
-                continue  # already adjudicated by some review round
-        elif published_at is not None:
-            # No watermark to compare with: a reply older than the published-verdict record was
-            # there for the round that made it, and offering it would repeat on every survey.
-            created = _parse_iso8601(reply.get("created_at"))
-            if created is None or created < int(published_at):
-                continue
+        if not contest_reply_pending(reply, through, published_at):
+            continue  # covered by the watermark, or older than this head's unchanged-review receipt
         # A 👀 on the contesting reply claims an in-flight re-review: it suppresses a re-fire in the
         # window before the new scoreboard lands, across the WHOLE fleet (the claim is on GitHub, not
         # in a per-worker store). A claim left by a crashed worker frees itself after CONTEST_CLAIM_TTL.
@@ -1538,8 +1549,9 @@ def classify_survey(
             if blocking and str(meta.data.get("head_sha") or "") == p.head_oid:
                 reply = rs.newest_contest_reply(p.number)
                 through = meta.data.get("replies_through")
-                through = through if isinstance(through, int) else 0
-                pending_contest = bool(reply and reply["id"] > through)
+                pending_contest = contest_reply_pending(
+                    reply, through, _unchanged_review_at(counters, p.number, p.head_oid, scope)
+                )
             if not blocking and rs.ledger_approved(p.number, p.head_oid):
                 # The fix-round cap counts rounds without an approval in between, so the heads sent
                 # back before this approval no longer count (work_units._fix_cap_reached).

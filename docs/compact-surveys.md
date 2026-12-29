@@ -37,7 +37,10 @@ means the open PR inventory is complete. Per-row history flags determine which
 facts can replace full histories. Global automatic discovery requests `stages=""`
 so the broader scan creates no per-PR history hydration demand. Only completely
 cached histories enter review/fix classification; contest reaction claims are
-checked for the selected candidate at dispatch. Missing necessary coverage is
+checked for the selected candidate at dispatch, which re-reads that PR's issue comments
+directly from GitHub. A contest reply stays pending only when it is past the scoreboard
+`replies_through` watermark and newer than any unchanged-review receipt for the head.
+Missing necessary coverage is
 reported and prevents new authoring, while known actionable work can proceed.
 The configured shared service becoming unavailable pauses global discovery;
 it never triggers a bulk direct-history fallback. The round exits as a typed

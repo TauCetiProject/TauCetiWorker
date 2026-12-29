@@ -1695,8 +1695,15 @@ def _still_actionable(stage: str, w: Worker, sv: Survey, c: Candidate, *, explic
     from .github_transport import read_context
 
     try:
-        # Fix selection must be current; unrelated discovery retains its existing mirror/cache policy.
-        with read_context(fresh=True, direct=True, retry=False) if stage == "fix" else contextlib.nullcontext():
+        # Review and fix revalidation of the selected PR must be current. `fresh`
+        # bypasses the host cache; only `direct` bypasses the github-state mirror,
+        # whose issue-comment history can miss an in-place scoreboard edit.
+        # Survey discovery stays on the mirror.
+        with (
+            read_context(fresh=True, direct=True, retry=False)
+            if stage in ("review", "fix")
+            else contextlib.nullcontext()
+        ):
             return _still_actionable_direct(stage, w, sv, c, explicit=explicit)
     except (GitHubError, GitHubUnavailable, ForgeError, OSError):
         if stage != "fix":
@@ -1724,6 +1731,7 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
     reading normally looks equivalent and is not: the cache directory is shared with `status` and the
     dashboard, either of which can republish an entitled record in the gap, and the read would come
     back `assumed` from a fetch that happened before whatever prompted this re-check."""
+    observed = time.time()
     if stage == "rebase":
         if getattr(c, "foreign_repair_base", ""):
             from .repair_route import authorize, reselect_before_launch
@@ -1854,8 +1862,11 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
         if blocking and str(meta.data.get("head_sha") or "") == c.head:
             reply = w.rs.newest_contest_reply(c.pr, force=True)
             through = meta.data.get("replies_through")
-            through = through if isinstance(through, int) else 0
-            pending_contest = bool(reply and reply["id"] > through)
+            from .survey import _unchanged_review_at, contest_reply_pending
+
+            pending_contest = contest_reply_pending(
+                reply, through, _unchanged_review_at(w.counters, c.pr, c.head, _claim_scope(w))
+            )
         attempts = w.counters.read(f"fix-{c.pr}-{c.head[:12]}")
         disp, why = fix_disposition(
             meta,
@@ -1882,12 +1893,17 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
         # review may have adjudicated this reply already (its watermark passes the reply id), and a
         # peer's 👀 claim may have landed on it after the survey looked.
         through = meta.data.get("replies_through")
-        if isinstance(through, int) and reply["id"] <= through:
+        from .survey import _unchanged_review_at, contest_reply_pending
+
+        published_at = _unchanged_review_at(w.counters, c.pr, c.head, _claim_scope(w))
+        if not contest_reply_pending(reply, through, published_at):
             log(f"  review #{c.pr}: this contest was adjudicated since the survey — skipping")
             if w.rs.ledger_clean_head(c.pr) == c.head:
                 # Spare the next surveys the same fresh reads: a survey without the scoreboard
-                # compares the reply with this record's time.
-                _note_published(w, c.pr, c.head, time.time())
+                # compares the reply with this record's time. Stamp the revalidation start, as
+                # the engine path records github_started, so a reply that arrived during these
+                # reads is not hidden for the record's TTL.
+                _note_published(w, c.pr, c.head, observed)
             return False
         age = w.gh.fresh_claim_age(c.contest_reply_id)
         if age is not None and age < CONTEST_CLAIM_TTL:
