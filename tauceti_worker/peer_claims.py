@@ -243,9 +243,37 @@ def diff_guarded(scope: str, pr: int, head: str, *, now: float | None = None) ->
     return _head_noted("diff-guard", GUARD_TTL_S, scope, pr, head, now)
 
 
-def note_unchanged_review(scope: str, pr: int, head: str, *, now: float | None = None) -> None:
+def note_unchanged_review(
+    scope: str, pr: int, head: str, *, now: float | None = None, through: int | None = None
+) -> None:
     """Record that the review engine found this exact head's verdict already published."""
     _note_head("unchanged", UNCHANGED_REVIEW_TTL_S, scope, pr, head, now)
+    if not isinstance(through, int):
+        return
+    path = _head_record_path("unchanged", scope, pr, head)
+    if path is None:
+        return
+    try:
+        payload = json.loads(path.read_text())
+        if isinstance(payload, dict):
+            payload["through"] = through
+            path.write_text(json.dumps(payload))
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def unchanged_review_through(scope: str, pr: int, head: str, *, now: float | None = None) -> int | None:
+    """The answered-reply watermark recorded with this head's unchanged-review receipt."""
+    if not unchanged_review_noted(scope, pr, head, now=now):
+        return None
+    path = _head_record_path("unchanged", scope, pr, head)
+    if path is None:
+        return None
+    try:
+        through = json.loads(path.read_text()).get("through")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return through if isinstance(through, int) else None
 
 
 def unchanged_review_noted(scope: str, pr: int, head: str, *, now: float | None = None) -> bool:

@@ -1623,14 +1623,14 @@ class GlobalMaintenance(unittest.TestCase):
         cases = [
             ("no contest", row(10, "Other", blocking=False), []),
             ("complete history", row(10, "Other", blocking=False, contest=fresh), [(10, "reuse", 901)]),
-            # Without a watermark only the record's time says whether the reply was there before.
-            ("complete history, no watermark, old reply", row(10, "Other", contest=old), []),
-            # A receipt still closes a reply created before it, even when a stale
-            # integer watermark sits below that reply.
+            # Without coverage, a receipt time does not close a contest.
+            ("complete history, no watermark, old reply", row(10, "Other", contest=old), [(10, "reuse", 900)]),
+            # A stale integer watermark below the reply leaves the contest pending
+            # unless the receipt itself records covering replies_through.
             (
                 "complete history, old reply past watermark",
                 watermark(row(10, "Other", contest=old), 899),
-                [],
+                [(10, "reuse", 900)],
             ),
             ("complete history, reply answered", watermark(row(10, "Other", contest=fresh), 901), []),
             ("partial history, new reply", partial(row(10, "Other", contest=fresh)), [(10, "reuse", 901)]),
@@ -1639,7 +1639,7 @@ class GlobalMaintenance(unittest.TestCase):
                 partial(row(10, "Other", contest=fresh), issue=True, review=False),
                 [(10, "reuse", 901)],
             ),
-            ("partial history, old reply", partial(row(10, "Other", contest=old)), []),
+            ("partial history, old reply", partial(row(10, "Other", contest=old)), [(10, "reuse", 900)]),
             ("partial history, no reply", partial(row(10, "Other")), []),
         ]
         for owner in ("worker", "host"):

@@ -56,7 +56,7 @@ with tempfile.TemporaryDirectory() as tmp:
         counters=SimpleNamespace(
             read=lambda k: values.get(k, 0),
             write=lambda k, v: values.update({k: v}),
-            record_unchanged_review=lambda pr, head, at: recorded.append((pr, head, at)),
+            record_unchanged_review=lambda pr, head, at, through=None: recorded.append((pr, head, at)),
         ),
         rs=SimpleNamespace(review_rounds=lambda *_: 1, bust=lambda _: None),
     )
@@ -90,7 +90,7 @@ with tempfile.TemporaryDirectory() as tmp:
             patch.object(
                 wu.peer_claims,
                 "note_unchanged_review",
-                side_effect=lambda _s, pr, head, now: shared.append((pr, head, now)),
+                side_effect=lambda _s, pr, head, now, through=None: shared.append((pr, head, now)),
             ),
             patch.object(wu.time, "strftime", return_value="fixed"),
             patch.object(wu, "run_to_logfile", side_effect=engine),
@@ -126,7 +126,7 @@ with tempfile.TemporaryDirectory() as tmp:
         patch.object(
             wu.peer_claims,
             "note_unchanged_review",
-            side_effect=lambda _s, pr, head, now: shared.append((pr, head, now)),
+            side_effect=lambda _s, pr, head, now, through=None: shared.append((pr, head, now)),
         ),
         patch.object(wu.time, "strftime", return_value="fixed"),
         patch.object(wu, "run_to_logfile", side_effect=engine),

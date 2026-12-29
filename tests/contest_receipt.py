@@ -84,7 +84,7 @@ def pr_row(head=HEAD):
     }
 
 
-def offered(comments, contest, *, head=HEAD, receipt=None, receipt_head=None):
+def offered(comments, contest, *, head=HEAD, receipt=None, receipt_head=None, through=None):
     facts = {**summarize(comments, []), "contest": contest, "issue_complete": True, "review_complete": True}
     row = {"contract": "tauceti-survey-facts/v1", "pr": pr_row(head), "review": facts}
     with (
@@ -93,9 +93,10 @@ def offered(comments, contest, *, head=HEAD, receipt=None, receipt_head=None):
     ):
         cfg = SimpleNamespace(wid="test", sbcache=Path(tmp) / "sb", store_dir=Path(tmp) / "review", state=Path(tmp))
         if receipt is not None:
-            Path(tmp, "review-unchanged-69106.json").write_text(
-                json.dumps({"head": receipt_head or head, "at": receipt})
-            )
+            payload = {"head": receipt_head or head, "at": receipt}
+            if through is not None:
+                payload["through"] = through
+            Path(tmp, "review-unchanged-69106.json").write_text(json.dumps(payload))
         gh = SimpleNamespace(
             repo="org/repo",
             open_prs=lambda: [row["pr"]],
@@ -121,14 +122,24 @@ check(
     [(69106, "", 0, "ready for review, head not cleanly reviewed")],
 )
 check(
-    "stale integer watermark plus a newer receipt offers nothing",
-    offered([STALE], REPLY, receipt=RECEIPT_AT),
+    "stale integer watermark plus receipt coverage of the reply offers nothing",
+    offered([STALE], REPLY, receipt=RECEIPT_AT, through=REPLY_ID),
     [],
 )
 check(
-    "a reply newer than the receipt is still offered",
-    offered([STALE], NEW_REPLY, receipt=RECEIPT_AT),
+    "a reply past the recorded coverage is still offered",
+    offered([STALE], NEW_REPLY, receipt=RECEIPT_AT, through=REPLY_ID),
     [(69106, "placement", NEW_REPLY["id"], "author contest on placement")],
+)
+check(
+    "a partial-round receipt covering only reply 20 leaves reply 30 pending",
+    offered(
+        [board(HEAD, 20, "2026-12-28T11:20:19Z", 9)],
+        {"id": 30, "rubric": "reuse", "created_at": REPLY_AT},
+        receipt=RECEIPT_AT,
+        through=20,
+    ),
+    [(69106, "reuse", 30, "author contest on reuse")],
 )
 check(
     "a new head is reviewed even when an old receipt remains",
@@ -202,29 +213,78 @@ with directory:
     taken = _still_actionable("review", worker, sv, candidate)
 check("dispatch still takes a contest the fresh board has not answered", taken, True)
 
-# Receipt timing: a skip stamps the revalidation start, not the end of the reads.
+
+# Finding 1: survey's ordinary candidate, from a stale previous-head board, must be
+# reclassified by dispatch's direct read when a live contest is still pending.
+def survey_then_dispatch(mirror_board, live_board, reply):
+    directory = tempfile.TemporaryDirectory()
+    root = Path(directory.name)
+    cfg = SimpleNamespace(wid="test", sbcache=root / "sb", store_dir=root / "review", state=root)
+    facts = {
+        **summarize([mirror_board], []),
+        "contest": reply,
+        "issue_complete": True,
+        "review_complete": True,
+    }
+    row = {"contract": "tauceti-survey-facts/v1", "pr": pr_row(), "review": facts}
+
+    def issue_comments(_pr):
+        return [live_board] if direct_reads() else [mirror_board]
+
+    gh = SimpleNamespace(
+        repo="org/repo",
+        open_prs=lambda: [row["pr"]],
+        issue_comments=issue_comments,
+        review_comments=lambda *_: [
+            {"id": 1, "body": "<!--tauceti-rubric:placement--> finding", "user": {"login": "sqrt-of-2"}},
+            {
+                "id": reply["id"],
+                "in_reply_to_id": 1,
+                "body": "Fixed",
+                "user": {"login": "anhhuyalex"},
+                "created_at": reply["created_at"],
+            },
+        ],
+        rebase_requested=lambda *_: False,
+        fresh_claim_age=lambda *_: None,
+        pr_view=lambda *_a, **_k: {"headRefOid": HEAD, "isDraft": False, "state": "OPEN", "labels": []},
+    )
+    with (
+        patch.dict(os.environ, {"TAUCETI_GITHUB_STATE_URL": "https://state.test"}),
+        patch("tauceti_worker.github_state.read_survey", return_value=(True, [row])),
+        patch.object(survey, "me", return_value="science"),
+        patch.object(survey, "can_push", return_value=False),
+    ):
+        surveyed = survey.survey(
+            cfg, gh, ReviewState(cfg, gh), survey.Counters(cfg), stages=["review"], cached_only=True
+        )
+    candidate = surveyed.reviewable.actionable[0]
+    worker = SimpleNamespace(rs=ReviewState(cfg, gh), gh=gh, counters=survey.Counters(cfg), cfg=cfg)
+    taken = _still_actionable("review", worker, surveyed, candidate)
+    return directory, candidate, taken
+
+
+live_pending = board(HEAD, 10, "2026-12-28T11:20:19Z", 8095780847)
+pending_reply = {"id": 20, "rubric": "placement", "created_at": REPLY_AT}
+directory, candidate, taken = survey_then_dispatch(STALE, live_pending, pending_reply)
+with directory:
+    check(
+        "survey of a stale previous-head board emits an ordinary candidate",
+        (candidate.pr, candidate.reason),
+        (69106, "ready for review, head not cleanly reviewed"),
+    )
+    check(
+        "dispatch reclassifies that ordinary candidate as the live pending contest",
+        (taken, candidate.contest, candidate.contest_reply_id),
+        (True, "placement", 20),
+    )
+
 directory, worker, sv, candidate, reads = dispatch_with_mirror([FRESH], [FRESH], REPLY)
-start = 1_800_000_000.0
-clock = {"now": start}
-
-
-_gh_meta = ReviewState.gh_meta
-
-
-def slow_meta(self, pr, *, force=False):
-    clock["now"] = start + 10
-    return _gh_meta(self, pr, force=force)
-
-
-with (
-    directory,
-    patch.object(time, "time", lambda: clock["now"]),
-    patch.object(ReviewState, "gh_meta", slow_meta),
-):
+with directory:
     taken = _still_actionable("review", worker, sv, candidate)
     receipt = json.loads((Path(worker.cfg.state) / "review-unchanged-69106.json").read_text())
 check("dispatch skips a contest the fresh board already answered", taken, False)
-check("the completion receipt is stamped before the evidence reads", receipt["at"], start)
+check("the completion receipt records the board coverage", receipt.get("through"), REPLY_ID)
 
 print("PASS: stale mirrored boards do not reopen a receipt-closed contest" if not fails else f"{fails} failed")
 raise SystemExit(1 if fails else 0)

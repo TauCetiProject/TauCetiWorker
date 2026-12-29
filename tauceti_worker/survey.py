@@ -121,11 +121,19 @@ class Counters:
         self.write(name, v)
         return v
 
-    def record_unchanged_review(self, pr: int, head: str, *, at: float | None = None) -> None:
-        """Remember that the review engine, in a round started at `at`, found this head's verdict
-        already published."""
+    def record_unchanged_review(
+        self, pr: int, head: str, *, at: float | None = None, through: int | None = None
+    ) -> None:
+        """Remember that the review engine found this head's verdict already published.
+
+        `through` is the answered-reply watermark the published board recorded, when known.
+        Contest eligibility uses that coverage, not the receipt time.
+        """
         stamp = time.time() if at is None else at
-        self._atomic_write(f"review-unchanged-{pr}.json", json.dumps({"head": head, "at": stamp}))
+        payload = {"head": head, "at": stamp}
+        if isinstance(through, int):
+            payload["through"] = through
+        self._atomic_write(f"review-unchanged-{pr}.json", json.dumps(payload))
 
     def unchanged_review_recent(self, pr: int, head: str, ttl: float = UNCHANGED_REVIEW_TTL) -> bool:
         """Whether the engine recently found `head`'s verdict already published. A partial history
@@ -140,6 +148,17 @@ class Counters:
         except (OSError, ValueError, TypeError, KeyError):
             return None
         return at if value.get("head") == head and 0 <= time.time() - at < ttl else None
+
+    def unchanged_review_through(self, pr: int, head: str, ttl: float = UNCHANGED_REVIEW_TTL) -> int | None:
+        """The answered-reply watermark recorded for `head`, if that receipt is still live."""
+        if self.unchanged_review_at(pr, head, ttl) is None:
+            return None
+        try:
+            value = json.loads((self.state / f"review-unchanged-{pr}.json").read_text())
+            through = value.get("through")
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
+        return through if isinstance(through, int) else None
 
     def foreign_repair_launched(self, pr: int) -> bool:
         # An unreadable/malformed receipt still consumes the optional canary.
@@ -288,22 +307,45 @@ def _unchanged_review_recent(counters, pr: int, head: str, scope: str = "") -> b
     return _unchanged_review_at(counters, pr, head, scope) is not None
 
 
-def contest_reply_pending(reply, through, published_at=None) -> bool:
+def answered_through(meta, head: str, receipt_through=None) -> int | None:
+    """Highest reply id covered by the current-head board or a coverage receipt."""
+    values = []
+    if isinstance(meta, dict) and str(meta.get("head_sha") or "") == head:
+        through = meta.get("replies_through")
+        if isinstance(through, int):
+            values.append(through)
+    if isinstance(receipt_through, int):
+        values.append(receipt_through)
+    return max(values) if values else None
+
+
+def contest_reply_pending(reply, through) -> bool:
     """Whether an author contest reply is still unanswered at this head.
 
-    A reply is pending only when it is past the scoreboard watermark and, if an
-    unchanged-review receipt exists for this head, newer than that receipt. The
-    receipt check is independent of the watermark: a stale integer
-    `replies_through` must not hide a valid receipt.
+    A reply is pending only when its id is past the answered-reply coverage: the
+    trusted current-head board's `replies_through`, or the coverage recorded on
+    this head's unchanged-review receipt. Receipt time is not contest evidence.
     """
     if not isinstance(reply, dict) or not isinstance(reply.get("id"), int):
         return False
     if isinstance(through, int) and reply["id"] <= through:
         return False
-    if published_at is None:
-        return True
-    created = _parse_iso8601(reply.get("created_at"))
-    return created is not None and created >= int(published_at)
+    return True
+
+
+def _unchanged_review_through(counters, pr: int, head: str, scope: str = "") -> int | None:
+    """Coverage recorded for this head by this worker or a peer, if the receipt is live."""
+    values = []
+    reader = getattr(counters, "unchanged_review_through", None)
+    if reader:
+        through = reader(pr, head)
+        if isinstance(through, int):
+            values.append(through)
+    if scope:
+        through = peer_claims.unchanged_review_through(scope, pr, head)
+        if isinstance(through, int):
+            values.append(through)
+    return max(values) if values else None
 
 
 def target_marker_focuses(body: str) -> tuple[str, ...]:
@@ -1435,8 +1477,8 @@ def classify_survey(
                 # known contest reply only if it is newer than the record. Incomplete review-comment
                 # coverage cannot show there is none, but a reply it did find is real.
                 reply = covered.get("contest")
-                created = _parse_iso8601(reply.get("created_at")) if isinstance(reply, dict) else None
-                if created is not None and created >= int(published_at):
+                through = _unchanged_review_through(counters, p.number, p.head_oid, scope)
+                if contest_reply_pending(reply, through):
                     file_contest(p, reply, None)
                 continue
         if not deep:
@@ -1494,9 +1536,9 @@ def classify_survey(
         reply = rs.newest_contest_reply(p.number)
         if not reply:
             continue
-        through = m.data.get("replies_through")
-        if not contest_reply_pending(reply, through, published_at):
-            continue  # covered by the watermark, or older than this head's unchanged-review receipt
+        through = answered_through(m.data, p.head_oid, _unchanged_review_through(counters, p.number, p.head_oid, scope))
+        if not contest_reply_pending(reply, through):
+            continue  # covered by the current-head watermark or this head's coverage receipt
         # A 👀 on the contesting reply claims an in-flight re-review: it suppresses a re-fire in the
         # window before the new scoreboard lands, across the WHOLE fleet (the claim is on GitHub, not
         # in a per-worker store). A claim left by a crashed worker frees itself after CONTEST_CLAIM_TTL.
@@ -1548,10 +1590,10 @@ def classify_survey(
             pending_contest = False
             if blocking and str(meta.data.get("head_sha") or "") == p.head_oid:
                 reply = rs.newest_contest_reply(p.number)
-                through = meta.data.get("replies_through")
-                pending_contest = contest_reply_pending(
-                    reply, through, _unchanged_review_at(counters, p.number, p.head_oid, scope)
+                through = answered_through(
+                    meta.data, p.head_oid, _unchanged_review_through(counters, p.number, p.head_oid, scope)
                 )
+                pending_contest = contest_reply_pending(reply, through)
             if not blocking and rs.ledger_approved(p.number, p.head_oid):
                 # The fix-round cap counts rounds without an approval in between, so the heads sent
                 # back before this approval no longer count (work_units._fix_cap_reached).
