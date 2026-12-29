@@ -1555,7 +1555,7 @@ def run_agent_host(
     (Mathlib, the TauCeti outputs, or a batch tree already built) before the first round, and its
     sandboxed builds use its own artifact pool. The round then runs with no host cache preparation
     and no canonical-store passes. Worker rounds never pass it."""
-    global _LAST_AGENT_FAILURE
+    global _LAST_AGENT_FAILURE, _LAST_AGENT_RUN
     profile = _authoring_profile(profile)
     if (
         cache_note
@@ -1702,7 +1702,17 @@ def run_agent_host(
                 stdin_text = None
                 for name in ("BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS"):
                     env[name] = fresh[name]  # less of the round is left than at the first launch
-                rc = launch()
+                worked = _LAST_AGENT_RUN
+                try:
+                    rc = launch()
+                except AgentLaunchUnavailable as error:
+                    # Callers refund this as an agent that never started, but the round has worked: it
+                    # ends as the run that lost its login did, and stays charged.
+                    _LAST_AGENT_FAILURE, _LAST_AGENT_RUN = None, worked
+                    reason = f"claude agent exited with status {rc}; its session could not be resumed: {error}"
+                    warn_red(reason)
+                    report_failure(reason, code=rc)
+                    break
                 # The round has worked, whatever the resumed run did: a limit or an overload that stops it
                 # at once must not be refunded as an agent that never ran.
                 _LAST_AGENT_FAILURE = None

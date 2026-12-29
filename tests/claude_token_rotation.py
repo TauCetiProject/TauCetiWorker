@@ -8,9 +8,11 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
 import contextlib
+import errno
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -21,7 +23,7 @@ from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
-from tauceti_worker import agents, runtime_status
+from tauceti_worker import agents, runtime_status, work_units
 
 if sys.platform == "darwin":
     print("[SKIP] the Claude login is mirrored from a file on Linux only (macOS uses the Keychain)")
@@ -75,8 +77,10 @@ def check(name, got, want):
         fails += 1
 
 
-def round_(steps, *, before=None, cancelled=False, late=None, **extra):
-    """Run one host round; return its exit code, the launches, its output and the runtime status."""
+def round_(steps, *, before=None, cancelled=False, late=None, run=None, **extra):
+    """Run one host round; return its exit code, the launches, its output and the runtime status.
+
+    ``run(checkout, cfg, logs)`` replaces the direct call to the host launcher."""
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         source, iso, bin_, checkout = root / "real/.claude", root / "iso/.claude", root / "bin", root / "checkout"
@@ -124,16 +128,20 @@ def round_(steps, *, before=None, cancelled=False, late=None, **extra):
                 os.environ.pop(name, None)
             if "CLAUDE_CODE_OAUTH_TOKEN" not in extra:
                 os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
-            rc = agents.run_agent_host(
-                checkout,
-                "the task",
-                "claude",
-                root / "logs",
-                cancel_event=event,
-                quota_cfg=types.SimpleNamespace(home=root / "iso", state=root / "state"),
-                cache_note=False,
-                host_caches=False,
-            )
+            cfg = types.SimpleNamespace(home=root / "iso", state=root / "state")
+            if run is not None:
+                rc = run(checkout, cfg, root / "logs")
+            else:
+                rc = agents.run_agent_host(
+                    checkout,
+                    "the task",
+                    "claude",
+                    root / "logs",
+                    cancel_event=event,
+                    quota_cfg=cfg,
+                    cache_note=False,
+                    host_caches=False,
+                )
         stored = json.loads((iso / ".credentials.json").read_text())["claudeAiOauth"]
         check("the worker's copy has no refresh token", stored.get("refreshToken"), None)
         calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
@@ -205,6 +213,69 @@ check("a round about to end is not resumed", (rc, len(calls)), (1, 1))
 
 rc, calls, _, _ = round_([{"rotate": "new", **revoked}], TAUCETI_CLAUDE_BILLING="api")
 check("an API-billed agent is not resumed", (rc, len(calls)), (1, 1))
+
+
+def fix_ci_round(steps, *, unstartable):
+    """A fix-ci round through do_fix_ci with its persisted counters. ``unstartable(argv)`` picks the
+    launches whose process cannot be created. Return what round_ does, then both attempt counters."""
+    counters = []
+
+    def run(checkout, cfg, logs):
+        git = ["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@example.org"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "head"], check=True)
+        head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        cfg.checkout, cfg.logdir, cfg.wid = checkout, logs, "test"
+        w = types.SimpleNamespace(
+            cfg=cfg,
+            claims=types.SimpleNamespace(begin_branch_work=lambda *a: True),
+            counters=work_units.Counters(cfg),
+        )
+        pr = types.SimpleNamespace(number=7, head_owner="fork", head_repo="TauCeti", head_ref="branch")
+        opts = types.SimpleNamespace(agent_name="Claude", work_model="claude")
+        start = agents.owned_process
+
+        def owned_process(argv, **kwargs):
+            if unstartable(argv):
+                raise OSError(errno.EAGAIN, "Resource temporarily unavailable")
+            return start(argv, **kwargs)
+
+        def host(*args, **kwargs):
+            kwargs["cancel_event"] = None  # it asks GitHub whether the PR was paused
+            return agents.run_agent_host(*args, **kwargs, cache_note=False, host_caches=False)
+
+        try:
+            with (
+                patch.object(work_units, "prepare_checkout", lambda *a, **k: True),
+                patch.object(work_units, "gh_run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", "")),
+                patch.object(work_units, "run_agent_host", host),
+                patch.object(agents, "owned_process", owned_process),
+            ):
+                return work_units.do_fix_ci(
+                    w, types.SimpleNamespace(open_prs=[pr]), work_units.Candidate(7, head), opts, False
+                )
+        except agents.AgentLaunchUnavailable:
+            return "never started"
+        finally:
+            stored = work_units.Counters(cfg)
+            counters.extend(stored.read(key) for key in (f"ci-7-{head[:12]}", "ci-pr-7"))
+
+    return *round_(steps, run=run), counters
+
+
+rc, calls, _, status, counters = fix_ci_round(
+    [{"rotate": "new", **revoked}], unstartable=lambda argv: "--resume" in argv
+)
+run = agents.take_last_agent_run()
+check("a round whose resume cannot start fails and stays charged", (rc, len(calls), counters), (1, 1, [1, 1]))
+check("it is not an outage to refund", agents.take_last_agent_infra_failure(), None)
+check("it still counts as having worked", bool(run and run["saw_work"]), True)
+check("the status says why", "could not be resumed" in (status.get("failure_reason") or ""), True)
+
+rc, calls, _, _, counters = fix_ci_round(
+    [{"rotate": "new", **revoked}, {"work": False, "status": 529}], unstartable=lambda argv: False
+)
+check("a resume that starts and is overloaded stays charged too", (rc, len(calls), counters), (1, 2, [1, 1]))
 
 print("claude_token_rotation:", "FAIL" if fails else "PASS")
 sys.exit(1 if fails else 0)
