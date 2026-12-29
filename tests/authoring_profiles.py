@@ -46,6 +46,7 @@ try:
     check("committed Codex fallback", codex.fallback_models, ("gpt-6.1-sol", "gpt-6-luna"))
     check("committed Codex first fallback", codex.fallback_model, "gpt-6.1-sol")
     check("committed Claude default is exact", (claude.model, claude.effort), ("claude-opus-5-6", "high"))
+    check("committed Claude fallback chain", claude.fallback_models, ("claude-sonnet-5-6", "claude-opus-5-5"))
     check("committed Agy default is exact Neon", (agy.model, agy.effort), ("gemini-pro-orchestrator-neon", None))
     check("committed Kiro default is exact Sol", (kiro.model, kiro.effort), ("gpt-5.6-sol", "high"))
     default_host, _ = tc.host_agent_argv("PROMPT", codex)

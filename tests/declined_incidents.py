@@ -285,7 +285,14 @@ def test_survey(root):
 
 
 def test_round(root, tmp):
-    cfg = SimpleNamespace(checkout=tmp / "checkout", wid="test", logdir=tmp / "logs", state=tmp / "state")
+    cfg = SimpleNamespace(
+        checkout=tmp / "checkout",
+        wid="test",
+        logdir=tmp / "logs",
+        state=tmp / "state",
+        home=tmp / "home",
+        quota_cache=tmp / "quota",
+    )
     counts, launched = {}, []
     counters = SimpleNamespace(read=lambda key: counts.get(key, 0), write=counts.__setitem__)
     worker = SimpleNamespace(cfg=cfg, counters=counters, gh=None, rs=None)

@@ -290,7 +290,7 @@ Judgment protocol 8: every inspection is Anthropic Messages API requests that th
 makes itself, with the whole bundle inline, no tools and a JSON schema for the answer.
 `claude-haiku-5-5` (`TRIAGE_MODEL`) judges first, and its pass passes. A Haiku finding, or an
 answer that cannot be read, does not bind by itself: the same request goes once to
-`claude-sonnet-5-5` (`ESCALATION_MODEL`), whose judgment binds (a finding holds for human
+`claude-sonnet-5-6` (`ESCALATION_MODEL`), whose judgment binds (a finding holds for human
 review; a pass passes). A range whose Haiku concern is still awaiting Sonnet (the Sonnet
 request failed, or the range was split) is retried with Sonnet only, never with Haiku again,
 and both judgments are kept: `request.json`/`response.json` for Haiku,
@@ -592,9 +592,9 @@ rather than wandering onto other work.
 
 | `--agent` | Model | Billing |
 | --- | --- | --- |
-| `auto` (default) | Codex (`gpt-6.2-sol` → `gpt-6.1-sol` → Luna if unavailable, high) preferred; Claude (`claude-opus-5-6`, high) fallback | subscription, paced |
+| `auto` (default) | Codex (`gpt-6.2-sol` → `gpt-6.1-sol` → Luna if unavailable, high) preferred; Claude (`claude-opus-5-6` → `claude-sonnet-5-6` → `claude-opus-5-5`, high) fallback | subscription, paced |
 | `codex` | `gpt-6.2-sol`, high effort; `gpt-6.1-sol` → Luna fallback if unavailable | subscription, paced |
-| `claude` | `claude-opus-5-6`, high effort | subscription, paced |
+| `claude` | `claude-opus-5-6`, high effort; `claude-sonnet-5-6` → `claude-opus-5-5` fallback if unavailable | subscription, paced |
 | `agy` | `gemini-pro-orchestrator-neon` (Orchestrator Neon; authoring falls back to `gemini-4-neon-high` → `gemini-helium-high` if unavailable; explicit-only) | subscription, paced (`agy -p /usage`) |
 | `kiro` | `gpt-5.6-sol`, high effort by default; exact `claude-opus-5` opt-in | subscription credits, unpaced |
 | `grok` | `grok-4.7`, high effort (Grok Build CLI; host-mode authoring only, explicit-only) | subscription (`grok login`) or `XAI_API_KEY`, unpaced |
@@ -605,7 +605,8 @@ Claude authoring and reviews both default to exact `claude-opus-5-6`, on the hos
 That model needs Claude Code 2.1.354 or later; older clients report it as `unrecognized_model`.
 On the host, workers use the first `claude` on their `PATH`, so check its `claude --version`;
 the production hosts' install and update path is in `docs/production-config.md` (H27).
-Set `TAUCETI_CLAUDE_MODEL` to override reviews independently of the authoring profile.
+Only authoring falls back to another model; set `TAUCETI_CLAUDE_MODEL` to override reviews
+independently of the authoring profile, for example on an account without that model.
 
 The default Codex model, `gpt-6.2-sol`, needs Codex 0.166.0 or later. The model is chosen with the
 first `codex` on the host's `PATH`, for Bubble rounds too, so check its `codex --version`: with an
