@@ -35,6 +35,9 @@ fi
 REPO="${CLAIM_REPO:-${TAUCETI_REPO:-TauCetiProject/TauCeti}}"
 URL="https://github.com/$REPO"
 WID="${TAUCETI_WORKER_ID:-$(hostname)-$$}"
+# Use the fixed claim URL for strict operations even if another process changes origin.
+CLAIM_TARGET=origin
+if [[ "$WID" =~ ^import-[0-9a-f]{32}$ ]]; then CLAIM_TARGET="$URL"; fi
 DEFAULT_TTL="${CLAIM_TTL:-1500}"
 GITDIR="${CLAIM_GITDIR:-${CLAIM_GITDIR_BASE:-$HOME/.cache/tauceti-claims}/${REPO//\//__}.git}"
 NS="refs/tauceti-claims"
@@ -48,11 +51,21 @@ ref_of() { printf '%s/%s' "$NS" "$1"; }
 ensure_repo() {
     if [[ ! -d "$GITDIR" ]]; then
         mkdir -p "$(dirname "$GITDIR")"
-        git init -q --bare "$GITDIR"
+        git init -q --bare "$GITDIR" || return 2
     fi
     git -C "$GITDIR" remote get-url origin >/dev/null 2>&1 \
         || git -C "$GITDIR" remote add origin "$URL"
-    git -C "$GITDIR" remote set-url origin "$URL"
+    git -C "$GITDIR" remote set-url origin "$URL" || return 2
+    if [[ "$CLAIM_TARGET" != origin ]]; then
+        # A configured pushurl disables pushInsteadOf for origin, but not
+        # for the literal URL we pass to Git. Require identical resolution.
+        local rc
+        g config --get-all remote.origin.pushurl >/dev/null 2>&1
+        rc=$?
+        [[ "$rc" == 1 ]] || return 2
+        [[ "$(g remote get-url --all origin)" == "$URL" &&
+           "$(g remote get-url --push --all origin)" == "$URL" ]] || return 2
+    fi
 }
 g() { git -C "$GITDIR" "$@"; }
 
@@ -60,12 +73,12 @@ empty_tree() { g hash-object -t tree -w /dev/null; }
 
 # remote_oid REF — current oid of REF on origin, or "" if absent. Fails (pipefail) when origin
 # cannot be read: an unreachable or refusing GitHub must never read as "nobody holds it".
-remote_oid() { g ls-remote origin "$1" 2>/dev/null | awk 'NR==1{print $1}'; }
+remote_oid() { g ls-remote "$CLAIM_TARGET" "$1" 2>/dev/null | awk 'NR==1{print $1}'; }
 
 # lease_json OID — the JSON lease stored in the orphan commit OID (fetched on demand).
 lease_json() {
     local oid="$1"
-    g cat-file -e "$oid" 2>/dev/null || g fetch -q --no-tags origin "$2" 2>/dev/null || true
+    g cat-file -e "$oid" 2>/dev/null || g fetch -q --no-tags "$CLAIM_TARGET" "$2" 2>/dev/null || true
     g cat-file commit "$oid" 2>/dev/null | sed '1,/^$/d'
 }
 
@@ -87,7 +100,7 @@ payload() {
 # push_cas REF EXPECTED NEWOID — CAS push (EXPECTED="" ⇒ create-only). 0 win, 1 lost/rejected.
 push_cas() {
     local out cur js owner exp
-    out=$(g push --force-with-lease="$1:$2" origin "$3:$1" 2>&1)
+    out=$(g push --force-with-lease="$1:$2" "$CLAIM_TARGET" "$3:$1" 2>&1)
     if [[ $? -eq 0 ]]; then return 0; fi
     grep -qiE 'stale info|cannot lock ref.*expected' <<<"$out" && return 1
     # Concurrent creates can be rejected as "reference already exists". Read
@@ -104,14 +117,35 @@ push_cas() {
     fi
     echo "claim: unexpected push error on $1: $out" >&2; return 2
 }
-push_delete() { g push --force-with-lease="$1:$2" origin ":$1" >/dev/null 2>&1; }
+push_delete() { g push --force-with-lease="$1:$2" "$CLAIM_TARGET" ":$1" >/dev/null 2>&1; }
+
+validate_lease() {
+    local key="$1" js="$2"
+    if [[ "$WID" =~ ^import-[0-9a-f]{32}$ ]]; then
+        jq -se --arg key "$key" 'length == 1 and (.[0] |
+            .schema == "tauceti-claim/v1" and .resource == $key and
+            (.owner | type == "string" and length > 0) and
+            (.expires_at | type == "number" and . > 0 and . < 100000000000 and . == floor))' \
+            <<<"$js" >/dev/null 2>&1 || return 2
+    fi
+    return 0
+}
+
+lease_oid() {
+    local msg oid
+    msg=$(payload "$1" "$2") && [[ -n "$msg" ]] || return 2
+    validate_lease "$1" "$msg" || return 2
+    oid=$(build_oid "$msg") && [[ -n "$oid" ]] || return 2
+    printf '%s' "$oid"
+}
 
 cmd_acquire() {
     local key="$1" ttl="${2:-$DEFAULT_TTL}" ref cur js owner exp n
-    ref=$(ref_of "$key"); n=$(now); ensure_repo
+    ref=$(ref_of "$key"); ensure_repo || return 2
     cur=$(remote_oid "$ref") || return 2
+    n=$(now) || return 2
     if [[ -n "$cur" ]]; then
-        js=$(lease_json "$cur" "$ref")
+        js=$(lease_json "$cur" "$ref") || js=""
         if ! g cat-file -e "$cur" 2>/dev/null; then
             # Unfetchable: a holder that renewed since ls-remote (the ref moved: a live peer), or
             # an unreadable origin (unknown, never "expired").
@@ -119,45 +153,59 @@ cmd_acquire() {
             [[ "$now_oid" != "$cur" && -n "$now_oid" ]] && return 1
             return 2
         fi
-        owner=$(jq -r '.owner // ""' <<<"$js" 2>/dev/null)
-        exp=$(jq -r '.expires_at // 0' <<<"$js" 2>/dev/null)
+        validate_lease "$key" "$js" || return 2
+        owner=$(jq -r '.owner // ""' <<<"$js" 2>/dev/null) || return 2
+        exp=$(jq -r '.expires_at // 0' <<<"$js" 2>/dev/null) || return 2
         if [[ "$owner" != "$WID" && "$exp" =~ ^[0-9]+$ && "$exp" -gt "$n" ]]; then
             return 1   # someone else holds a live lease
         fi
         # mine (renew) or expired (takeover): CAS against the observed oid
-        local oid; oid=$(build_oid "$(payload "$key" "$((n+ttl))")")
+        local oid; oid=$(lease_oid "$key" "$((n+ttl))") || return 2
         push_cas "$ref" "$cur" "$oid"; return $?
     fi
-    local oid; oid=$(build_oid "$(payload "$key" "$((n+ttl))")")
+    local oid; oid=$(lease_oid "$key" "$((n+ttl))") || return 2
     push_cas "$ref" "" "$oid"   # create-only
 }
 
 cmd_renew() {
     local key="$1" ttl="${2:-$DEFAULT_TTL}" ref cur js owner n
-    ref=$(ref_of "$key"); n=$(now); ensure_repo
+    ref=$(ref_of "$key"); n=$(now); ensure_repo || return 2
     cur=$(remote_oid "$ref") || return 2   # unreadable is not lost: the heartbeat retries
     [[ -z "$cur" ]] && return 1
-    js=$(lease_json "$cur" "$ref"); owner=$(jq -r '.owner // ""' <<<"$js" 2>/dev/null)
+    js=$(lease_json "$cur" "$ref") || return 2
+    validate_lease "$key" "$js" || return 2
+    owner=$(jq -r '.owner // ""' <<<"$js" 2>/dev/null) || return 2
     [[ "$owner" == "$WID" ]] || return 1   # lost / taken over
-    local oid; oid=$(build_oid "$(payload "$key" "$((n+ttl))")")
+    if [[ "$WID" =~ ^import-[0-9a-f]{32}$ ]]; then
+        local exp
+        exp=$(jq -er '.expires_at' <<<"$js") || return 2
+        n=$(now) || return 2
+        [[ "$exp" -gt "$n" ]] || return 1
+    fi
+    local oid; oid=$(lease_oid "$key" "$((n+ttl))") || return 2
     push_cas "$ref" "$cur" "$oid"
 }
 
 cmd_release() {
     local key="$1" ref cur js owner
-    ref=$(ref_of "$key"); ensure_repo
+    ref=$(ref_of "$key"); ensure_repo || return 2
     cur=$(remote_oid "$ref"); [[ -z "$cur" ]] && return 0
-    js=$(lease_json "$cur" "$ref"); owner=$(jq -r '.owner // ""' <<<"$js" 2>/dev/null)
+    js=$(lease_json "$cur" "$ref") || return 2
+    validate_lease "$key" "$js" || return 2
+    owner=$(jq -r '.owner // ""' <<<"$js" 2>/dev/null) || return 2
     [[ "$owner" == "$WID" ]] || return 0   # not mine — leave it
     push_delete "$ref" "$cur"; return 0
 }
 
 cmd_holds() {
     local key="$1" ref cur js owner exp n
-    ref=$(ref_of "$key"); n=$(now); ensure_repo
-    cur=$(remote_oid "$ref"); [[ -z "$cur" ]] && return 1
-    js=$(lease_json "$cur" "$ref"); owner=$(jq -r '.owner // ""' <<<"$js" 2>/dev/null)
-    exp=$(jq -r '.expires_at // 0' <<<"$js" 2>/dev/null)
+    ref=$(ref_of "$key"); ensure_repo || return 1
+    cur=$(remote_oid "$ref") && [[ -n "$cur" ]] || return 1
+    js=$(lease_json "$cur" "$ref") || return 1
+    validate_lease "$key" "$js" || return 1
+    owner=$(jq -r '.owner // ""' <<<"$js" 2>/dev/null) || return 1
+    exp=$(jq -r '.expires_at // 0' <<<"$js" 2>/dev/null) || return 1
+    n=$(now) || return 1
     [[ "$owner" == "$WID" && "$exp" =~ ^[0-9]+$ && "$exp" -gt "$n" ]]
 }
 
