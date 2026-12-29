@@ -3,10 +3,12 @@ that bare `tauceti` opens."""
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import shutil
 import sys
+import threading
 from pathlib import Path
 
 from .agents import _shq
@@ -262,6 +264,27 @@ def save_dashboard_prefs(cfg: Config, prefs: dict) -> None:
     p.write_text(json.dumps(prefs, indent=2))
 
 
+def _report_progress(progress, stage: str) -> None:
+    if progress is not None:
+        progress(stage)
+
+
+def _loader_accepts_progress(fn) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.VAR_POSITIONAL,
+        )
+        for p in params
+    )
+
+
 def _dashboard_app(cfg, loader=None):
     """Build the Textual dashboard App. Split from cmd_tui so a headless test can drive it with
     App.run_test(); `loader` (a callable returning (survey, quota_snap, areas)) defaults to a live
@@ -269,7 +292,6 @@ def _dashboard_app(cfg, loader=None):
     stdlib + rich only — the same lazy-import discipline `rich` already follows."""
     from rich.panel import Panel
     from rich.text import Text
-    from textual import work
     from textual.app import App, ComposeResult
     from textual.binding import Binding
     from textual.containers import Vertical
@@ -285,19 +307,22 @@ def _dashboard_app(cfg, loader=None):
         # are replacing. Modals (OptionList / Input) are focusable, so their arrows still work there.
         can_focus = False
 
-    def default_loader():
+    def default_loader(progress=None):
         gh = GitHub()
-        sv = dashboard_survey(cfg, gh)
+        sv = dashboard_survey(cfg, gh, progress=progress)
+        _report_progress(progress, "checking quota")
         _, q = Quota(cfg).choose(None)
         if shutil.which("agy"):
             try:
                 q["agy"] = Quota(cfg).agy()
             except Exception as e:
                 q["agy"] = Provider("agy", False, None, error=str(e))
+        _report_progress(progress, "loading roadmap areas")
         areas = roadmap_areas(gh)  # [] on failure; the area picker falls back to free text
         return sv, q, areas
 
     load = loader or default_loader
+    pass_progress = _loader_accepts_progress(load)
 
     # Restore the operator's last-used dials. An explicit TAUCETI_ROADMAP_ONLY/SKIP in the environment
     # (exported, or passed by a parent) always wins over the saved one; otherwise apply the saved value
@@ -463,6 +488,10 @@ def _dashboard_app(cfg, loader=None):
             self.quota = None
             self.err = None
             self.loading = True
+            self.loading_stage = ""
+            self._dashboard_closing = False
+            self._survey_thread: threading.Thread | None = None
+            self._workers_thread: threading.Thread | None = None
             self._sel_init = False
             self._hdr_row = {}
             self._load_seq = 0  # guards against a slow refresh landing after a newer one
@@ -493,28 +522,67 @@ def _dashboard_app(cfg, loader=None):
             workers = self.query_one("#workers-tbl", DataTable)
             workers.add_columns("WORKER", "DESIRED", "ACTUAL", "WORK", "AGENT", "ACTIVITY", "RESTARTS")
             self._render()
-            self._refresh()  # first survey fetch (background thread)
-            self.set_interval(90, self._refresh)  # keep it live without per-keypress refetches
+            self._refresh()  # first survey fetch (background daemon thread)
+            self.set_interval(90, lambda: self._refresh(periodic=True))  # keep live without per-keypress refetches
             self._refresh_workers()
-            self.set_interval(2, self._refresh_workers)
+            self.set_interval(2, lambda: self._refresh_workers(periodic=True))
 
-        # ---- survey load: a background thread, because gh shells out (this was the old lag) ----------
-        def _refresh(self) -> None:
-            self._load_seq += 1  # stamp on the main thread, then hand the token to the worker
-            self._load(self._load_seq)
+        def on_unmount(self) -> None:
+            self._dashboard_closing = True
 
-        @work(thread=True, exclusive=True, group="survey")
-        def _load(self, seq: int) -> None:
+        async def action_quit(self) -> None:
+            self._dashboard_closing = True
+            self.exit()
+
+        def _call_from_thread(self, callback, *args) -> None:
+            if self._dashboard_closing or not self.is_running:
+                return
             try:
-                sv, q, areas = load()
-                self.call_from_thread(self._loaded, seq, sv, q, areas, None)
+                self.call_from_thread(callback, *args)
+            except RuntimeError:
+                pass
+
+        # ---- survey load: a daemon thread, so gh/git calls never block the UI or `q` quit ----------
+        def _refresh(self, *, periodic: bool = False) -> None:
+            if periodic and self._survey_thread is not None and self._survey_thread.is_alive():
+                return
+            self._load_seq += 1  # stamp on the main thread, then hand the token to the worker
+            self.loading = True
+            self.loading_stage = ""
+            if self.view == "work":
+                self._render_header()
+            thread = threading.Thread(
+                target=self._load,
+                args=(self._load_seq,),
+                name=f"tauceti-survey-{self._load_seq}",
+                daemon=True,
+            )
+            self._survey_thread = thread
+            thread.start()
+
+        def _load(self, seq: int) -> None:
+            def report(stage: str) -> None:
+                if not self._dashboard_closing:
+                    self._call_from_thread(self._set_loading_stage, seq, stage)
+
+            try:
+                sv, q, areas = load(report) if pass_progress else load()
+                self._call_from_thread(self._loaded, seq, sv, q, areas, None)
             except Exception as e:  # a fetch error must never tear the UI down
-                self.call_from_thread(self._loaded, seq, None, None, None, repr(e))
+                self._call_from_thread(self._loaded, seq, None, None, None, repr(e))
+
+        def _set_loading_stage(self, seq: int, stage: str) -> None:
+            if seq != self._load_seq or not self.loading or stage == self.loading_stage:
+                return
+            self.loading_stage = stage
+            if self.view == "work":
+                self._render_header()
 
         def _loaded(self, seq, sv, q, areas, err) -> None:
             if seq != self._load_seq:  # a newer refresh superseded this one — ignore the stale result
                 return
             self.loading = False
+            self.loading_stage = ""
             self.err = err
             if sv is not None:
                 self.sv = sv
@@ -542,9 +610,11 @@ def _dashboard_app(cfg, loader=None):
         def _render_header(self) -> None:
             sv = self.sv
             if sv is None:
-                msg = (
-                    Text("loading…") if self.loading else Text("GitHub fetch failed — " + (self.err or ""), style="red")
-                )
+                if self.loading:
+                    label = f"loading… {self.loading_stage}" if self.loading_stage else "loading…"
+                    msg = Text(label)
+                else:
+                    msg = Text("GitHub fetch failed — " + (self.err or ""), style="red")
                 self.query_one("#hdr", Static).update(Panel(msg, title="tauceti"))
                 return
             head = Text()
@@ -557,6 +627,8 @@ def _dashboard_app(cfg, loader=None):
                 head.append_text(Text.from_markup(quota_line(self.quota)))
             if sv.github_failed:
                 head.append("\nGitHub fetch failed — survey unavailable", style="red")
+            if self.loading and self.loading_stage:
+                head.append(f"\nrefreshing… {self.loading_stage}", style="dim")
             self.query_one("#hdr", Static).update(Panel(head, title="tauceti"))
 
         def _render_table(self) -> None:
@@ -603,22 +675,30 @@ def _dashboard_app(cfg, loader=None):
             s.append(nxt_s, style="bold")
             self.query_one("#status", Static).update(s)
 
-        def _refresh_workers(self) -> None:
+        def _refresh_workers(self, *, periodic: bool = False) -> None:
+            if periodic and self._workers_thread is not None and self._workers_thread.is_alive():
+                return
             self._worker_load_seq += 1
             selected = None
             if self.worker_rows:
                 selected = self.worker_rows[self.worker_sel]["id"]
-            self._load_workers(self._worker_load_seq, selected)
+            thread = threading.Thread(
+                target=self._load_workers,
+                args=(self._worker_load_seq, selected),
+                name=f"tauceti-workers-{self._worker_load_seq}",
+                daemon=True,
+            )
+            self._workers_thread = thread
+            thread.start()
 
-        @work(thread=True, exclusive=True, group="workers")
         def _load_workers(self, seq: int, selected: str | None) -> None:
             try:
                 specs = load_worker_specs(self.workers_config)
                 rows = worker_snapshots(specs)
                 online = bool(manager_request("ping"))
-                self.call_from_thread(self._workers_loaded, seq, selected, rows, online, None)
+                self._call_from_thread(self._workers_loaded, seq, selected, rows, online, None)
             except Exception as exc:  # local I/O failures must never tear down the dashboard
-                self.call_from_thread(self._workers_loaded, seq, selected, [], False, str(exc))
+                self._call_from_thread(self._workers_loaded, seq, selected, [], False, str(exc))
 
         def _workers_loaded(self, seq, selected, rows, online, error) -> None:
             if seq != self._worker_load_seq:
@@ -967,20 +1047,24 @@ def _dashboard_app(cfg, loader=None):
     return Dashboard()
 
 
-def dashboard_survey(cfg, gh):
+def dashboard_survey(cfg, gh, *, progress=None):
     from .worker_sources import enabled
 
     if enabled():
         from .multi_source import display_survey
 
+        if progress is not None:
+            return display_survey(cfg, gh, progress=progress)
         return display_survey(cfg, gh)
     from types import SimpleNamespace
 
     from .account_pressure import count_account
     from .umbrellas import display_umbrella
 
-    sv = survey(cfg, gh, ReviewState(cfg, gh), Counters(cfg), deep=True, umbrella=display_umbrella(gh))
+    kwargs = {"progress": progress} if progress is not None else {}
+    sv = survey(cfg, gh, ReviewState(cfg, gh), Counters(cfg), deep=True, umbrella=display_umbrella(gh), **kwargs)
     if not sv.github_failed and not sv.dependency_wait:
+        _report_progress(progress, "checking account PR counts")
         # Show the gate the worker enforces: the account's open PRs on every project forge.
         count_account(SimpleNamespace(cfg=cfg, gh=gh), {"github": sv})
     return sv
