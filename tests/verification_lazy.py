@@ -278,6 +278,33 @@ class Graph(Fixture):
         self.assertEqual(sparse["phases"]["build"]["lazy"]["mode"], "full")
         self.assertIn("tracked sources missing", sparse["phases"]["build"]["lazy"]["reason"])
 
+    def test_assume_unchanged_hidden_deletion_keeps_the_whole_library_build(self):
+        self.library(A=[], B=["TauCeti.A"], C=[], Z=[])
+        fixtures.git(self.root, "update-index", "--assume-unchanged", "TauCeti/A.lean")
+        (self.root / "TauCeti/A.lean").unlink()
+
+        alone = self.verify(stage="build", lazy_build=True)
+        self.assertEqual(alone["status"], "success", alone.get("error"))
+        self.assertEqual(alone["phases"]["build"]["lazy"]["mode"], "full")
+        self.assertIn("tracked sources missing", alone["phases"]["build"]["lazy"]["reason"])
+        self.assertEqual(self.calls()[-1], "build --iofail AXIOMS=")
+
+        self.edit("Z")
+        with_edit = self.verify(stage="build", lazy_build=True, reuse=False)
+        self.assertEqual(with_edit["status"], "success", with_edit.get("error"))
+        self.assertEqual(with_edit["phases"]["build"]["lazy"]["mode"], "full")
+        self.assertIn("tracked sources missing", with_edit["phases"]["build"]["lazy"]["reason"])
+        self.assertEqual(self.calls()[-1], "build --iofail AXIOMS=")
+
+        # Even when another module is genuinely deleted (so `deleted` is non-empty), the hidden
+        # deletion is not in the deletion seeds and must still trigger a full build.
+        (self.root / "TauCeti/C.lean").unlink()
+        with_other_delete = self.verify(stage="build", lazy_build=True, reuse=False)
+        self.assertEqual(with_other_delete["status"], "success", with_other_delete.get("error"))
+        self.assertEqual(with_other_delete["phases"]["build"]["lazy"]["mode"], "full")
+        self.assertIn("tracked sources missing", with_other_delete["phases"]["build"]["lazy"]["reason"])
+        self.assertEqual(self.calls()[-1], "build --iofail AXIOMS=")
+
     def test_renaming_a_module_builds_the_new_name_and_importers_of_either_name(self):
         self.library(A=[], B=["TauCeti.A"], C=["TauCeti.B"], Z=[])
         fixtures.git(self.root, "mv", "TauCeti/A.lean", "TauCeti/A2.lean")

@@ -229,7 +229,7 @@ def module_files(root: Path) -> dict[str, Path]:
     return found
 
 
-def import_graph(root: Path) -> dict[str, list[str]]:
+def import_graph(root: Path, *, deleted=()) -> dict[str, list[str]]:
     """Module to the library modules it imports, from the full source tree's headers."""
     files = module_files(root)
     tracked = {
@@ -237,13 +237,18 @@ def import_graph(root: Path) -> dict[str, list[str]]:
         for entry in git(root, "ls-files", "-z", "--", LEAN_DIR, LEAN_DIR + ".lean").split(b"\0")
         if entry.endswith(b".lean")
     }
-    # Working-tree deletions are genuine removals; skip-worktree (sparse) entries stay absent.
-    deleted = {
-        entry.decode(errors="surrogateescape")
-        for entry in git(root, "ls-files", "--deleted", "-z", "--", LEAN_DIR, LEAN_DIR + ".lean").split(b"\0")
-        if entry.endswith(b".lean")
-    }
-    absent = sorted(name for name in tracked - deleted if name[:-5].replace("/", ".") not in files)
+    # Exempt a missing tracked source only when it is both a genuine working-tree deletion
+    # (excluding --skip-worktree) and represented in the deletion seeds (excluding --assume-unchanged).
+    exempt: set[str] = set()
+    if deleted:
+        seeded = set(deleted)
+        exempt = {
+            name
+            for entry in git(root, "ls-files", "--deleted", "-z", "--", LEAN_DIR, LEAN_DIR + ".lean").split(b"\0")
+            if entry.endswith(b".lean")
+            and (name := entry.decode(errors="surrogateescape"))[:-5].replace("/", ".") in seeded
+        }
+    absent = sorted(name for name in tracked - exempt if name[:-5].replace("/", ".") not in files)
     if absent:
         raise Unplannable(f"tracked sources missing from the checkout (sparse or partial): {absent[0]}")
     prefix = LEAN_ROOT + "."
@@ -293,7 +298,7 @@ def plan(root: Path, scope: dict, *, extra=(), environ=None) -> Plan:
         return Plan("full", f"{scope['mode']} scope: {scope['reason']}")
     changed = sorted(scope["modules"])
     try:
-        graph = import_graph(root)
+        graph = import_graph(root, deleted=deleted)
         missing = [module for module in changed if module not in graph]
         if missing:
             raise Unplannable(f"changed module not in the source tree: {missing[0]}")
