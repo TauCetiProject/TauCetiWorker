@@ -18,10 +18,11 @@ import tempfile
 import time
 from pathlib import Path
 
-# Measured on 2026-11-03: all 23,622 TauCeti files at 10418ac7ac, Lean 4.36.0-rc2.
-# Worst: RepresentationTheory/CharacterTable/Dixon/ClassData/Alternating/Five.lean.
-# See docs/evidence/lean-peak-rss-2026-11-03.json for the full measurement.
-WORST_FILE_RSS_BYTES = 9_431_461_888
+# Measured on 2026-12-29: the four largest known TauCeti files at 6eb5ff9da9, Lean 4.38.0-rc2, not
+# the whole library. Worst: GroupTheory/SpecificGroups/CFSG/BasicProperties/Tits/Order.lean.
+# See docs/evidence/lean-peak-rss-2026-12-29.json for the measurement. The last measurement of all
+# files (2026-11-03, docs/evidence/lean-peak-rss-2026-11-03.json) found 9_431_461_888.
+WORST_FILE_RSS_BYTES = 11_129_126_912
 MEMORY_FLOOR_PERCENT = 60
 CPU_LIMIT_PERCENT = 90
 # A new Lean waits while the nearest cgroup memory.high or memory.max is closer than this. About two
