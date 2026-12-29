@@ -163,6 +163,34 @@ class ImportGaps(unittest.TestCase):
         )
         self.assertEqual(self.gaps(big), (frozenset(), None))
 
+    def test_commented_and_unicode_imports_are_confirmed_against_the_header(self):
+        path = "TauCeti/Uses.lean"
+        tree, _ = self.tree(
+            {
+                path: "module\n/-\nimport TauCeti.Fake -- ignored\n-/\n"
+                "public import TauCeti.Gone -- moved\nimport TauCeti.α /- note -/\n"
+                "import TauCeti.β\nimport TauCeti.Exists -- still present\n",
+                "TauCeti/Exists.lean": "module\n",
+            }
+        )
+        expected = frozenset((path, name) for name in ("TauCeti.Gone", "TauCeti.α", "TauCeti.β"))
+        self.assertEqual(self.gaps(tree), (expected, None))
+
+    def test_trailing_comments_do_not_create_spurious_module_names(self):
+        tree, _ = self.tree(
+            {
+                "TauCeti/Real.lean": "module\n",
+                "TauCeti/A.lean": "import TauCeti.Real -- note\u2028import TauCeti.Fake\n",
+                "TauCeti/B.lean": "import TauCeti.Real/- note -/section\n",
+            }
+        )
+        self.assertEqual(self.gaps(tree), (frozenset(), None))
+
+    def test_grep_records_with_newlines_in_paths_and_no_final_source_newline(self):
+        path = "TauCeti/Line\nBreak.lean"
+        tree, _ = self.tree({path: "import TauCeti.Gone"})
+        self.assertEqual(self.gaps(tree), (frozenset({(path, "TauCeti.Gone")}), None))
+
     def test_gap_memo_is_bounded(self):
         _, base_sha = self.tree({"TauCeti/A.lean": "module\n"})
         for n in range(admission_planning.MAX_GAP_TREES + 3):
