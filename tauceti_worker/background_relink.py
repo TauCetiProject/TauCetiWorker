@@ -47,6 +47,8 @@ CARRIED = (
     "TAUCETI_CANONICAL_RELINK",
     "TAUCETI_RELINK_SLOTS",
     "TAUCETI_BACKGROUND_RELINK_BUDGET_S",
+    "TAUCETI_RELINK_INCREMENTAL",
+    "TAUCETI_RELINK_FULL_HOURS",
 )
 # Lock descriptors this process holds, by worker state directory.
 _HELD: dict[str, int] = {}
