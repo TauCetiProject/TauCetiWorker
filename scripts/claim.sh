@@ -49,15 +49,18 @@ ref_of() { printf '%s/%s' "$NS" "$1"; }
 
 # A private scratch repo just for building + pushing claim objects (no work-repo checkout needed).
 # Workers on one host share it, and two at once (both making it, or both writing its config) can fail
-# here while it ends up usable. Only a strict owner stops for that; for the others the Git commands
-# that follow decide.
+# here while it ends up usable. One that finds it half made waits for it, for about 2 s. After that
+# only a strict owner stops; for the others the Git commands that follow decide.
 ensure_repo() {
     if [[ ! -d "$GITDIR" ]]; then
         mkdir -p "$(dirname "$GITDIR")"
         git init -q --bare "$GITDIR" || [[ "$CLAIM_TARGET" == origin ]] || return 2
     fi
-    git -C "$GITDIR" remote get-url origin >/dev/null 2>&1 \
-        || git -C "$GITDIR" remote add origin "$URL"
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        git -C "$GITDIR" remote get-url origin >/dev/null 2>&1 && break
+        git -C "$GITDIR" remote add origin "$URL" 2>/dev/null && break
+        sleep 0.2
+    done
     git -C "$GITDIR" remote set-url origin "$URL" || [[ "$CLAIM_TARGET" == origin ]] || return 2
     if [[ "$CLAIM_TARGET" != origin ]]; then
         # A configured pushurl disables pushInsteadOf for origin, but not

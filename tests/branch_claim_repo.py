@@ -268,6 +268,47 @@ def simultaneous_claim_creates_select_one_worker():
         assert rejected.returncode == 2, rejected.stderr
 
 
+def a_half_made_scratch_repository_is_waited_for():
+    """Workers on one host share claim.sh's scratch repository, and one may find its directory before
+    another's `git init` has filled it. It looks ten times, `sleep`ing in between, before it fails."""
+    for made_after, expected in ((3, (0, 3)), (0, (2, 10))):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            remote, scratch, sleeps, shim = root / "remote.git", root / "scratch.git", root / "sleeps", root / "bin"
+            subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+            for path in (scratch, shim):
+                path.mkdir()
+            sleep = shim / "sleep"
+            sleep.write_text(
+                f'#!/bin/sh\necho >>"{sleeps}"\n'
+                f'[ "$(wc -l <"{sleeps}")" -ne {made_after} ] || exec git init -q --bare "{scratch}"\n'
+            )
+            sleep.chmod(0o755)
+            env = {
+                **os.environ,
+                "PATH": f"{shim}{os.pathsep}{os.environ['PATH']}",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_SYSTEM": os.devnull,
+                "GIT_CONFIG_COUNT": "2",
+                "GIT_CONFIG_KEY_0": f"url.{remote}.insteadOf",
+                "GIT_CONFIG_VALUE_0": "https://github.com/fixture/claims",
+                "GIT_CONFIG_KEY_1": "protocol.file.allow",
+                "GIT_CONFIG_VALUE_1": "always",
+                "CLAIM_REPO": "fixture/claims",
+                "TAUCETI_WORKER_ID": "second",
+                "CLAIM_GITDIR": str(scratch),
+            }
+            result = subprocess.run(
+                [REPO / "scripts/claim.sh", "acquire", "branch/123", "1500"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            slept = len(sleeps.read_text().splitlines()) if sleeps.exists() else 0
+            assert (result.returncode, slept) == expected, (made_after, result.returncode, slept, result.stderr)
+
+
 def heartbeat_child_uses_selected_repo():
     captured = {}
     real_popen = round_mod.subprocess.Popen
@@ -707,6 +748,7 @@ fails = sum(
             unreadable_namespace_is_an_error_not_an_absent_claim,
         ),
         ("simultaneous claim creation has one winner and one collision", simultaneous_claim_creates_select_one_worker),
+        ("a scratch repository another worker is making is waited for", a_half_made_scratch_repository_is_waited_for),
         ("heartbeat child inherits the selected repository", heartbeat_child_uses_selected_repo),
         ("git-safe-push scopes its lease check to the selected repository", safe_push_scopes_claim_repo),
         ("the push and PR wrappers check the claim as its owner", wrappers_check_the_claim_as_its_owner),
