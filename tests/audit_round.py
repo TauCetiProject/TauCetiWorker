@@ -5,6 +5,7 @@
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import contextlib
 import gzip
 import json
 import os
@@ -32,7 +33,7 @@ from tauceti_worker import audit_round as ar  # noqa: E402
 from tauceti_worker import credits as cr  # noqa: E402
 from tauceti_worker import work_units as wu  # noqa: E402
 from tauceti_worker.config import Die, NoProgress  # noqa: E402
-from tauceti_worker.constants import AUDIT_ATTEMPT_KEY, AUDIT_ERROR_KEY, TAUCETI  # noqa: E402
+from tauceti_worker.constants import AUDIT_ATTEMPT_KEY, AUDIT_ERROR_KEY, CLAIM_TTL_S, TAUCETI  # noqa: E402
 
 try:
     from tauceti_tools import section_state  # noqa: F401
@@ -237,7 +238,7 @@ class Claim:
     lapse = ""
 
     def __init__(self, owner=None):
-        self.env, self.held = {"TAUCETI_WORKER_ID": owner or uuid.uuid4().hex}, []
+        self.env, self.held, self.lapsed = {"TAUCETI_WORKER_ID": owner or uuid.uuid4().hex}, [], False
 
     def acquire(self, key, ttl=None):
         me = self.env["TAUCETI_WORKER_ID"]
@@ -249,6 +250,9 @@ class Claim:
 
     def renew(self):
         return not (Claim.lapse and any(key.startswith(Claim.lapse) for key in self.held))
+
+    def kept(self):
+        return self.renew() and not self.lapsed
 
     def release(self):
         for key in self.held:
@@ -716,6 +720,37 @@ class Round(unittest.TestCase):
             "body": body,
         }
 
+    @contextlib.contextmanager
+    def real_claims(self):
+        """Take leases with the real claim.sh, in a local bare repository, which this yields."""
+        claims = self.tmp / "claims-repo.git"
+        git("init", "-q", "--bare", str(claims))
+        environment = {
+            "CLAIM_REPO": "alice/tauceti-claims",
+            "CLAIM_GITDIR_BASE": str(self.tmp / "claims-scratch"),
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"url.file://{claims}.insteadOf",
+            "GIT_CONFIG_VALUE_0": "https://github.com/alice/tauceti-claims",
+        }
+        with patch.dict(os.environ, environment), patch.object(ar, "_claim", REAL_CLAIM):
+            yield claims
+
+    @contextlib.contextmanager
+    def suspendable(self):
+        """Yields `suspend(seconds)`, which moves the wall clock of this process and of claim.sh on, as a
+        host that was asleep finds it."""
+        late, real, date = self.tmp / "late", time.time, shutil.which("date")
+        late.write_text("0")
+        shim = self.tmp / "clock" / "date"
+        shim.parent.mkdir()
+        shim.write_text(f'#!/bin/sh\n[ "$*" = +%s ] || exit 64\necho $(($({date} +%s) + $(cat "{late}")))\n')
+        shim.chmod(0o755)
+        with (
+            patch.dict(os.environ, {"PATH": f"{shim.parent}{os.pathsep}{os.environ['PATH']}"}),
+            patch.object(time, "time", lambda: real() + int(late.read_text())),
+        ):
+            yield lambda seconds: late.write_text(str(int(late.read_text()) + seconds))
+
     def another_worker(self):
         """A worker of the same account with a state directory of its own."""
         cfg = SimpleNamespace(**{**vars(self.worker.cfg), "state": self.tmp / "state-2", "wid": "w2"})
@@ -727,8 +762,6 @@ class Round(unittest.TestCase):
         when the other round has ended or both are in one. What each round did, and the sections judged."""
         self.second_area()
         self.roadmap = ListingRoadmap(str(self.remote))
-        claims = self.tmp / "claims-repo.git"
-        git("init", "-q", "--bare", str(claims))
         ledger = self.store.read()
         counted, ended = threading.Barrier(2), threading.Event()
         judged, outcomes, build = [], {}, aq.entries
@@ -754,16 +787,8 @@ class Round(unittest.TestCase):
             finally:
                 ended.set()
 
-        environment = {
-            "CLAIM_REPO": "alice/tauceti-claims",
-            "CLAIM_GITDIR_BASE": str(self.tmp / "claims-scratch"),
-            "GIT_CONFIG_COUNT": "1",
-            "GIT_CONFIG_KEY_0": f"url.file://{claims}.insteadOf",
-            "GIT_CONFIG_VALUE_0": "https://github.com/alice/tauceti-claims",
-        }
         with (
-            patch.dict(os.environ, environment),
-            patch.object(ar, "_claim", REAL_CLAIM),
+            self.real_claims() as claims,
             patch.object(ar, "BUDGET_WAITS", (0.2,) * 300),
             patch.object(ar.aq, "entries", entries),
             patch.object(agents, "run_agent_host", model),
@@ -793,6 +818,144 @@ class Round(unittest.TestCase):
         outcomes, judged = self.race()
         self.assertEqual((outcomes, sorted(judged)), ([0, 0], ["Alg.1.2", "Num.1.1"]))
         self.assertEqual(len(self.roadmap.published), 2)
+
+    def test_leases_that_ran_out_are_not_held_though_their_owner_can_still_renew_them(self):
+        """With one audit left, a worker suspended past its leases' term finds them unclaimed and renews
+        them, but another worker has counted without its slot and taken the audit."""
+        os.environ["TAUCETI_AUDITS_PER_DAY"] = "1"
+
+        def reserve(worker, area):
+            clone = ar.clone_dir(worker.cfg)
+            self.assertTrue(ar.refresh_clone(clone, self.roadmap.clone_url))
+            return ar._reserve(worker.cfg, self.roadmap, clone, "auditor", [area])[0]
+
+        with self.real_claims() as claims, self.suspendable() as suspend:
+            first = reserve(self.worker, "Alg")
+            self.assertTrue(ar._held(first))
+            suspend(CLAIM_TTL_S)
+            second = reserve(self.another_worker(), "Num")
+            self.assertTrue(ar._held(second))
+            self.assertTrue(first.renew(), "the leases were still there to renew")
+            self.assertFalse(ar._held(first))
+            for lease, slot in ((True, False), (False, True)):
+                first.lease.lapsed, first.slot.lapsed = lease, slot
+                self.assertFalse(ar._held(first), (lease, slot))
+            self.assertTrue(ar._held(second))
+            for claim in (first, second):
+                claim.release()
+            # The lease the audits are counted under runs out during the count.
+            self.roadmap.on_listing = lambda: suspend(CLAIM_TTL_S)
+            with self.assertRaisesRegex(NoProgress, "the lease to count the audits auditor has left lapsed"):
+                reserve(self.worker, "Alg")
+            self.assertEqual(git("--git-dir", str(claims), "for-each-ref"), "")
+
+    @contextlib.contextmanager
+    def suspended(self, at):
+        """The first worker's rounds audit Alg, and are suspended once, `at` a step, for as long as a lease
+        lasts; another worker of the account then runs a round, which audits Num. Yields `(audit, judged)`:
+        a function that runs a round of the first worker, and the sections a model has judged."""
+        self.second_area()
+        self.roadmap = ListingRoadmap(str(self.remote))
+        ledger, judged, area, others = self.store.read(), [], ["Alg"], []
+        build, run_tool, write_json, run_git = aq.entries, ar.run_tool, ar._write_json, ar._git
+
+        def audit(worker):
+            return ar.do_audit(worker, None, None, SimpleNamespace(work_model="claude"), False, roadmap=self.roadmap)
+
+        def reach(step):
+            if step == at and not others:
+                others.append(self.another_worker())
+                suspend(CLAIM_TTL_S)
+                area[0] = "Num"
+                self.assertEqual(audit(others[0]), 0)
+                area[0] = "Alg"
+
+        def tool(cfg, *args):
+            reach(args[0])
+            return run_tool(cfg, *args)
+
+        def write(path, data):
+            reach("receipt" if path.parent.name == "pending" else "")
+            return write_json(path, data)
+
+        def in_clone(clone, *args):
+            reach(args[0])
+            return run_git(clone, *args)
+
+        def model(cwd, prompt, profile, logdir, **_):
+            judged.append(ar._read_json(Path(cwd).parent / "queue.json")["entries"][0]["key"])
+            reach("model")
+            Path(re.search(r"to the file `([^`]+)`", prompt).group(1)).write_text("GOOD")
+            return 0
+
+        with (
+            self.real_claims() as claims,
+            self.suspendable() as suspend,
+            patch.object(ar, "run_tool", tool),
+            patch.object(ar, "_write_json", write),
+            patch.object(ar, "_git", in_clone),
+            patch.object(ar.aq, "entries", lambda *a: [e for e in build(*a) if e["key"].startswith(area[0])]),
+            patch.object(agents, "run_agent_host", model),
+            patch.object(cr, "store_for", lambda state, source=None: SimpleNamespace(read=lambda: dict(ledger))),
+        ):
+            yield lambda: audit(self.worker), judged
+            self.assertTrue(others, f"no round reached {at}")
+            self.assertEqual(git("--git-dir", str(claims), "for-each-ref"), "")
+
+    def titles(self):
+        return [made["title"] for made in self.roadmap.published]
+
+    def overtaken(self, at):
+        """The sections judged when the last audit goes to another worker while a round is suspended `at`."""
+        os.environ["TAUCETI_AUDITS_PER_DAY"] = "1"
+        with self.suspended(at) as (audit, judged):
+            with self.assertRaisesRegex(NoProgress, "Alg.1.2 was not published: this round's .* lapsed"):
+                audit()
+        self.assertEqual(self.titles(), ["Assess Num.1.1 at 1234567"])
+        self.assertEqual(ar.local_branches(ar.clone_dir(self.worker.cfg)), [])
+        self.assertEqual(list(ar._pending_dir(self.worker.cfg).glob("*")), [])
+        return judged
+
+    def test_a_round_suspended_before_its_model_run_does_not_start_it_once_the_last_audit_is_taken(self):
+        self.assertEqual(self.overtaken("plan"), ["Num.1.1"])
+
+    def test_a_round_suspended_in_its_model_run_publishes_nothing_once_the_last_audit_is_taken(self):
+        self.assertEqual(self.overtaken("model"), ["Alg.1.2", "Num.1.1"])
+
+    def test_a_round_suspended_before_its_slot_is_extended_publishes_nothing_once_the_last_audit_is_taken(self):
+        self.assertEqual(self.overtaken("receipt"), ["Alg.1.2", "Num.1.1"])
+
+    def test_an_unpublished_assessment_waits_when_the_last_audit_is_taken_as_it_is_published(self):
+        os.environ["TAUCETI_AUDITS_PER_DAY"] = "1"
+        with self.suspended("checkout") as (audit, judged):
+            self.roadmap.fail = "push failed"
+            with self.assertRaises(Die):
+                audit()
+            self.roadmap.fail = ""
+            with self.assertRaisesRegex(NoProgress, "no audits left today"):
+                audit()
+            self.assertEqual(self.titles(), ["Assess Num.1.1 at 1234567"])
+            os.environ["TAUCETI_AUDITS_PER_DAY"] = "2"
+            self.assertEqual(audit(), 0)
+        self.assertEqual(self.titles(), ["Assess Num.1.1 at 1234567", "Assess Alg.1.2 at 1234567"])
+        self.assertEqual(judged, ["Alg.1.2", "Num.1.1"])
+
+    def test_a_slot_renewed_while_the_slots_are_listed_counts(self):
+        """claim.sh reads the leases after it has listed them, so the term it read may be over by the end
+        though the holder renewed the lease in time."""
+        now = [1_000_000.0]
+
+        def listing(claim, *args, **_):
+            slots = {"Num": 5, "Old": 0}
+            lines = [
+                f"audit-slot/auditor/{area}\t{json.dumps({'owner': area, 'expires_at': int(now[0]) + left})}\n"
+                for area, left in slots.items()
+            ]
+            now[0] += 10
+            return subprocess.CompletedProcess(args, 0, "".join(lines), "")
+
+        with patch.object(Claim, "_run", listing), patch.object(time, "time", lambda: now[0]):
+            self.assertEqual(ar._slots("auditor"), {"Num": "Num"})
 
     def test_an_unpublished_assessment_keeps_its_audit_from_the_accounts_other_workers(self):
         self.second_area()

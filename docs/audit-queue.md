@@ -191,10 +191,15 @@ left, the round takes the slot for the roadmap it is about to audit and then
 gives the budget lease back, so of two workers after the last audit one gets it
 and the other ends its round before any model run. The slot is renewed with the
 roadmap's lease and released with it once the pull request is open or the round
-ends without an assessment. A worker that dies holding either lease keeps it
-until it expires (25 minutes). Both are in the claim repository, like the
-roadmap's lease: workers of one account that use different claim repositories
-(`CLAIM_REPO`) see each other's audits only from the pull request on.
+ends without an assessment. A slot that runs out is not counted, so another
+worker may have taken its audit even where its owner can still renew it. A round
+whose slot or roadmap lease ran out at any time, on a suspended host for
+example, therefore starts no model run and publishes nothing after that, and one
+whose budget lease ran out during the count takes no slot. A worker that dies
+holding either lease keeps it until it expires (25 minutes). Both are in the
+claim repository, like the roadmap's lease: workers of one account that use
+different claim repositories (`CLAIM_REPO`) see each other's audits only from
+the pull request on.
 
 ## Audit rounds
 
@@ -416,11 +421,13 @@ roadmap's lease and publishes the same commit. Its audit slot, extended to a
 day just before the push, stays meanwhile, so the account's other workers still
 count it. The later round takes the slot up again under the owner kept beside
 the commit; where the slot has expired, it needs an audit left today like any
-other. When a pull request with that head commit exists already, open or not,
-only the receipt is dropped. The assessment is dropped with its branch when it
-is more than a day old; when the worker's account changed; when the roadmap's
-`ASSESSMENTS.md` changed on `main` since; and when another assessment pull
-request for the roadmap is open. Either way its slot is given back.
+other. If the slot or the roadmap's lease runs out again before the push, the
+assessment waits for the next round. When a pull request with that head commit
+exists already, open or not, only the receipt is dropped. The assessment is
+dropped with its branch when it is more than a day old; when the worker's
+account changed; when the roadmap's `ASSESSMENTS.md` changed on `main` since;
+and when another assessment pull request for the roadmap is open. Either way its
+slot is given back.
 
 ### Forges
 

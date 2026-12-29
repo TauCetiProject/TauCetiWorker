@@ -1150,11 +1150,16 @@ class _Reservation:
     def renew(self) -> bool:
         return all([self.lease.renew(), self.slot.renew()])
 
-    def park(self) -> None:
-        """Leave the slot in place on release, for as long as an unpublished assessment is retried. When
-        that term cannot be written, the slot lapses with its present one and `resume` reserves anew."""
+    def kept(self) -> bool:
+        return all([self.lease.kept(), self.slot.kept()])
+
+    def park(self) -> bool:
+        """Leave the slot in place on release, for as long as an unpublished assessment is retried; False
+        when it had lapsed. When that term cannot be written, the slot lapses with its present one and
+        `resume` reserves anew."""
         self.parked = True
         self.slot.acquire(self.slot_key, PENDING_S)
+        return not self.slot.lapsed
 
     def release(self) -> None:
         self.lease.release()
@@ -1164,9 +1169,12 @@ class _Reservation:
 
 def _slots(login: str) -> dict[str, str | None]:
     """`{area: owner}` for the audit slots `login`'s workers hold. A lease that cannot be read (it was
-    renewed or released since the listing) counts as held, by None."""
+    renewed or released since the listing) counts as held, by None. claim.sh reads the leases after it
+    has listed them, so a slot counts when the term read ran at the start of the listing: its holder
+    may have renewed it since."""
     with _on_github():
         claim = _claim()
+    begun = time.time()
     try:
         listing = claim._run("list", "--full", f"{SLOT_PREFIX}/{login.lower()}", text=True)
     except (OSError, subprocess.SubprocessError) as error:
@@ -1182,7 +1190,7 @@ def _slots(login: str) -> dict[str, str | None]:
             lease = None
         lease = lease if isinstance(lease, dict) else {}
         expires = lease.get("expires_at")
-        if type(expires) is not int or expires > time.time():
+        if type(expires) is not int or expires > begun:
             out[key.rpartition("/")[2]] = lease.get("owner")
     return out
 
@@ -1250,9 +1258,10 @@ def _reserve(cfg, roadmap, clone: Path, login: str, areas: list[str], resuming: 
 
 
 def _held(claim) -> bool:
-    """Whether `claim` still holds what it took, with a full term from now. A claim that has lost its
-    lease holds nothing, and renewing nothing succeeds."""
-    return claim is None or (bool(claim.held) and claim.renew())
+    """Whether `claim` has held what it took without a break, renewing it for a full term from now. Its
+    owner can still renew a lease that ran out, but another worker may have counted the account's audits
+    without it meanwhile and taken the last one."""
+    return claim is None or (bool(claim.held) and claim.kept())
 
 
 @contextlib.contextmanager
@@ -1294,8 +1303,9 @@ def _publish(cfg, roadmap, clone: Path, saved: dict, login: str, claim) -> str:
     run; `claim`'s audit slot is kept as long. The branch is checked out and the caller holds `claim`."""
     kept = _pending_dir(cfg) / f"{_BRANCH.fullmatch(saved['branch']).group(2)}.json"
     _write_json(kept, {**saved, "owner": claim.owner})
-    claim.park()
     try:
+        if not claim.park():
+            raise Contended("this round's audit slot lapsed")
         url = roadmap.publish(clone, saved["branch"], saved["title"], saved["body"], login)
     except Contended:
         kept.unlink(missing_ok=True)
@@ -1358,6 +1368,9 @@ def resume(w, roadmap, clone: Path, login: str, now: float) -> bool:
         try:
             if _git(clone, "checkout", "-q", "-f", saved["branch"]).returncode:
                 raise Die(f"audit: checking out {saved['branch']} failed")
+            if not _held(claim):
+                log(f"audit: the unpublished assessment of {area} waits: its lease or its audit slot lapsed")
+                continue
             url = _publish(w.cfg, roadmap, clone, saved, login, claim)
             log(f"audit: {saved['title']}: published from an earlier round → {url}")
             return True
