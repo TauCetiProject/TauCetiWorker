@@ -296,7 +296,7 @@ def _codex_model_rejected(status: int | None, message: str | None, code: str | N
 
 
 def _codex_model_unavailable(returncode: int, transcript: str) -> bool:
-    """Only a structured client rejection naming model access confirms an entitlement miss."""
+    """Only a client rejection that Codex reports for the model itself confirms an entitlement miss."""
     return returncode != 0 and _codex_model_rejected(*_codex_error_details(transcript))
 
 
@@ -442,6 +442,19 @@ def _record_codex_model_access(cfg: Config, fp: str, profile: AuthoringProfile, 
     )
 
 
+def _refused_login(run: dict, current: str | None, cache_path: Path, *, fallback: bool) -> str | None:
+    """The login to charge a round's model refusal to, or None when that is in doubt."""
+    # The refusal belongs to the login the agent launched with. A login changed since then, by the
+    # operator or by a token renewal, leaves that in doubt, so the refusal is dropped.
+    fp = run.get("account")
+    if fp is None or fp != current:
+        return None
+    # A fallback's selection is in the cache; a login that entry is not for has not refused the models above.
+    if fallback and (_read_json_file(cache_path) or {}).get("fp") != fp:
+        return None
+    return fp
+
+
 def note_codex_round_rejection(
     cfg: Config, profile: AuthoringProfile, selected: AuthoringProfile, run: dict | None
 ) -> None:
@@ -466,7 +479,9 @@ def note_codex_round_rejection(
         warn_red(f"codex: the authoring round rejected the fallback model {selected.model} ({detail})")
         return
     next_model = chain[idx + 1]
-    fp = Quota(cfg).codex_account_fingerprint()
+    fp = _refused_login(
+        run, Quota(cfg).codex_account_fingerprint(), cfg.quota_cache / "codex-model-access.json", fallback=idx > 0
+    )
     if fp is not None:
         _record_codex_model_access(cfg, fp, profile, next_model)
     warn_red(
@@ -475,7 +490,7 @@ def note_codex_round_rejection(
         + (
             f"Later rounds use {next_model} until the cached result expires."
             if fp is not None
-            else "No Codex account fingerprint, so the miss is not cached."
+            else "The login it ran under is unknown or has changed, so the miss is not cached."
         )
     )
 
@@ -582,14 +597,9 @@ def note_claude_round_rejection(
         warn_red(f"claude: the authoring round rejected the fallback model {selected.model} ({detail})")
         return
     next_model = chain[idx + 1]
-    # The refusal belongs to the login the agent launched with. A login changed since then, by the
-    # operator or by a token renewal, leaves that in doubt, so the refusal is dropped.
-    fp = run.get("account")
-    if fp is not None and fp != Quota(cfg).claude_account_fingerprint():
-        fp = None
-    # A fallback was selected from the cache; a login that entry is not for has not refused the models above.
-    if idx > 0 and (_read_json_file(cfg.quota_cache / "claude-model-access.json") or {}).get("fp") != fp:
-        fp = None
+    fp = _refused_login(
+        run, Quota(cfg).claude_account_fingerprint(), cfg.quota_cache / "claude-model-access.json", fallback=idx > 0
+    )
     if fp is not None:
         _record_claude_model_access(cfg, fp, profile, next_model)
     warn_red(
@@ -2034,12 +2044,15 @@ def run_agent_proc(
         check_launch_admission()
         from .shared_mathlib import lease_fds
 
-        if provider == "claude" and quota_cfg is not None:
+        if provider in {"claude", "codex"} and quota_cfg is not None:
             # Last, so that little time is left for the login to change before the agent reads it.
             from .quota import Quota
 
             with contextlib.suppress(Exception):  # evidence for the fallback, never a launch dependency
-                authoring_account = Quota(quota_cfg).claude_account_fingerprint()
+                quota = Quota(quota_cfg)
+                authoring_account = (
+                    quota.claude_account_fingerprint() if provider == "claude" else quota.codex_account_fingerprint()
+                )
         stack = contextlib.ExitStack()
         try:
             proc = stack.enter_context(
@@ -2150,7 +2163,7 @@ def run_agent_proc(
         global _LAST_AGENT_RUN
         _LAST_AGENT_RUN = {
             "provider": provider,
-            "account": authoring_account,  # Claude only: the login at launch (claude_account_fingerprint)
+            "account": authoring_account,  # Claude and Codex: the fingerprint of the login at launch
             "rc": rc,
             "saw_work": renderer.saw_work,
             "terminal_failure": renderer.terminal_failure_text,

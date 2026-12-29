@@ -302,16 +302,36 @@ check(
 )
 
 
-def round_outcome(transcript, *, rc=1, account=True, selected_model=SOL):
-    """Feed a round transcript through the renderer, note it, then resolve the next round's model."""
+def codex_login(cfg, account):
+    (cfg.home / ".codex" / "auth.json").write_text(
+        json.dumps({"tokens": {"account_id": account, "access_token": f"secret-{account}"}})
+    )
+
+
+def round_outcome(
+    transcript, *, rc=1, account=True, selected_model=SOL, switch_before_launch=None, switch_to=None, launch_known=True
+):
+    """Feed a round transcript through the renderer, note it, then resolve the next round's model.
+
+    The login can change after the model is chosen (``switch_before_launch``) or while the agent runs
+    (``switch_to``)."""
     renderer = tc.agents.AgentTranscriptRenderer("codex")
     for line in transcript.splitlines():
         renderer.render_line(line + "\n")
     with tempfile.TemporaryDirectory() as td:
         cfg = make_cfg(Path(td), account=account)
         profile = make_profile()
+        fingerprint = tc.quota.Quota(cfg).codex_account_fingerprint
+        if selected_model != SOL:  # a fallback was selected, and cached, for this login
+            tc.agents._record_codex_model_access(cfg, fingerprint(), profile, selected_model)
+        if switch_before_launch:
+            codex_login(cfg, switch_before_launch)
+        launched_as = fingerprint() if launch_known else None
+        if switch_to:
+            codex_login(cfg, switch_to)
         tc.agents._LAST_AGENT_RUN = {
             "provider": "codex",
+            "account": launched_as,
             "rc": rc,
             "saw_work": renderer.saw_work,
             "terminal_failure": renderer.terminal_failure_text,
@@ -393,9 +413,48 @@ for name, outcome in (
     check(f"{name} is not cached as a miss", outcome[:3], (SOL, 1, False))
 
 check(
-    "a rejected fallback is reported, not cached", round_outcome(METADATA_MISS, selected_model=LUNA)[:3], (SOL, 1, True)
+    "a rejected last fallback is reported and stays selected",
+    round_outcome(METADATA_MISS, selected_model=LUNA)[:3],
+    (LUNA, 0, True),
 )
 check("no account fingerprint: reported, not cached", round_outcome(METADATA_MISS, account=False)[2], True)
+check(
+    "a refusal is not charged to a login switched to during the round",
+    round_outcome(METADATA_MISS, switch_to="acct-other")[:3],
+    (SOL, 1, True),
+)
+check(
+    "a refusal of a fallback selected for the previous login does not move the new one down",
+    round_outcome(METADATA_MISS, selected_model=SOL_FALLBACK, switch_before_launch="acct-other")[:3],
+    (SOL, 1, True),
+)
+check(
+    "a launch whose login could not be read records nothing",
+    round_outcome(METADATA_MISS, launch_known=False)[:3],
+    (SOL, 1, True),
+)
+
+
+def launched_login(switch_to):
+    """The login run_agent_proc records for a real process that changes the login while it runs."""
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg(Path(td))
+        codex_login(cfg, "acct-a")
+        fingerprint = tc.quota.Quota(cfg).codex_account_fingerprint
+        before, auth = fingerprint(), cfg.home / ".codex" / "auth.json"
+        changed = json.dumps({"tokens": {"account_id": switch_to, "access_token": "secret-new"}})
+        tc.agents.run_agent_proc(
+            [sys.executable, "-c", f"from pathlib import Path; Path({str(auth)!r}).write_text({changed!r}); exit(1)"],
+            env=dict(os.environ),
+            logdir=Path(td) / "logs",
+            label="agent-codex",
+            provider="codex",
+            quota_cfg=cfg,
+        )
+        return tc.agents.take_last_agent_run()["account"] == before, fingerprint() == before
+
+
+check("a Codex run records the login it was launched with", launched_login("acct-b"), (True, False))
 
 
 def consecutive_dispatches(*, decline_first):
@@ -416,6 +475,7 @@ def consecutive_dispatches(*, decline_first):
         def rejected_round(*args):
             tc.agents._LAST_AGENT_RUN = {
                 "provider": "codex",
+                "account": tc.quota.Quota(cfg).codex_account_fingerprint(),
                 "rc": 1,
                 "saw_work": renderer.saw_work,
                 "terminal_failure": renderer.terminal_failure_text,
