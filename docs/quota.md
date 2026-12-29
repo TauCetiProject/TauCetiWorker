@@ -120,6 +120,24 @@ check cadence in `quota_local_check_seconds` and that recheck deadline in
 `quota_refresh_at`. Local checks do not write status or log a heartbeat on every
 tick. GitHub quota waits and no-progress backoff retain their separate schedules.
 
+## A login refreshed while a round is running
+
+An isolated worker's agent holds a copy of the access token without the refresh token. When your
+own `claude` refreshes the login, about every eight hours, the old token is revoked and a running
+agent's next request fails with HTTP 401 (`OAuth token revoked`). The worker then copies the new
+token into its home and resumes the same Claude session in the same checkout, so the round keeps
+its context and its uncommitted edits. The log says `its login was replaced mid-round; resuming
+session ...`.
+
+It resumes only when the credential file holds a token the round has not used yet, waiting up to 30
+seconds for one, and at most three times a round. If the login itself is bad, the round fails with
+the 401 as before. This covers host rounds that read the credential file. It does not cover Bubble
+rounds, whose agent works on a copy inside its container, macOS, where the login is in the Keychain,
+or an agent using `CLAUDE_CODE_OAUTH_TOKEN` or API billing.
+
+On an unattended host, a setup-token avoids the interruption altogether; see
+[Agents on a setup-token](#agents-on-a-setup-token-a-separate-usage-login).
+
 ## Keeping the Claude token alive: `--auto-refresh`
 
 By default the worker never rotates a refresh token. When the Claude access token
