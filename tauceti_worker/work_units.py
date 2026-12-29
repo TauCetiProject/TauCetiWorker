@@ -1715,7 +1715,6 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
     reading normally looks equivalent and is not: the cache directory is shared with `status` and the
     dashboard, either of which can republish an entitled record in the gap, and the read would come
     back `assumed` from a fetch that happened before whatever prompted this re-check."""
-    observed = time.time()
     if stage == "rebase":
         if getattr(c, "foreign_repair_base", ""):
             from .repair_route import authorize, reselect_before_launch
@@ -1845,7 +1844,7 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
         # a fixer at the identical finding would just burn the per-head budget.
         pending_contest = False
         board = meta.data
-        if blocking and str(board.get("head_sha") or "") != c.head:
+        if str(board.get("head_sha") or "") != c.head:
             published = getattr(w.rs, "published_at_head", lambda *_a, **_k: meta)(c.pr, c.head, force=True)
             board = published.data if getattr(published, "data", None) else meta.data
         if blocking and str(board.get("head_sha") or "") == c.head:
@@ -1884,16 +1883,23 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
         if str(board.get("head_sha") or "") != c.head:
             published = getattr(w.rs, "published_at_head", lambda *_a, **_k: meta)(c.pr, c.head, force=True)
             board = published.data if getattr(published, "data", None) else meta.data
-        if not contest_is_pending(reply, board, c.head):
+        marker_through = 0
+        if not (
+            isinstance(board, dict)
+            and str(board.get("head_sha") or "") == c.head
+            and isinstance(board.get("replies_through"), int)
+        ):
+            marker_through = getattr(w.rs, "contest_marker_through", lambda *_a, **_k: 0)(c.pr, force=True)
+            if not isinstance(marker_through, int):
+                marker_through = 0
+        if not contest_is_pending(reply, board, c.head, marker_through=marker_through):
             log(f"  review #{c.pr}: this contest was adjudicated since the survey — skipping")
             if w.rs.ledger_clean_head(c.pr) == c.head or getattr(w.rs, "board_reviewed_at", lambda *_: False)(
                 c.pr, c.head, board
             ):
                 # Spare the next surveys the same fresh reads: a survey without the scoreboard
-                # compares the reply with this record's time. Stamp the observation that began
-                # these reads, as the engine path records github_started, so a reply that arrived
-                # while they were in flight is not hidden for the record's TTL.
-                _note_published(w, c.pr, c.head, observed)
+                # compares the reply with this record's time.
+                _note_published(w, c.pr, c.head, time.time())
             return False
         age = w.gh.fresh_claim_age(c.contest_reply_id)
         if age is not None and age < CONTEST_CLAIM_TTL:

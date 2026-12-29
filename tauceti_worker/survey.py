@@ -1437,6 +1437,9 @@ def classify_survey(
             if published_at is None:
                 gaps.add(p.number)
             continue
+        published = _published_board(rs, p.number, p.head_oid, m)
+        if published.provenance == "deferred":
+            continue
         if published_at is None and rs.ledger_clean_head(p.number) != p.head_oid:
             # normal review path: the head moved or the last round errored.
             c = Candidate(
@@ -1459,13 +1462,7 @@ def classify_survey(
         reply = rs.newest_contest_reply(p.number)
         if not reply:
             continue
-        board = m.data
-        if str(board.get("head_sha") or "") != p.head_oid:
-            published = _published_board(rs, p.number, p.head_oid, m)
-            if published.provenance == "deferred":
-                continue
-            if published.data:
-                board = published.data
+        board = published.data or m.data
         contest_open = contest_is_pending(
             reply,
             board,
@@ -1524,10 +1521,8 @@ def classify_survey(
             blocking = rs.ledger_blocking(p.number, p.head_oid)
             per_head = counters.read(f"fix-{p.number}-{p.head_oid[:12]}")
             pending_contest = False
-            board = meta.data
-            if blocking and str(board.get("head_sha") or "") != p.head_oid:
-                published = _published_board(rs, p.number, p.head_oid, meta)
-                board = published.data if published.data else meta.data
+            published = _published_board(rs, p.number, p.head_oid, meta)
+            board = published.data if published.data else meta.data
             if blocking and str(board.get("head_sha") or "") == p.head_oid:
                 reply = rs.newest_contest_reply(p.number)
                 pending_contest = contest_is_pending(reply, board, p.head_oid)
