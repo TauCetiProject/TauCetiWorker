@@ -594,39 +594,62 @@ check(
 )
 
 
-def switch_during_first_probe(account):
-    """Dispatch a round whose login changes from acct-test to acct-other while its first probe succeeds.
+def switch_during_probe(number, *, refused, account):
+    """Dispatch a round whose login changes from acct-test to acct-other during probe ``number``, or after
+    dispatch's own --account check for 0. The first ``refused`` probes refuse their model, later ones succeed.
 
-    Returns the logins that probed, the logins that reached authoring, and whether --account stopped it."""
+    Returns the logins that probed, the logins that reached authoring, the login the cache entry is for,
+    and whether --account stopped the round."""
+    from unittest.mock import patch
+
     probed, authored = [], []
 
     def login():
         return tc.quota.Quota(cfg).codex_account().account_id
 
+    def switch(*args, **kwargs):
+        if len(probed) == number:
+            codex_login(cfg, "acct-other")
+        return True
+
     def probe(argv, **kwargs):
         probed.append(login())
-        codex_login(cfg, "acct-other")
-        return OK
+        switch()
+        model = argv[argv.index("--model") + 1]
+        return SimpleNamespace(returncode=1, stdout=live_rejection(model), stderr="") if len(probed) <= refused else OK
 
     with dispatching(lambda cfg: authored.append(login()), run_process=probe, account=account) as (cfg, dispatch):
-        try:
-            dispatch("roadmap", "any")
-            stopped = False
-        except tc.config.Die as error:
-            stopped = "--account acct-test, but" in str(error)
-    return probed, authored, stopped
+        stopped = False
+        with patch.object(tc.work_units, "_still_actionable", side_effect=switch):
+            try:
+                dispatch("roadmap", "any")
+            except tc.config.Die as error:
+                stopped = "--account acct-test, but" in str(error)
+        cached = (tc.quota._read_json_file(cfg.quota_cache / "codex-model-access.json") or {}).get("fp")
+        if cached == tc.quota.Quota(cfg).codex_account_fingerprint():
+            cached = login()
+    return probed, authored, cached, stopped
 
 
-check(
-    "--account stops a round whose login changes during a successful probe",
-    switch_during_first_probe("acct-test"),
-    (["acct-test"], [], True),
-)
-check(
-    "without --account the new login is probed and authors",
-    switch_during_first_probe(None),
-    (["acct-test", "acct-other"], ["acct-other"], False),
-)
+for moment, number, refused, probes_after in (
+    ("before the first probe", 0, 0, 1),
+    ("during a successful probe", 1, 0, 1),
+    ("during a refused probe", 1, 1, 2),
+    ("during the confirmation of a refusal", 2, 2, 2),
+    ("during a successful fallback probe", 3, 2, 1),
+    ("during a refused fallback probe", 3, 3, 2),
+    ("during the last fallback probe", 4, 4, 1),
+):
+    check(
+        f"--account stops a round whose login changes {moment}",
+        switch_during_probe(number, refused=refused, account="acct-test"),
+        (["acct-test"] * number, [], None, True),
+    )
+    check(
+        f"without --account a login that changes {moment} is probed and authors",
+        switch_during_probe(number, refused=refused, account=None),
+        (["acct-test"] * number + ["acct-other"] * probes_after, ["acct-other"], "acct-other", False),
+    )
 
 print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} mismatch(es)")
 sys.exit(1 if fails else 0)
