@@ -2198,7 +2198,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     if needs_codex_probe:
         # Resolve Sol/Luna before the banner and before opening the authoring checkout. The probe is
         # checkout-independent and the selected profile is then consumed exactly once by either backend.
-        opts.authoring_profile = resolve_codex_model_access(w.cfg, profile)
+        opts.authoring_profile = resolve_codex_model_access(w.cfg, profile, account=getattr(opts, "account", None))
         opts.codex_default_profile = profile
     if profile and profile.provider == "claude" and profile.fallback_models:
         opts.authoring_profile = resolve_claude_model_access(w.cfg, profile)

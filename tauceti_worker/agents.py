@@ -385,12 +385,15 @@ def codex_default_unavailable(model: str) -> str:
     )
 
 
-def resolve_codex_model_access(cfg: Config, profile: AuthoringProfile) -> AuthoringProfile:
+def resolve_codex_model_access(
+    cfg: Config, profile: AuthoringProfile, *, account: str | None = None
+) -> AuthoringProfile:
     """Resolve a default Codex profile along its fallback chain before the real task runs.
 
     Explicit model pins have no fallback and bypass this probe. A confirmed result is cached per worker
     and account; failures that might be transient are never cached and never cause a downgrade.
-    Raises NoProgress when the login changes during each of three rounds of probes.
+    Raises NoProgress when the login changes during each of three rounds of probes, and Die when it changes
+    to one that is not the ``account`` requested with --account.
     """
     fallbacks = profile.fallback_models
     if profile.provider != "codex" or not fallbacks:
@@ -426,6 +429,9 @@ def resolve_codex_model_access(cfg: Config, profile: AuthoringProfile) -> Author
             if fp == probed_fp:
                 break
             log("codex: the login changed during the model-access probes")
+            # Check --account again before the next probe can spend under the new login.
+            if account and (problem := Quota(cfg).codex_account_problem(account)):
+                raise Die(f"codex model-access probe: {problem}")
         else:
             raise NoProgress("the Codex login kept changing during the model-access probes; not launching authoring")
 
