@@ -82,7 +82,7 @@ def main():
         head = git(repo, "rev-parse", "HEAD").stdout.strip()
 
         candidate = tc.Candidate(1, head)
-        cfg = types.SimpleNamespace(checkout=repo)
+        cfg = types.SimpleNamespace(checkout=repo, home=repo.parent / "home", quota_cache=repo.parent / "quota")
         check(
             "an unchanged candidate can yield to other work",
             tc.work_units._candidate_checkout_unchanged(cfg, candidate),

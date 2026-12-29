@@ -301,8 +301,9 @@ class Claims:
         self._stopped = threading.Event()
         self.collisions = 0
         self.lease_started: float | None = None
+        self.strict_owner = ""
 
-    def begin_branch_work(self, pr: int, head: str, refname: str, owner: str, repo: str) -> bool:
+    def begin_branch_work(self, pr: int, head: str, refname: str, owner: str, repo: str, *, strict=False) -> bool:
         """Take the branch claim and set the push-arbiter env. Returns False if claimed elsewhere
         (caller skips this PR — dedup). A claim error raises GitHubUnavailable before any agent starts:
         the branch CAS would still stop a clobber, but not two paid agent runs on one PR, and an
@@ -326,8 +327,19 @@ class Claims:
         key = f"branch/{pr}"
         claim_repo = claims_repo()
         claim_env = {**os.environ, "CLAIM_REPO": claim_repo}
+        # Two hosts can have the same configured worker id. Give this attempt its own lease.
+        self.strict_owner = "import-" + os.urandom(16).hex() if strict else ""
+        if self.strict_owner:
+            claim_env["TAUCETI_WORKER_ID"] = self.strict_owner
         self.lease_started = time.time()  # claim.sh dates the lease's expiry from no earlier than this
-        rc = subprocess.run([CLAIM_SH, "acquire", key, str(CLAIM_TTL_S)], capture_output=True, env=claim_env).returncode
+        try:
+            rc = subprocess.run(
+                [CLAIM_SH, "acquire", key, str(CLAIM_TTL_S)], capture_output=True, env=claim_env
+            ).returncode
+        except OSError:
+            if not strict:
+                raise
+            rc = 2  # A missing helper must not consume a repair attempt.
         if rc == 0:
             claim_outage.reached(self.cfg.state)
         if rc == 1:
@@ -337,6 +349,9 @@ class Claims:
         if rc != 0:
             os.environ.pop("TAUCETI_CLAIM_KEY", None)
             os.environ.pop("TAUCETI_CLAIM_REPO", None)
+            if strict:
+                log(f"branch #{pr}: no confirmed import repair lease — skipping")
+                return False
             retry_at = claim_outage.defer_or_proceed(self.cfg.state, key, f"branch #{pr}", claim_repo)
             if retry_at is not None:
                 raise GitHubUnavailable(f"branch #{pr}: claim namespace {claim_repo} unavailable", retry_at=retry_at)
@@ -354,6 +369,16 @@ class Claims:
         self.ctx.add_cleanup(self.release)
         self.start_heartbeat(key, claim_repo)
         return True
+
+    def holds_import_lease(self, pr: int) -> bool:
+        if not self.strict_owner or not self.held or self.held[0] != f"branch/{pr}" or self.lost.is_set():
+            return False
+        key, repo = self.held
+        env = {**os.environ, "CLAIM_REPO": repo, "TAUCETI_WORKER_ID": self.strict_owner}
+        try:
+            return subprocess.run([CLAIM_SH, "holds", key], capture_output=True, timeout=30, env=env).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
 
     def begin_target_work(self, area: str, slug: str) -> int:
         """Take the authoring claim `author/<area>/<slug>` before the agent launches, so workers that
@@ -392,6 +417,8 @@ class Claims:
                 "CLAIM_LEASE_STARTED": repr(self.lease_started or time.time()),
             }
         )
+        if self.strict_owner and key.startswith("branch/"):
+            env["TAUCETI_WORKER_ID"] = self.strict_owner
         self._hb = subprocess.Popen(cmd, pass_fds=[rfd], env=env)
         os.close(rfd)  # parent keeps only the write end; its closure (or death) is the EOF signal
         self._hb_wfd = wfd
@@ -431,9 +458,16 @@ class Claims:
     def release(self) -> None:
         if self.held:
             key, claim_repo = self.held
-            subprocess.run(
-                [CLAIM_SH, "release", key], capture_output=True, env={**os.environ, "CLAIM_REPO": claim_repo}
-            )
+            env = {**os.environ, "CLAIM_REPO": claim_repo}
+            if self.strict_owner and key.startswith("branch/"):
+                env["TAUCETI_WORKER_ID"] = self.strict_owner
+            try:
+                subprocess.run([CLAIM_SH, "release", key], capture_output=True, env=env)
+            except OSError:
+                if not self.strict_owner or not key.startswith("branch/"):
+                    raise
+                log(f"claim {key}: release helper unavailable; leaving lease to expire")
+            self.strict_owner = ""
             self.held = None
             os.environ.pop("TAUCETI_CLAIM_KEY", None)
             os.environ.pop("TAUCETI_CLAIM_REPO", None)

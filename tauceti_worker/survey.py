@@ -666,6 +666,8 @@ class Candidate:
     rebase_budget_key: str = ""  # immutable budget chosen by this survey, including its verified progress epoch
     budget_unread: bool = False  # attempts set to the cap only because the stored count could not be read
     foreign_repair_base: str = ""  # explicit one-PR operator scope; never adds the fork to other stages
+    import_repair: bool = False  # keep ordinary CI on every publication from the import-only route
+    live_conflict: bool = False  # set only by dispatch's fresh check of the selected head
     bump_integration_failure: bool = False
     bump_pending: bool = False  # an automatic bump taken before its build finished
     automatic_bump: bool = False  # the review bot's own bump PR, whose red head has unlimited rounds
@@ -1252,6 +1254,11 @@ def _umbrella_reader(read_survey, umbrella):
     return read
 
 
+def _report_progress(progress, stage: str) -> None:
+    if progress is not None:
+        progress(stage)
+
+
 def survey(
     cfg: Config,
     gh: GitHub,
@@ -1265,6 +1272,7 @@ def survey(
     count_all_roadmaps=False,
     cached_only=False,
     umbrella=None,
+    progress=None,
 ) -> Survey:
     """Classify relevant open PRs per enabled work-kind, without writes or model work.
 
@@ -1306,6 +1314,7 @@ def survey(
     if seed := getattr(rs, "seed_survey", None):
         seed()
     try:
+        _report_progress(progress, "surveying open PRs")
         from .github_state import read_survey
 
         if sv.umbrella is not None:
@@ -1384,6 +1393,7 @@ def survey(
         compact=compact,
         cached_only=cached_only,
         allow_queue_owned=bool(numbers),
+        progress=progress,
     )
     if deep:
         from .github_transport import event
@@ -1418,6 +1428,7 @@ def classify_survey(
     supports_external_repair=True,
     pending=None,
     allow_queue_owned=False,
+    progress=None,
 ):
     """One scheduling policy over normalized inventory and source capabilities.
 
@@ -1510,18 +1521,25 @@ def classify_survey(
             and p.mergeable != "CONFLICTING"
             and "needs-rebase" in labels
             and not facts.get(p.number, {}).get("issue_complete")
+            and not isinstance(gh, GitHub)
         ):
             gaps.add(p.number)
             continue
-        handoff = foreign or (
-            p.mergeable != "CONFLICTING"
-            and "needs-rebase" in labels
-            and (
-                p.head_oid in rs._survey_facts[p.number]["rebase_heads"]
-                if getattr(rs, "_survey_facts", {}).get(p.number, {}).get("issue_complete")
-                else gh.rebase_requested(p.number, p.head_oid)
-            )
-        )
+        handoff = foreign
+        pending_handoff = False
+        if not foreign and p.mergeable != "CONFLICTING" and "needs-rebase" in labels:
+            compact = getattr(rs, "_survey_facts", {}).get(p.number, {})
+            handoff = compact.get("issue_complete") and p.head_oid in compact["rebase_heads"]
+            # Old compact records deliberately omit import-specific requests. A negative
+            # generic match cannot rule them out. Planning-only passes may not go online.
+            if not handoff and (not compact.get("issue_complete") or isinstance(gh, GitHub)):
+                if cached_only:
+                    gaps.add(p.number)
+                    # The cache is a scheduling hint only. Dispatch requires a fresh
+                    # exact-head request (or an independently verified Git conflict).
+                    pending_handoff = handoff = True
+                else:
+                    handoff = gh.rebase_requested(p.number, p.head_oid)
         # Healthy tended PRs must be observed too: they replenish the budget
         # before a later main change makes them conflicting again. Test doubles
         # without persistent state retain the legacy counter interface.
@@ -1548,7 +1566,11 @@ def classify_survey(
         if p.mergeable != "CONFLICTING":
             if not handoff:
                 continue
-            reason = "authenticated request for integration repair"
+            reason = (
+                "check integration repair request"
+                if pending_handoff
+                else "authenticated request for integration repair"
+            )
         c = Candidate(p.number, p.head_oid, reason)
         if foreign:
             c.foreign_repair_base = integration
@@ -1613,6 +1635,8 @@ def classify_survey(
         else:
             sv.reviewable.actionable.append(c)
 
+    if deep and enabled & {"review", "fix"}:
+        _report_progress(progress, "checking review state")
     scope = peer_claims.scope_of(gh)
     for p in nondraft if "review" in enabled else []:
         if {label.lower() for label in p.labels} & {"hold", "wip", "human", "on-hold"}:
@@ -1926,14 +1950,19 @@ def classify_survey(
         if not any(u.get("overlap") for u in project.raw.get("upstreams", [])):
             enabled -= {"overlap-scan", "overlap-fix"}
     if deep and "progress" in enabled:
+        _report_progress(progress, "checking roadmap progress")
         due, reason = progress_due(cfg, counters)
         c = Candidate(0, "", reason or "progress report")
         (sv.progress.actionable if due else sv.progress.suppressed).append(c)
 
     if deep and enabled & {"overlap-scan", "overlap-fix"}:
+        _report_progress(progress, "checking overlaps")
         from .overlaps import survey_overlaps
 
-        survey_overlaps(cfg, gh, sv)
+        if progress is not None:
+            survey_overlaps(cfg, gh, sv, progress=progress)
+        else:
+            survey_overlaps(cfg, gh, sv)
     sv.discovery_gaps = len(gaps)
     sv.discovery_gap_prs = sorted(gaps)
     mark_priority_reviews(sv)

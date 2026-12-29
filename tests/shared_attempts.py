@@ -824,6 +824,26 @@ class SharedAttemptsTests(unittest.TestCase):
             )
         self.assertEqual([counters.read(key) for key in keys], [1, 0])
 
+        # So does an import repair request this worker cannot verify.
+        request = f"<!--tauceti-import-repair:v1 {HEAD}-->"
+        pr.labels = ["needs-rebase"]
+        self.assertTrue(counters.charge({"rebase-pr-7": None}))
+        worker.gh = SimpleNamespace(rebase_request_body=lambda *_args: request)
+        with self.unreadable("rebase-pr-7"):
+            self.assertIsNone(
+                work_units._do_fixlike(
+                    worker,
+                    sv,
+                    candidate,
+                    None,
+                    False,
+                    prompt_file="rebase.md",
+                    label="rebase",
+                    charged=("rebase-pr-7",),
+                )
+            )
+        self.assertEqual(counters.read("rebase-pr-7"), 1)
+
         # A GitHub pause is still raised as one.
         def interrupted(*_args):
             self.assertTrue(counters.charge(dict.fromkeys(keys)))

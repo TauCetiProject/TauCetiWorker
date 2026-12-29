@@ -6387,6 +6387,9 @@ class BlockingLabelAfterApproval(ControllerCase):
         build = chain.build
 
         def label_then_build(*args, **kwargs):
+            status = self.controller.status()
+            self.assertEqual(status["waiting"]["count"], 0)
+            self.assertIn(101, status["pending_input_numbers"])
             self.label_event(101, "labeled", "hold", ["hold"])
             return build(*args, **kwargs)
 
@@ -7576,6 +7579,7 @@ class StatusShape(ControllerCase):
                 "settings",
                 "publication_enabled",
                 "inference_hold",
+                "pending_input_numbers",
                 "waiting",
                 "open_batch",
                 "open_batches",
@@ -7602,6 +7606,7 @@ class StatusShape(ControllerCase):
         )
         self.assertIsNone(status["head"])
         self.assertIsNone(status["external_head"])
+        self.assertEqual(status["pending_input_numbers"], [])
         self.assertEqual(
             status["emergency"], {"enabled": False, "evict": False, "batch": None, "queued": [], "cancel_intents": []}
         )

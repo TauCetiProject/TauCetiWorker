@@ -37,8 +37,11 @@ from .constants import (
     AGY_AUTHORING_FALLBACK_MODELS,
     AGY_CMD,
     AUTHORING_DEFAULTS,
+    CLAUDE_AUTHORING_FALLBACK_MODELS,
     CLAUDE_CMD,
-    CODEX_AUTHORING_FALLBACK_MODEL,
+    CLAUDE_MODEL_ACCESS_TTL,
+    CODEX_AUTHORING_FALLBACK_MODELS,
+    CODEX_DEFAULT_MODEL_MIN_CLI,
     CODEX_MODEL_ACCESS_TTL,
     EX_CLAIM_COLLISION,
     GROK_CMD,
@@ -68,7 +71,7 @@ from .quota import (
     mirror_creds,
 )
 from .review_diagnostics import failure_summary
-from .runtime_status import report_failure
+from .runtime_status import report_failure, report_runtime
 from .transcript import AgentTranscriptRenderer
 from .usage import UsageError, kiro_data_dir, kiro_process_env, snapshot_kiro_auth_db
 
@@ -188,16 +191,18 @@ def resolve_authoring_profile(
     if effort and not re.fullmatch(r"[A-Za-z0-9._-]+", effort):
         raise Die(f"authoring effort for {provider} contains unsupported characters: {effort!r}")
     fallback_models: tuple[str, ...] = ()
-    if provider in ("codex", "agy"):
+    if provider in ("codex", "claude", "agy"):
         if resolved_fallbacks:
             # Internal loop-child handoff: the parent already resolved whether its model was a default
             # (eligible for fallback) or an operator pin. Without this provenance, pinning the resolved
             # model into the child would accidentally turn the default into an explicit override.
             fallback_models = resolved_fallbacks
         elif model_source == "repository default" and model == AUTHORING_DEFAULTS[provider][0]:
-            fallback_models = (
-                (CODEX_AUTHORING_FALLBACK_MODEL,) if provider == "codex" else AGY_AUTHORING_FALLBACK_MODELS
-            )
+            fallback_models = {
+                "codex": CODEX_AUTHORING_FALLBACK_MODELS,
+                "claude": CLAUDE_AUTHORING_FALLBACK_MODELS,
+                "agy": AGY_AUTHORING_FALLBACK_MODELS,
+            }[provider]
     return AuthoringProfile(provider, model, effort, model_source, effort_source, fallback_models)
 
 
@@ -208,12 +213,21 @@ def _authoring_profile(value: AuthoringProfile | str) -> AuthoringProfile:
 _CODEX_MODEL_ERROR_STATUSES = {400, 403, 404}
 _CODEX_MODEL_ERROR_MESSAGE = re.compile(
     r"not supported when using codex"
+    r"|model requires a newer version of codex"  # reported in openai/codex#60686
     r"|does not exist or you do not have access"
-    r"|(?:no|do not have) access to (?:this )?model"
+    r"|(?:no|(?:do|does) not have) access to (?:this )?model"
     r"|model[_ ]not[_ ]found|model metadata for .*? not found"
     r"|unsupported model|invalid model|unknown model"
     r"|model .*?not entitled|not entitled to (?:this |use )?model",
     re.I,
+)
+# Since 0.165.0 Codex reports a `model_not_found` rejection as the provider's bare message, without the
+# status and code. Match those sentences whole, so other plain-text failures stay unclassified.
+_CODEX_PLAIN_MODEL_ERROR = re.compile(
+    r"The ['`][^'`]+['`] model is not supported when using Codex with a ChatGPT account\.?"
+    r"|The ['`][^'`]+['`] model requires a newer version of Codex\."
+    r" Please upgrade to the latest app or CLI and try again\.?"
+    r"|The (?:requested )?model ['`][^'`]+['`] does not exist(?: or you do not have access to it)?\.?"
 )
 _CODEX_MODEL_ACCESS_PROMPT = "Reply with exactly OK. Do not use tools."
 
@@ -250,6 +264,8 @@ def _codex_payload_details(payload) -> tuple[int | None, str | None, str | None]
     """Decode one Codex error payload into its HTTP status, message and error code."""
     if not isinstance(payload, str):
         return None
+    if _CODEX_PLAIN_MODEL_ERROR.fullmatch(payload.strip()):
+        return None, payload.strip(), "model_not_found"
     try:
         decoded = json.loads(payload)
     except (TypeError, ValueError):
@@ -271,6 +287,8 @@ def _codex_payload_details(payload) -> tuple[int | None, str | None, str | None]
 
 
 def _codex_model_rejected(status: int | None, message: str | None, code: str | None) -> bool:
+    if status is None:
+        return isinstance(message, str) and _CODEX_PLAIN_MODEL_ERROR.fullmatch(message) is not None
     return bool(
         status in _CODEX_MODEL_ERROR_STATUSES
         and (code == "model_not_found" or isinstance(message, str) and _CODEX_MODEL_ERROR_MESSAGE.search(message))
@@ -278,7 +296,7 @@ def _codex_model_rejected(status: int | None, message: str | None, code: str | N
 
 
 def _codex_model_unavailable(returncode: int, transcript: str) -> bool:
-    """Only a structured client rejection naming model access confirms an entitlement miss."""
+    """Only a client rejection that Codex reports for the model itself confirms an entitlement miss."""
     return returncode != 0 and _codex_model_rejected(*_codex_error_details(transcript))
 
 
@@ -344,16 +362,40 @@ def _codex_probe_failure(model: str, result: subprocess.CompletedProcess[str]) -
     )
 
 
+def codex_model_accessible(cfg: Config, model: str) -> bool:
+    """Whether Codex serves `model` to this account and CLI; NoProgress when the probe cannot tell."""
+    # Reconfirm a rejection before reporting it. Both probes are trivial, read-only, and
+    # checkout-independent; the real authoring prompt is still executed exactly once.
+    for _ in range(2):
+        result = _codex_model_probe(cfg, model)
+        if result.returncode == 0:
+            return True
+        if not _codex_model_unavailable(result.returncode, result.stdout or ""):
+            raise _codex_probe_failure(model, result)
+    # Codex's own words can say which cause it is, such as an outdated CLI.
+    log(f"codex: {model} refused: {_codex_error_details(result.stdout or '')[1] or 'model_not_found'}")
+    return False
+
+
+def codex_default_unavailable(model: str) -> str:
+    """The two causes of a rejected default model, which Codex can report alike."""
+    return (
+        f"{model} is unavailable to this subscription or to this Codex CLI "
+        f"(it needs Codex {CODEX_DEFAULT_MODEL_MIN_CLI} or later)"
+    )
+
+
 def resolve_codex_model_access(cfg: Config, profile: AuthoringProfile) -> AuthoringProfile:
-    """Resolve a default Sol profile to Sol or Luna before the real task runs.
+    """Resolve a default Codex profile along its fallback chain before the real task runs.
 
     Explicit model pins have no fallback and bypass this probe. A confirmed result is cached per worker
     and account; failures that might be transient are never cached and never cause a downgrade.
     """
-    fallback = profile.fallback_model
-    if profile.provider != "codex" or not fallback:
+    fallbacks = profile.fallback_models
+    if profile.provider != "codex" or not fallbacks:
         return profile
 
+    chain = (profile.model, *fallbacks)
     fp = Quota(cfg).codex_account_fingerprint()
     cache_path = cfg.quota_cache / "codex-model-access.json"
     cached = _read_json_file(cache_path) or {}
@@ -363,42 +405,30 @@ def resolve_codex_model_access(cfg: Config, profile: AuthoringProfile) -> Author
         and not isinstance(fetched_at, bool)
         and time.time() - fetched_at <= CODEX_MODEL_ACCESS_TTL
     )
+    cached_selected = cached.get("selected_model")
     if (
         fp is not None
         and cached.get("fp") == fp
         and cached.get("primary_model") == profile.model
-        and cached.get("fallback_model") == fallback
+        and cached.get("fallback_models") == list(fallbacks)
         and age_ok
-        and isinstance(cached.get("available"), bool)
+        and isinstance(cached_selected, str)
+        and cached_selected in chain
     ):
-        available = cached["available"]
+        selected_model = cached_selected
     else:
-        first = _codex_model_probe(cfg, profile.model)
-        if first.returncode == 0:
-            available = True
-        elif _codex_model_unavailable(first.returncode, first.stdout or ""):
-            # Reconfirm entitlement before persisting a downgrade. Both probes are trivial, read-only,
-            # and checkout-independent; the real authoring prompt is still executed exactly once.
-            second = _codex_model_probe(cfg, profile.model)
-            if second.returncode == 0:
-                available = True
-            elif _codex_model_unavailable(second.returncode, second.stdout or ""):
-                available = False
-            else:
-                raise _codex_probe_failure(profile.model, second)
-        else:
-            raise _codex_probe_failure(profile.model, first)
+        selected_model = next((model for model in chain[:-1] if codex_model_accessible(cfg, model)), chain[-1])
 
         if fp is not None:
-            _record_codex_model_access(cfg, fp, profile, available)
+            _record_codex_model_access(cfg, fp, profile, selected_model)
 
-    if available:
+    if selected_model == profile.model:
         return replace(profile, fallback_models=())
-    log(f"codex: {profile.model} is unavailable to this subscription; using {fallback}")
-    return replace(profile, model=fallback, model_source="subscription fallback", fallback_models=())
+    log(f"codex: {codex_default_unavailable(profile.model)}; using {selected_model}")
+    return replace(profile, model=selected_model, model_source="subscription fallback", fallback_models=())
 
 
-def _record_codex_model_access(cfg: Config, fp: str, profile: AuthoringProfile, available: bool) -> None:
+def _record_codex_model_access(cfg: Config, fp: str, profile: AuthoringProfile, selected_model: str) -> None:
     cfg.quota_cache.mkdir(parents=True, exist_ok=True)
     _write_json_atomic(
         cfg.quota_cache / "codex-model-access.json",
@@ -406,16 +436,29 @@ def _record_codex_model_access(cfg: Config, fp: str, profile: AuthoringProfile, 
             "fetched_at": int(time.time()),
             "fp": fp,
             "primary_model": profile.model,
-            "fallback_model": profile.fallback_model,
-            "available": available,
+            "fallback_models": list(profile.fallback_models),
+            "selected_model": selected_model,
         },
     )
+
+
+def _refused_login(run: dict, current: str | None, cache_path: Path, *, fallback: bool) -> str | None:
+    """The login to charge a round's model refusal to, or None when that is in doubt."""
+    # The refusal belongs to the login the agent launched with. A login changed since then, by the
+    # operator or by a token renewal, leaves that in doubt, so the refusal is dropped.
+    fp = run.get("account")
+    if fp is None or fp != current:
+        return None
+    # A fallback's selection is in the cache; a login that entry is not for has not refused the models above.
+    if fallback and (_read_json_file(cache_path) or {}).get("fp") != fp:
+        return None
+    return fp
 
 
 def note_codex_round_rejection(
     cfg: Config, profile: AuthoringProfile, selected: AuthoringProfile, run: dict | None
 ) -> None:
-    """Cache a model miss that the authoring round itself hit, so the next round takes the fallback.
+    """Cache a model miss that the authoring round itself hit, so the next round takes the next fallback.
 
     The probe runs the host's `codex`; a Bubble round runs the sandbox image's, which can reject a
     model the host CLI accepts. ``profile`` is the unresolved default, ``selected`` what the round ran,
@@ -427,19 +470,144 @@ def note_codex_round_rejection(
     if not details or not _codex_model_rejected(*details):
         return
     detail = details[1] or details[2] or f"HTTP {details[0]}"
-    if selected.model != profile.model:
+    chain = (profile.model, *profile.fallback_models)
+    try:
+        idx = chain.index(selected.model)
+    except ValueError:
+        idx = len(chain) - 1
+    if idx >= len(chain) - 1:
         warn_red(f"codex: the authoring round rejected the fallback model {selected.model} ({detail})")
         return
-    fp = Quota(cfg).codex_account_fingerprint()
+    next_model = chain[idx + 1]
+    fp = _refused_login(
+        run, Quota(cfg).codex_account_fingerprint(), cfg.quota_cache / "codex-model-access.json", fallback=idx > 0
+    )
     if fp is not None:
-        _record_codex_model_access(cfg, fp, profile, False)
+        _record_codex_model_access(cfg, fp, profile, next_model)
     warn_red(
-        f"codex: the authoring round rejected {profile.model} ({detail}) although the host model-access "
-        f"probe accepted it; the sandbox Codex CLI may be older than the host's. "
+        f"codex: the authoring round rejected {selected.model} ({detail}) although it was the "
+        f"selected model; the sandbox Codex CLI may be older than the host's. "
         + (
-            f"Later rounds use {profile.fallback_model} until the cached result expires."
+            f"Later rounds use {next_model} until the cached result expires."
             if fp is not None
-            else "No Codex account fingerprint, so the miss is not cached."
+            else "The login it ran under is unknown or has changed, so the miss is not cached."
+        )
+    )
+
+
+# Claude Code prints its own wording, not the API's, for a model the account cannot use (404), a plan
+# without the model, and a client older than the model's minimum version (400).
+_CLAUDE_MODEL_ERROR_MESSAGE = re.compile(
+    r"issue with the selected model"
+    r"|not available with the Claude \w+ plan"
+    r"|does not support this model"
+    r"|not_found_error"
+    r"|model:\s*\S+\s*(?:not found|does not exist)"
+    r"|does not exist or you do not have access"
+    r"|(?:no|(?:do|does) not have) access to (?:this )?model"
+    r"|model[_ ]not[_ ]found"
+    r"|unsupported model|invalid model|unknown model"
+    r"|model .*?not (?:available|entitled|supported)|not entitled to (?:this |use )?model",
+    re.I,
+)
+
+
+def _claude_model_rejected(terminal_failure: str | None) -> str | None:
+    """Return a short rejection detail when Claude refused the requested model before doing work."""
+    if not isinstance(terminal_failure, str) or not terminal_failure.strip():
+        return None
+    text = terminal_failure.strip()
+    if _CLAUDE_MODEL_ERROR_MESSAGE.search(text):
+        return text.splitlines()[0][:240]
+    return None
+
+
+def resolve_claude_model_access(cfg: Config, profile: AuthoringProfile) -> AuthoringProfile:
+    """Apply a cached Claude model-access fallback without running a preflight probe.
+
+    Claude Code has no free ephemeral probe, so the default model runs directly until a 0-turn round
+    confirms a model-access rejection and caches the next model in ``profile.fallback_models``.
+    """
+    fallbacks = profile.fallback_models
+    if profile.provider != "claude" or not fallbacks:
+        return profile
+
+    chain = (profile.model, *fallbacks)
+    fp = Quota(cfg).claude_account_fingerprint()
+    cache_path = cfg.quota_cache / "claude-model-access.json"
+    cached = _read_json_file(cache_path) or {}
+    fetched_at = cached.get("fetched_at")
+    age_ok = (
+        isinstance(fetched_at, (int, float))
+        and not isinstance(fetched_at, bool)
+        and time.time() - fetched_at <= CLAUDE_MODEL_ACCESS_TTL
+    )
+    cached_selected = cached.get("selected_model")
+    if (
+        fp is not None
+        and cached.get("fp") == fp
+        and cached.get("primary_model") == profile.model
+        and cached.get("fallback_models") == list(fallbacks)
+        and age_ok
+        and isinstance(cached_selected, str)
+        and cached_selected in chain
+    ):
+        selected_model = cached_selected
+    else:
+        selected_model = profile.model
+
+    if selected_model == profile.model:
+        return replace(profile, fallback_models=())
+    log(f"claude: {profile.model} is unavailable to this subscription; using {selected_model}")
+    return replace(profile, model=selected_model, model_source="subscription fallback", fallback_models=())
+
+
+def _record_claude_model_access(cfg: Config, fp: str, profile: AuthoringProfile, selected_model: str) -> None:
+    cfg.quota_cache.mkdir(parents=True, exist_ok=True)
+    _write_json_atomic(
+        cfg.quota_cache / "claude-model-access.json",
+        {
+            "fetched_at": int(time.time()),
+            "fp": fp,
+            "primary_model": profile.model,
+            "fallback_models": list(profile.fallback_models),
+            "selected_model": selected_model,
+        },
+    )
+
+
+def note_claude_round_rejection(
+    cfg: Config, profile: AuthoringProfile, selected: AuthoringProfile, run: dict | None
+) -> None:
+    """Cache a 0-turn Claude model rejection so the next round steps down ``profile.fallback_models``.
+
+    ``run`` is the round's ``take_last_agent_run()`` record.
+    """
+    if not run or run.get("provider") != "claude" or not run.get("rc") or run.get("saw_work"):
+        return
+    detail = _claude_model_rejected(run.get("terminal_failure"))
+    if not detail:
+        return
+    chain = (profile.model, *profile.fallback_models)
+    try:
+        idx = chain.index(selected.model)
+    except ValueError:
+        idx = len(chain) - 1
+    if idx >= len(chain) - 1:
+        warn_red(f"claude: the authoring round rejected the fallback model {selected.model} ({detail})")
+        return
+    next_model = chain[idx + 1]
+    fp = _refused_login(
+        run, Quota(cfg).claude_account_fingerprint(), cfg.quota_cache / "claude-model-access.json", fallback=idx > 0
+    )
+    if fp is not None:
+        _record_claude_model_access(cfg, fp, profile, next_model)
+    warn_red(
+        f"claude: the authoring round rejected {selected.model} ({detail}). "
+        + (
+            f"Later rounds use {next_model} until the cached result expires."
+            if fp is not None
+            else "The login it ran under is unknown or has changed, so the miss is not cached."
         )
     )
 
@@ -1479,6 +1647,61 @@ def host_agent_argv(
     return argv, env
 
 
+# How long a run whose login was revoked waits for the operator's new token to reach the credential file.
+# The refresh that revokes the old token writes the new one moments later.
+CLAUDE_ROTATION_WAIT = 30
+# Resumes per round. Each one needs a token the round has not used yet, so this only stops a login that
+# keeps changing without ever working.
+CLAUDE_ROTATION_RESUMES = 3
+CLAUDE_ROTATION_MIN_SECONDS = 60  # of the round left, or resuming is not worth it
+
+CLAUDE_ROTATION_PROMPT = (
+    "Your previous turn was cut off because the login this session used was replaced. That is fixed, and "
+    "this is the same session in the same checkout: your files, including uncommitted edits, are as you "
+    "left them. Check `git status` and whether your last command took effect before repeating it. Then "
+    "continue the task from where you stopped; the original instructions still apply."
+)
+
+
+def _claude_file_token(cfg: Config) -> str | None:
+    """The access token in the credential file this worker's Claude agents read."""
+    oauth = (_read_json_file(claude_dir(cfg.home) / ".credentials.json") or {}).get("claudeAiOauth")
+    token = oauth.get("accessToken") if isinstance(oauth, dict) else None
+    return token if isinstance(token, str) and token else None
+
+
+def _claude_login_replaced(rc: int, env: dict, cfg: Config, used: set[str], cancel_event=None) -> str | None:
+    """The session to resume when the agent run that just ended lost its login partway, else None.
+
+    An isolated worker's agent holds an access token without its refresh token. When the operator's own
+    Claude Code refreshes the login, every eight hours or so, the token of a running agent is revoked and
+    its next request fails with HTTP 401 (#1407). The session is intact on disk, so it can go on with the
+    new token. A token this round has not used yet is the evidence that this is what happened: with none,
+    the login itself is bad, and the failure stands as it is."""
+    run = _LAST_AGENT_RUN
+    if rc in (0, 70) or not run or not run["saw_work"]:
+        return None  # 70: the agent's processes may still be running, so nothing may join them
+    if not re.fullmatch(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", run["session"] or ""):
+        return None  # it came from the agent's output and goes on a command line
+    statuses = _API_ERROR_RE.findall(run["terminal_failure"] or "")
+    if not run["terminal_failure_final"] or not statuses or statuses[-1] != "401":
+        return None  # a 401 the agent retried past is not what ended it
+    deadline = env.get("TAUCETI_ROUND_DEADLINE")
+    if deadline and float(deadline) - time.time() < CLAUDE_ROTATION_WAIT + CLAUDE_ROTATION_MIN_SECONDS:
+        return None
+    until = time.monotonic() + CLAUDE_ROTATION_WAIT
+    while cancel_event is None or not cancel_event.is_set():
+        mirror_creds(cfg)
+        token = _claude_file_token(cfg)
+        if token and token not in used:
+            used.add(token)
+            return run["session"]
+        if time.monotonic() >= until:
+            break
+        time.sleep(1)
+    return None
+
+
 def run_agent_host(
     cwd: Path,
     prompt: str,
@@ -1502,7 +1725,7 @@ def run_agent_host(
     (Mathlib, the TauCeti outputs, or a batch tree already built) before the first round, and its
     sandboxed builds use its own artifact pool. The round then runs with no host cache preparation
     and no canonical-store passes. Worker rounds never pass it."""
-    global _LAST_AGENT_FAILURE
+    global _LAST_AGENT_FAILURE, _LAST_AGENT_RUN
     profile = _authoring_profile(profile)
     if (
         cache_note
@@ -1604,20 +1827,68 @@ def run_agent_host(
                     fh.write(prompt)
                 idx = argv.index(prompt) - 1  # the `-p` before the prompt, not one in $TAUCETI_GROK_CMD
                 argv[idx : idx + 2] = ["--prompt-file", str(grok_prompt_file)]
-            rc = run_agent_proc(
-                [*(prefix or []), *argv],
-                env=env,
-                cwd=cwd,
-                logdir=logdir,
-                label=f"agent-{profile.provider}",
-                provider=profile.provider,
-                cancel_event=cancel_event,
-                session_path=session_path,
-                quota_cfg=quota_cfg,
-                stdin_text=stdin_text,
-                # Before launch, after preparation: the baseline is the build state the round inherits.
-                storage=round_storage.start(cwd, env, quota_cfg),
+            # Before launch, after preparation: the baseline is the build state the round inherits. A
+            # resumed run keeps it, so the cap still covers the whole round.
+            storage = round_storage.start(cwd, env, quota_cfg)
+
+            def launch() -> int:
+                return run_agent_proc(
+                    [*(prefix or []), *argv],
+                    env=env,
+                    cwd=cwd,
+                    logdir=logdir,
+                    label=f"agent-{profile.provider}",
+                    provider=profile.provider,
+                    cancel_event=cancel_event,
+                    session_path=session_path,
+                    quota_cfg=quota_cfg,
+                    stdin_text=stdin_text,
+                    storage=storage,
+                )
+
+            # Only for an agent that authenticates with the credential file: not on macOS (the Keychain),
+            # nor with API billing or a token in its environment.
+            rotation = (
+                quota_cfg
+                if profile.provider == "claude"
+                and sys.platform != "darwin"
+                and env.get("TAUCETI_CLAUDE_BILLING") != "api"
+                and not env.get("CLAUDE_CODE_OAUTH_TOKEN")
+                else None
             )
+            used: set[str] = set()
+            if rotation is not None:
+                mirror_creds(rotation)  # preparation takes minutes, long enough for the login to be replaced
+                used.add(_claude_file_token(rotation) or "")
+            rc = launch()
+            for _ in range(CLAUDE_ROTATION_RESUMES if rotation is not None else 0):
+                session = _claude_login_replaced(rc, env, rotation, used, cancel_event)
+                if session is None:
+                    break
+                log(f"agent-claude: its login was replaced mid-round; resuming session {session} with the new one")
+                report_runtime(failure_reason=None, failure_code=None, failure_log=None)
+                argv, fresh = host_agent_argv(CLAUDE_ROTATION_PROMPT, profile)
+                argv += ["--resume", session]
+                stdin_text = None
+                for name in ("BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS"):
+                    env[name] = fresh[name]  # less of the round is left than at the first launch
+                worked = _LAST_AGENT_RUN
+                try:
+                    rc = launch()
+                except AgentLaunchUnavailable as error:
+                    # Callers refund this as an agent that never started, but the round has worked: it
+                    # ends as the run that lost its login did, and stays charged.
+                    _LAST_AGENT_FAILURE, _LAST_AGENT_RUN = None, worked
+                    reason = f"claude agent exited with status {rc}; its session could not be resumed: {error}"
+                    warn_red(reason)
+                    report_failure(reason, code=rc)
+                    break
+                # The round has worked, whatever the resumed run did: a limit or an overload that stops it
+                # at once must not be refunded as an agent that never ran.
+                _LAST_AGENT_FAILURE = None
+                if _LAST_AGENT_RUN is not None:
+                    _LAST_AGENT_RUN["saw_work"] = True
+                    _LAST_AGENT_RUN["session"] = _LAST_AGENT_RUN["session"] or session
         finally:
             if grok_prompt_file is not None:
                 grok_prompt_file.unlink(missing_ok=True)
@@ -1776,7 +2047,7 @@ _LAST_AGENT_RUN: dict | None = None
 
 
 def take_last_agent_run() -> dict | None:
-    """The renderer's record of the last agent subprocess (``provider``, ``rc``, ``saw_work``,
+    """The renderer's record of the last agent subprocess (``provider``, ``account``, ``rc``, ``saw_work``,
     ``terminal_failure``, ``rate_limit_status``, ``usage``, the last lines of its ``tail``, its
     ``final_text`` and, uncut, its ``last_message``, and the ``transcript`` file unless it was streamed),
     or None.
@@ -1854,6 +2125,7 @@ def run_agent_proc(
             else None
         ),
     )
+    authoring_account = None
     tail: deque[str] = deque(maxlen=20)
 
     def write_rendered(destination, rendered: str) -> None:
@@ -1867,6 +2139,7 @@ def run_agent_proc(
         tail.extend(rendered.splitlines())
 
     def run_rendered(destination) -> int:
+        nonlocal authoring_account
         if cancel_event is not None and cancel_event.is_set():
             raise NoProgress("shared lease lost before agent launch")
         from .fleet_capacity import check_launch_admission
@@ -1874,6 +2147,15 @@ def run_agent_proc(
         check_launch_admission()
         from .shared_mathlib import lease_fds
 
+        if provider in {"claude", "codex"} and quota_cfg is not None:
+            # Last, so that little time is left for the login to change before the agent reads it.
+            from .quota import Quota
+
+            with contextlib.suppress(Exception):  # evidence for the fallback, never a launch dependency
+                quota = Quota(quota_cfg)
+                authoring_account = (
+                    quota.claude_account_fingerprint() if provider == "claude" else quota.codex_account_fingerprint()
+                )
         stack = contextlib.ExitStack()
         try:
             proc = stack.enter_context(
@@ -1984,9 +2266,12 @@ def run_agent_proc(
         global _LAST_AGENT_RUN
         _LAST_AGENT_RUN = {
             "provider": provider,
+            "account": authoring_account,  # Claude and Codex: the fingerprint of the login at launch
             "rc": rc,
             "saw_work": renderer.saw_work,
+            "session": renderer.session_id,
             "terminal_failure": renderer.terminal_failure_text,
+            "terminal_failure_final": renderer.terminal_failure_final,
             "rate_limit_status": renderer.rate_limit_status,
             "usage": dict(renderer.usage),
             "tail": list(tail)[-6:],  # the guardian's fixed diagnostic when the executable cannot start
