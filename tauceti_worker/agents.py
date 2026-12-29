@@ -390,6 +390,7 @@ def resolve_codex_model_access(cfg: Config, profile: AuthoringProfile) -> Author
 
     Explicit model pins have no fallback and bypass this probe. A confirmed result is cached per worker
     and account; failures that might be transient are never cached and never cause a downgrade.
+    Raises NoProgress when the login changes during each of three rounds of probes.
     """
     fallbacks = profile.fallback_models
     if profile.provider != "codex" or not fallbacks:
@@ -417,7 +418,16 @@ def resolve_codex_model_access(cfg: Config, profile: AuthoringProfile) -> Author
     ):
         selected_model = cached_selected
     else:
-        selected_model = next((model for model in chain[:-1] if codex_model_accessible(cfg, model)), chain[-1])
+        # If the login changed during the probes, we cannot tell which login each answer is from, so the
+        # answers are dropped and the current login is probed.
+        for _ in range(3):
+            selected_model = next((model for model in chain[:-1] if codex_model_accessible(cfg, model)), chain[-1])
+            probed_fp, fp = fp, Quota(cfg).codex_account_fingerprint()
+            if fp == probed_fp:
+                break
+            log("codex: the login changed during the model-access probes")
+        else:
+            raise NoProgress("the Codex login kept changing during the model-access probes; not launching authoring")
 
         if fp is not None:
             _record_codex_model_access(cfg, fp, profile, selected_model)

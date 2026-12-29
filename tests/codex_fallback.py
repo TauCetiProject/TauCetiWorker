@@ -308,6 +308,69 @@ def codex_login(cfg, account):
     )
 
 
+def login_changes_during_probes(served, switches, *, then=()):
+    """Resolve while the login changes under the probes, then once more for each login in ``then``.
+
+    ``served`` maps an account to the models it has. ``switches`` maps a probe's number to the login
+    that replaces the current one while that probe runs. Returns (model, or None if the resolver
+    paused, and number of probes) for each resolution, then the first resolution's cache entry as
+    (account, model), or None."""
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg(Path(td))
+        fingerprint = tc.quota.Quota(cfg).codex_account_fingerprint
+        accounts = {}
+        for account in reversed(served):  # leaves the first one logged in
+            codex_login(cfg, account)
+            accounts[fingerprint()] = account
+        probes = []
+
+        def fake_run(argv, **kwargs):
+            model = argv[argv.index("--model") + 1]
+            refusal = SimpleNamespace(returncode=1, stdout=live_rejection(model), stderr="")
+            result = OK if model in served[accounts[fingerprint()]] else refusal
+            probes.append(model)
+            if len(probes) in switches:
+                codex_login(cfg, switches[len(probes)])
+            return result
+
+        def resolve():
+            before = len(probes)
+            try:
+                model = tc.resolve_codex_model_access(cfg, make_profile()).model
+            except tc.NoProgress:
+                model = None
+            return model, len(probes) - before
+
+        saved_run, tc.agents.run_process = tc.agents.run_process, fake_run
+        try:
+            outcomes = [resolve()]
+            path = cfg.quota_cache / "codex-model-access.json"
+            entry = json.loads(path.read_text()) if path.exists() else None
+            for account in then:
+                codex_login(cfg, account)
+                outcomes.append(resolve())
+        finally:
+            tc.agents.run_process = saved_run
+        return outcomes, entry and (accounts[entry["fp"]], entry["selected_model"])
+
+
+check(
+    "a new login's refusals are not saved under the login the probes started with",
+    login_changes_during_probes({"a": {SOL_FALLBACK, LUNA}, "b": {LUNA}}, {1: "b"}, then=("a",)),
+    ([(LUNA, 8), (SOL_FALLBACK, 3)], ("b", LUNA)),
+)
+check(
+    "a login that arrives during the probes gets its own model",
+    login_changes_during_probes({"a": {LUNA}, "b": {SOL, SOL_FALLBACK, LUNA}}, {4: "b"}, then=("b",)),
+    ([(SOL, 5), (SOL, 0)], ("b", SOL)),
+)
+check(
+    "a login that keeps changing pauses after three attempts and saves nothing",
+    login_changes_during_probes({"a": {LUNA}, "b": {LUNA}}, {4: "b", 8: "a", 12: "b", 16: "a"}),
+    ([(None, 12)], None),
+)
+
+
 def round_outcome(
     transcript, *, rc=1, account=True, selected_model=SOL, switch_before_launch=None, switch_to=None, launch_known=True
 ):
