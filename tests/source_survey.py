@@ -516,8 +516,10 @@ class SharedIndexSurveys(unittest.TestCase):
         original = self.api.pulls.side_effect
         self.api.pulls.side_effect = lambda *args, **kwargs: [{**row, "mergeable": False} for row in original()]
         steps = []  # (message, per-PR reads made before it)
+        resolved = []
 
-        def resolve(source, *args, **kwargs):
+        def resolve(*args, **kwargs):
+            resolved.append((args, kwargs))
             steps.append(("resolved a PR", len(self.detail)))
             return "MERGEABLE"
 
@@ -531,14 +533,16 @@ class SharedIndexSurveys(unittest.TestCase):
         ):
             [(forge, _, result)] = collect(worker, opts, progress=lambda step: steps.append((step, len(self.detail))))
         self.assertEqual((forge, result.github_failed), ("forgejo", False))
+        self.assertEqual(resolved, [((self.source, self.cfg.state, 1, self.heads[1]), {"shared": True})])
         self.assertTrue(self.detail)
         self.assertEqual(
-            steps[:4],
+            steps,
             [
                 ("surveying Forgejo PRs", 0),
                 ("checking mergeability", 0),
                 ("resolved a PR", 0),
                 ("checking review state", 0),
+                ("checking review state", 1),  # from `classify_survey`, after the per-PR read
             ],
         )
 
