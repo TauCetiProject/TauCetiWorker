@@ -592,8 +592,8 @@ rather than wandering onto other work.
 
 | `--agent` | Model | Billing |
 | --- | --- | --- |
-| `auto` (default) | Codex (`gpt-6.1-sol` → Luna if unavailable, high) preferred; Claude (`claude-opus-5-6` → `claude-sonnet-5-6` → `claude-opus-5-5`, high) fallback | subscription, paced |
-| `codex` | `gpt-6.1-sol`, high effort; Luna fallback if Sol is unavailable | subscription, paced |
+| `auto` (default) | Codex (`gpt-6.2-sol` → `gpt-6.1-sol` → Luna if unavailable, high) preferred; Claude (`claude-opus-5-6` → `claude-sonnet-5-6` → `claude-opus-5-5`, high) fallback | subscription, paced |
+| `codex` | `gpt-6.2-sol`, high effort; `gpt-6.1-sol` → Luna fallback if unavailable | subscription, paced |
 | `claude` | `claude-opus-5-6`, high effort; `claude-sonnet-5-6` → `claude-opus-5-5` fallback if unavailable | subscription, paced |
 | `agy` | `gemini-pro-orchestrator-neon` (Orchestrator Neon; authoring falls back to `gemini-4-neon-high` → `gemini-helium-high` if unavailable; explicit-only) | subscription, paced (`agy -p /usage`) |
 | `kiro` | `gpt-5.6-sol`, high effort by default; exact `claude-opus-5` opt-in | subscription credits, unpaced |
@@ -607,6 +607,10 @@ On the host, workers use the first `claude` on their `PATH`, so check its `claud
 the production hosts' install and update path is in `docs/production-config.md` (H27).
 Only authoring falls back to another model; set `TAUCETI_CLAUDE_MODEL` to override reviews
 independently of the authoring profile, for example on an account without that model.
+
+The default Codex model, `gpt-6.2-sol`, needs Codex 0.166.0 or later. The model is chosen with the
+first `codex` on the host's `PATH`, for Bubble rounds too, so check its `codex --version`: with an
+older client, rounds author on a fallback model.
 
 Set a default with `TAUCETI_AGENT`. Kiro, Grok and the OpenRouter agents are unpaced
 and never run on their own; you have to ask for them by name. Kiro always passes
@@ -624,7 +628,7 @@ TauCeti isolates Kiro's browser-login store so the persisted login cannot take
 precedence over the key.
 
 For an explicit provider, `--author-model` and `--author-effort` override the
-profile for one run. Pinning a Codex model also disables the automatic Luna
+profile for one run. Pinning a Codex model also disables the automatic
 fallback. Every authoring launch prints its effective provider, model, effort,
 and sandbox.
 

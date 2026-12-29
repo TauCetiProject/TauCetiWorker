@@ -2020,6 +2020,37 @@ class _QuotaHome:
     quota_cache: Path
 
 
+@dataclasses.dataclass(frozen=True)
+class _CodexProbeHome(_QuotaHome):
+    """What the Codex model-access probe reads besides: where it runs, and the checkout Codex starts in."""
+
+    state: Path
+    checkout: Path
+
+
+def codex_model_check(cfg: RunnerConfig) -> tuple[bool, str]:
+    """Whether the ``codex`` provider can run its model, for ``--check``, from one tiny request (two when
+    refused). Only a confirmed rejection fails: a subscription that could take no task now is not probed,
+    and an inconclusive probe is reported."""
+    from tauceti_worker.agents import codex_default_unavailable, codex_model_accessible
+
+    eligible, reason = subscription_status(cfg, "codex")
+    if not eligible:
+        return True, f"not checked: {reason}"
+    model = repair.codex_profile().model
+    home = Path(os.environ.get("HOME", os.path.expanduser("~")))
+    probe = _CodexProbeHome(home, cfg.root / "quota-cache", cfg.root / "codex-probe", cfg.clone)
+    try:
+        if codex_model_accessible(probe, model):
+            return True, f"{model} answers"
+    except Exception as error:  # NoProgress, or a probe that could not be set up
+        return True, f"not confirmed: {error}"
+    return False, (
+        f"{codex_default_unavailable(model)}, so every task would fall through to the next provider: "
+        "update codex, or drop it from TAUCETI_QUEUE_PROVIDERS"
+    )
+
+
 def _window_summary(windows: list) -> str:
     parts = []
     for window in windows:
@@ -5607,6 +5638,8 @@ def preflight(cfg: RunnerConfig, *, min_free_gib: float = 20.0) -> list[dict]:
             check("codex credentials", credentials.is_file(), str(credentials))
         except Exception as error:
             check("codex credentials", False, str(error))
+        if shutil.which("codex"):
+            check("codex model", *codex_model_check(cfg))
     if "api" in cfg.providers:
         check("anthropic api key", bool(cfg.api_key), "ANTHROPIC_API_KEY " + ("set" if cfg.api_key else "not set"))
     try:
@@ -5667,7 +5700,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="print the host checks (tools, token, admin, service, clone, credentials, build sandbox, disk) and exit",
+        help="print the host checks (tools, token, admin, service, clone, credentials, Codex model, build sandbox, disk) and exit",
     )
     parser.add_argument(
         "--worker", default=default_worker_identity(), help="worker identity string ($TAUCETI_QUEUE_WORKER)"
