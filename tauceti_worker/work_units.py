@@ -3080,6 +3080,20 @@ def _do_fixlike(
     may_close = not (foreign or import_scope or getattr(p, "automatic_bump", False)) and owns_pr(
         sv, p, casefold_legacy=True
     )
+    # Rebase is offered before fix (survey.LANDING_TIERS) and its push moves the head, so review
+    # findings left in place are all reviewed again and come back (TauCeti PRs 23237 and 23391 on
+    # Forgejo). When this survey would also send a fixer to this head of our own PR, the conflict
+    # round settles the findings too, on its own rebase budget. A request keeps its narrow scope.
+    if (
+        live_conflict
+        and may_close
+        and not evidence
+        and any(
+            f.pr == pr and f.head == head and f.attempts < f.budget and not f.partial_history
+            for f in sv.needs_fix.actionable
+        )
+    ):
+        prompt += "\n" + fill_prompt(HERE / "prompts" / "rebase-findings.md", PR=pr)
     # The roadmaps, read-only, for a repair that finds the PR's roadmap statement wrong. They are
     # staged just before the agent starts (stage_roadmap), so a stale selection fetches nothing; an
     # unguessable slot keeps text quoted into the prompt from standing in for it.

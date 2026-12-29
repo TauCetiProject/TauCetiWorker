@@ -74,6 +74,7 @@ CALL_SITES = {
     "fix.md": FIXLIKE,
     "fix-ci.md": FIXLIKE,
     "rebase.md": FIXLIKE,
+    "rebase-findings.md": dict(PR=123),
     "bump.md": dict(FIXLIKE, SCOPE_POLICY="bump"),
     "lint-repair.md": dict(FIXLIKE, SCOPE_POLICY="lint-repair"),
     "local-verification.md": dict(SCOPE_POLICY="ordinary", LOCAL_CHECKS="/bin/tauceti-local-checks"),
@@ -99,7 +100,7 @@ CALL_SITES = {
         **QUALITY,
     ),
 }
-NO_WRAPPER = {"overlap-scan.md", "pr-outcome.md", "local-verification.md"}
+NO_WRAPPER = {"overlap-scan.md", "pr-outcome.md", "local-verification.md", "rebase-findings.md"}
 # What each prompt must say about the quality pass, in either variant (see 7 below).
 QUALITY_PASS = {
     "roadmap.md": (

@@ -7,6 +7,7 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 import importlib
 import sys
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -307,6 +308,73 @@ def test_semantic_evidence_reaches_claimed_repair(provisional=False):
         agent.assert_not_called()
 
 
+def test_conflict_round_settles_open_review_findings():
+    """A conflict on our own PR whose head Fix would repair gets the findings in the same round."""
+    from tauceti_worker import work_units
+
+    gh = GitHub()
+    w = SimpleNamespace(
+        cfg=SimpleNamespace(state=Path(tempfile.gettempdir()) / "rebase-handoff-test"),
+        gh=gh,
+        claims=SimpleNamespace(begin_branch_work=lambda *args: True),
+        rs=SimpleNamespace(bust=lambda *args: None),
+    )
+    only = "\nOnly resolve the current Git conflict. Ignore obsolete clean-merge import requests.\n"
+    heading = "## Review findings still open at this head"
+    finding = survey_mod.Candidate(21, HEAD, "blocking review at head", attempts=0, budget=3)
+    bors = {"user": {"login": "tau-ceti-bors[bot]"}, "body": request(author="tau-ceti-bors[bot]")["body"]}
+
+    def prompt(*findings, labels=(), comments=(), account="me", conflicting=True):
+        raw = pr(21, labels=labels, conflicting=conflicting)
+        with (
+            patch.object(survey_mod, "me", return_value="me"),
+            patch.object(work_units, "me", return_value="me"),
+            patch.object(gh, "open_prs", return_value=[raw]),
+            patch.object(gh, "issue_comments", return_value=list(comments)),
+            patch.object(gh, "pr_progress_state", return_value=None),
+            patch.object(gh, "pr_view", return_value={**raw, "state": "OPEN", "isDraft": False, "baseRefName": "main"}),
+            patch.object(work_units, "roadmap_snapshot", return_value=None),
+            patch.object(work_units, "run_in_bubble", return_value=0) as agent,
+        ):
+            sv = survey_mod.survey(
+                SimpleNamespace(wid="test"), gh, None, SimpleNamespace(read=lambda name: 0), deep=False
+            )
+            (candidate,) = sv.rebaseable.actionable
+            # Dispatch's fresh check of the selected head is what marks a conflict as live.
+            assert work_units._still_actionable("rebase", SimpleNamespace(gh=gh), sv, candidate)
+            assert candidate.live_conflict is conflicting
+            sv.needs_fix.actionable.extend(findings)
+            sv.me_login = account
+            work_units._do_fixlike(
+                w, sv, candidate, SimpleNamespace(agent_name="Codex"), True, prompt_file="rebase.md", label="rebase"
+            )
+        return agent.call_args.args[2]
+
+    plain = prompt()
+    before, after = plain.split(only)
+    assert heading not in plain
+    both = prompt(finding)
+    assert both.startswith(before + only) and both.endswith(after)
+    added = both[len(before + only) : len(both) - len(after)]
+    assert added.startswith("\n" + heading), added
+    assert "gh pr view 21 --repo TauCetiProject/TauCeti --json comments" in added
+    assert '"/repos/TauCetiProject/TauCeti/pulls/21/comments?per_page=100"' in added
+    assert "after resolving the conflict, settle those findings in the same push" in added
+    assert "does not hold back the conflict resolution" in added
+    assert "__" not in added
+    # A review of another head, spent fix attempts and an unconfirmed finding add nothing.
+    assert prompt(replace(finding, head="b" * 40)) == plain
+    assert prompt(replace(finding, attempts=3)) == plain
+    assert prompt(replace(finding, partial_history=True)) == plain
+    # Another author's PR, a request for this head and a handoff without a conflict keep their scope.
+    other = prompt(finding, account="different-account")
+    assert only in other and "You may NOT close this PR" in other and heading not in other
+    requested = prompt(finding, labels=("needs-rebase",), comments=[bors])
+    assert only in requested and bors["body"] in requested and heading not in requested
+    handoff = prompt(finding, labels=("needs-rebase",), comments=[bors], conflicting=False)
+    assert only not in handoff and bors["body"] in handoff and heading not in handoff
+
+
 if __name__ == "__main__":
     test_launch_rechecks_head_hold_and_active_marker()
     test_semantic_evidence_reaches_claimed_repair()
@@ -316,4 +384,5 @@ if __name__ == "__main__":
     test_verified_progress_restores_budget_without_unbounded_retries()
     test_green_push_handoff_cycle_keeps_its_per_pr_bound()
     test_broken_retry_evidence_suppresses_rebase()
+    test_conflict_round_settles_open_review_findings()
     print("PASS: trusted fork handoff, ownership, stale heads, pause labels and retry cap")
