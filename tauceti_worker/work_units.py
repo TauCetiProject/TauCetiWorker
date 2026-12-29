@@ -1403,8 +1403,8 @@ def log_round_file_changes(cfg: Config, pre_head: str | None) -> None:
 
 def note_spent_budgets(w: Worker, sv: Survey, opts: RoundOpts) -> None:
     """Leave a `budget-spent` record for each repair candidate the survey suppressed with its
-    attempts used up, within the round's `--pr` scope and not under `--dry-run`. A candidate held
-    back because its attempt count could not be read has not spent anything and is not recorded."""
+    attempts used up, within the round's `--pr` scope and not under `--dry-run`. A candidate whose
+    attempt count could not be read, by the survey or here, is not recorded."""
     if incidents.directory() is None or opts.dry_run:
         return
     targets = frozenset(getattr(opts, "prs", ()) or ())
@@ -1416,7 +1416,12 @@ def note_spent_budgets(w: Worker, sv: Survey, opts: RoundOpts) -> None:
             if (not targets or c.pr in targets) and not incidents.declined(stage, c.pr, c.head, repository):
                 detail = f"{c.reason}; {c.attempts}/{c.budget} attempts used"
                 if stage == "fix-ci":
-                    detail += f" at this head, {w.counters.read(f'ci-pr-{c.pr}')}/{MAX_CI_PR_ATTEMPTS} on the PR"
+                    try:
+                        per_pr = w.counters.read(f"ci-pr-{c.pr}")
+                    except AttemptsUnavailable as error:
+                        log(f"  {stage} #{c.pr}: {error}; not recording a spent budget")
+                        continue
+                    detail += f" at this head, {per_pr}/{MAX_CI_PR_ATTEMPTS} on the PR"
                 incidents.note_budget_spent(
                     stage, c.pr, c.head, detail, repository=repository, repository_id=repository_id
                 )

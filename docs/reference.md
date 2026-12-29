@@ -443,7 +443,9 @@ head is not closed automatically.
 Only a missing counter file counts as zero. While a file exists but cannot be read, or holds no
 number, workers start no attempt on that budget, refund nothing to it and leave the file as it is;
 the log names the pull request and the counter. Repair the file, or delete it to start that budget
-again. An unreadable count of ended attempts (`done-*`) only keeps the pull request from being closed.
+again. The count of ended attempts beside it (`done-*`) needs no change: attempts that ended before the
+reset no longer count, so they neither close the pull request nor make a new attempt the last, and the
+next charge removes them. An unreadable `done-*` count only keeps the pull request from being closed.
 
 Counter files take the directory's read and write bits. Workers running as different users
 share a budget through a directory their common group can write, with the setgid bit so new

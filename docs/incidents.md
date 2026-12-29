@@ -146,8 +146,9 @@ not it has work to offer. One
 write per head: a record that already names the head, live or acknowledged, is
 left alone, and a new head writes a new live record. Attempt budgets are kept
 per worker, so the record is the first worker's; another worker may still have
-attempts for that head. A rebase held back because its stored attempt count or
-progress checkpoint could not be read has spent nothing and writes no record.
+attempts for that head. A pull request whose stored attempt count or rebase
+progress checkpoint could not be read, by the survey or when the record is
+written, gets no record.
 `--dry-run` writes nothing.
 
 ## Holding a declined head

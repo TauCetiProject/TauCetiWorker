@@ -651,6 +651,83 @@ class SharedAttemptsTests(unittest.TestCase):
         first.settle({FIX: (0, 0)})
         for partial in (False, True):
             self.assertEqual(classify(partial=partial), ([(7, True)], 0), partial)
+        # An operator resets the budget: the head is offered for repair, before and after the first one.
+        (self.shared / FIX).unlink()
+        for _ in range(2):
+            for partial in (False, True):
+                self.assertEqual(classify(partial=partial), ([(7, False)], 0), partial)
+            if not self.counters("surveyor").read(FIX):
+                self.run_fix_stage(first, candidate)
+
+    def test_a_reset_budget_counts_only_the_attempts_made_since(self):
+        pr = SimpleNamespace(number=7, automatic_bump=False, head_ref="feature", head_owner="me", head_repo="TauCeti")
+        sv = SimpleNamespace(open_prs=[pr], owns=lambda _pr: True)
+
+        def attempt(counters, name, *, finished=True):
+            saved = counters.checkpoint((name,))
+            self.assertTrue(counters.charge({name: 3}))
+            if finished:
+                counters.settle(saved)
+
+        for stage, name in (("fix", FIX), ("rebase", "rebase-pr-7")):
+            candidate = SimpleNamespace(pr=7, head=HEAD, rebase_budget_key="rebase-pr-7", foreign_repair_base="")
+
+            def counted(name=name):
+                fresh = self.counters("fresh")
+                return fresh.read(name), survey_mod.completed_attempts(fresh, name)
+
+            def spent(stage=stage, candidate=candidate):
+                return work_units._budget_spent(stage, SimpleNamespace(counters=self.counters("fresh")), candidate)
+
+            def close(stage=stage, candidate=candidate):
+                """Whether the closer goes as far as the branch claim, which a peer holds here."""
+                claims = SimpleNamespace(begin_branch_work=Mock(return_value=False))
+                closer = SimpleNamespace(counters=self.counters("fresh"), claims=claims)
+                self.assertIsNone(work_units._close_spent_pr(closer, sv, candidate, stage=stage))
+                return claims.begin_branch_work.called
+
+            def spend(counters, name=name, spent=spent):
+                for _ in range(3):
+                    self.assertFalse(spent())
+                    attempt(counters, name)
+                self.assertTrue(spent())
+
+            # The worker that spent the budget goes on in the same process, or another one takes over.
+            for later in ("first", "second"):
+                with self.subTest(stage=stage, later=later):
+                    first = self.counters("first")
+                    worker = first if later == "first" else self.counters(later)
+                    spend(first)
+                    self.assertTrue(close())
+
+                    # Deleting the counter is the documented reset. Neither a candidate chosen for closure
+                    # before it nor the first repair after it closes the PR.
+                    (self.shared / name).unlink()
+                    self.assertEqual((counted(), close()), ((0, 0), False))
+                    attempt(worker, name)
+                    self.assertEqual((counted(), close()), ((1, 1), False))
+                    # A reservation in progress, or abandoned, counts as completed no more than before.
+                    attempt(worker, name)
+                    attempt(worker, name, finished=False)
+                    self.assertEqual((counted(), close()), ((3, 2), False))
+
+                    # Lowering its number lowers the completed count as well.
+                    (self.shared / name).unlink()
+                    spend(worker)
+                    (self.shared / name).write_text("1")
+                    self.assertEqual(counted(), (1, 1))
+                    attempt(worker, name, finished=False)
+                    self.assertEqual(counted(), (2, 1))
+
+                    # An attempt that was in progress at the reset ends after it, before a new one starts.
+                    (self.shared / name).unlink()
+                    saved = first.checkpoint((name,))
+                    self.assertTrue(first.charge({name: 3}))
+                    (self.shared / name).unlink()
+                    first.settle(saved)
+                    self.assertEqual(counted(), (0, 0))
+                    spend(worker)
+                    (self.shared / name).unlink()
 
     def test_a_spent_rebase_budget_closes_a_pr_only_on_completed_attempts(self):
         first, surveyor = self.counters("first"), self.counters("surveyor")
@@ -805,6 +882,29 @@ class SharedAttemptsTests(unittest.TestCase):
                     self.assertFalse(records.exists())
                 (self.shared / name).unlink()
 
+    def test_a_counter_that_becomes_unreadable_after_the_survey_only_skips_its_own_record(self):
+        counters = self.counters("first")
+        for number in (7, 8):
+            for _ in range(survey_mod.MAX_CI_PR_ATTEMPTS):
+                counters.incr(f"ci-pr-{number}")
+        red = [replace(healthy(number), build_success=False, build_failed=True) for number in (7, 8)]
+        sv = survey_mod.Survey(worker_id="test", me_login="me", open_prs=red)
+        survey_mod.classify_survey(None, None, None, counters, sv, enabled={"fix-ci"}, pending=set())
+        self.assertEqual([(c.pr, c.budget_unread) for c in sv.red_ci.suppressed], [(7, False), (8, False)])
+
+        def recorded():
+            work_units.note_spent_budgets(
+                SimpleNamespace(gh=None, counters=counters), sv, SimpleNamespace(dry_run=False, prs=())
+            )
+            subjects = {number: incidents.subject("fix-ci", number, None) for number in (7, 8)}
+            return [number for number in subjects if incidents.find(incidents.BUDGET_SPENT, subjects[number])]
+
+        with patch.dict(os.environ, {"TAUCETI_INCIDENTS_DIR": str(self.root / "incidents")}):
+            with self.unreadable("ci-pr-7"):
+                self.assertEqual(recorded(), [8])
+            # The next round that can read it records it.
+            self.assertEqual(recorded(), [7, 8])
+
     def test_a_refund_leaves_an_unreadable_counter_charged(self):
         keys = ("ci-7-" + HEAD[:12], "ci-pr-7")
         candidate = SimpleNamespace(pr=7, head=HEAD, foreign_repair_base="")
@@ -881,6 +981,9 @@ class SharedAttemptsTests(unittest.TestCase):
             claims.begin_branch_work.assert_not_called()
         self.assertEqual(done.read_text(), str(survey_mod.MAX_FIX_ATTEMPTS - 1))
         self.assertEqual(first.read(FIX), survey_mod.MAX_FIX_ATTEMPTS)
+        # Nor can a completed count be trusted beside a counter that cannot be read: it may have been reset.
+        with self.unreadable(FIX):
+            self.assertEqual(survey_mod.completed_attempts(first, FIX), 0)
 
     def test_the_outage_refund_allowance_is_shared(self):
         first, second = self.counters("first"), self.counters("second")

@@ -217,12 +217,28 @@ class Counters:
     def _apply(self, name: str, stored: int, change: int) -> int:
         if change < 0:
             change = -min(-change, stored, self._added.get(name, 0))
+        if change > 0:
+            self._drop_stale_completions(name, stored)
         if change:
             stored += change
             self._atomic_write(name, str(stored))
             # Only a published change is this process's: `settle` counts what it added as attempts made.
             self._added[name] = self._added.get(name, 0) + change
         return stored
+
+    def _drop_stale_completions(self, name: str, stored: int) -> None:
+        """Lower `name`'s completed count to the `stored` attempts charged to it. More than that were
+        completed only before someone reset the counter, by deleting its file or lowering its number,
+        and would count as attempts of the new budget once enough new ones are charged."""
+        done = COMPLETED_PREFIX + name
+        if not stored:
+            (self._store(done) / done).unlink(missing_ok=True)
+            return
+        try:
+            if self._read(done) > stored:
+                self._atomic_write(done, str(stored))
+        except AttemptsUnavailable:
+            pass  # `completed` takes it for 0, and `settle` leaves it alone
 
     def checkpoint(self, names) -> dict[str, tuple[int, int]]:
         """Each counter's value and this process's net charge to it, for `restore`."""
@@ -256,12 +272,15 @@ class Counters:
 
     def completed(self, name: str, *, charged: bool = False) -> int:
         """In the shared directory, the attempts whose stage has settled; otherwise the counter itself,
-        less the caller's own unfinished attempt when it has `charged` one. A count that cannot be read
-        is 0: it closes no pull request and makes no attempt the last."""
+        less the caller's own unfinished attempt when it has `charged` one. A shared counter that was
+        reset leaves its `done-` count behind until the next charge, so no more attempts are completed
+        than the counter holds. A count that cannot be read is 0: it closes no pull request and makes
+        no attempt the last."""
         try:
             if self._store(name) is self.state:
                 return max(0, self.read(name) - charged)
-            return self._read(COMPLETED_PREFIX + name)
+            done = self._read(COMPLETED_PREFIX + name)
+            return max(0, min(done, self._read(name) - charged))
         except AttemptsUnavailable:
             return 0
 
