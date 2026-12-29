@@ -399,7 +399,9 @@ class WorkerSpec:
     reactions: bool = True
     extra_roadmap_prompt: str | None = None
     self_tested: bool = False
-    full_quality: bool = False
+    # None inherits $TAUCETI_FULL_QUALITY (every quality-pass check when unset); True and False are
+    # explicit, kept in the definition and passed as --full-quality / --not-full-quality.
+    full_quality: bool | None = None
     audits: bool = False
     audits_per_day: int | None = None  # None leaves TAUCETI_AUDITS_PER_DAY to the worker's environment
     source: str | None = None
@@ -498,7 +500,9 @@ class WorkerSpec:
                 raw.get("roadmap_extra_identities", []), f"workers[{index}].roadmap_extra_identities"
             ),
             self_tested=_boolean(raw.get("self_tested", False), f"workers[{index}].self_tested"),
-            full_quality=_boolean(raw.get("full_quality", False), f"workers[{index}].full_quality"),
+            full_quality=None
+            if raw.get("full_quality") is None
+            else _boolean(raw["full_quality"], f"workers[{index}].full_quality"),
             audits=_boolean(raw.get("audits", False), f"workers[{index}].audits"),
             audits_per_day=per_day,
             respect_claims=_boolean(raw.get("respect_claims", True), f"workers[{index}].respect_claims"),
@@ -611,8 +615,8 @@ class WorkerSpec:
             value["goal_only"] = True
         if self.self_tested:
             value["self_tested"] = True
-        if self.full_quality:
-            value["full_quality"] = True
+        if self.full_quality is not None:
+            value["full_quality"] = self.full_quality
         if self.audits:
             value["audits"] = True
         if self.audits_per_day is not None:
@@ -660,6 +664,29 @@ class WorkerSpec:
 
         payload = json.dumps(self.as_dict(), sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+    def recorded_fingerprints(self) -> frozenset[str]:
+        """Every fingerprint under which a stopped record may hold this unchanged definition.
+
+        Before `full_quality` became three-state, `false` was the default and was left out of the
+        serialised definition. A record written then for a definition that says `full_quality = false`
+        therefore carries the hash without the field. It is the same definition, so the terminal
+        decision in that record (stopped under `never`, a clean exit under `on-failure`, a halt)
+        still stands. A live worker is compared with `fingerprint()` alone, so that it is refreshed
+        and its next round gets `--not-full-quality`.
+
+        The older hash is also the current hash of the same definition with the field unset. The
+        manager therefore uses this only for a record that predates SPEC_RECORD_VERSION and that it
+        did not itself produce by draining the worker for replacement; see `run_manager`.
+        """
+        import hashlib
+
+        current = self.fingerprint()
+        if self.full_quality is not False:
+            return frozenset({current})
+        legacy = {key: value for key, value in self.as_dict().items() if key != "full_quality"}
+        payload = json.dumps(legacy, sort_keys=True, separators=(",", ":"))
+        return frozenset({current, hashlib.sha256(payload.encode()).hexdigest()[:16]})
 
     def work_argv(self) -> list[str]:
         argv = self_argv("work", "--loop", "--worker-id", self.id)
@@ -731,8 +758,8 @@ class WorkerSpec:
             argv.append("--goal-only" if self.goal_only else "--no-goal-only")
         if self.self_tested:
             argv.append("--self-tested")
-        if self.full_quality:
-            argv.append("--full-quality")
+        if self.full_quality is not None:
+            argv.append("--full-quality" if self.full_quality else "--not-full-quality")
         if self.audits:
             argv.append("--audits")
         if self.audits_per_day is not None:
@@ -1117,6 +1144,7 @@ def cmd_managed_runner(args) -> int:
                 process_group=None,
                 instance=uuid.uuid4().hex,
                 spec_hash=spec.fingerprint(),
+                spec_record_version=SPEC_RECORD_VERSION,
                 applied_spec=spec.as_dict(),
                 max_open_prs=spec.max_open_prs,
                 pending_read_policy=None,
@@ -1233,6 +1261,11 @@ def cmd_managed_runner(args) -> int:
 def _stop_runner(worker_id: str, runtime_dir: Path | None = None) -> bool:
     response = _socket_request(runner_socket(worker_id, runtime_dir), {"action": "stop"})
     return bool(response and response.get("ok"))
+
+
+# Version of the status record's `spec_hash`. Records without it were written when `full_quality =
+# false` was left out of the serialised definition; see WorkerSpec.recorded_fingerprints.
+SPEC_RECORD_VERSION = 2
 
 
 def _drain_runner(worker_id: str, runtime_dir: Path | None = None) -> bool:
@@ -1383,6 +1416,9 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
         exit_outcomes: dict[str, tuple[str, int]] = {}
         launch_failures: dict[str, tuple[str, int, float]] = {}
         stopping_workers: dict[str, float] = {}
+        # Workers this manager is stopping because their definition changed. Their stopped record
+        # is not a terminal decision: the replacement must launch whatever the restart policy.
+        replacing: set[str] = set()
         observed_workers: dict[str, dict] = {}
         scopes = worker_scopes.Scopes(runtime_dir)
         last_good: list[WorkerSpec] | None = None
@@ -1538,6 +1574,10 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                     ):
                         StatusPublisher(status_path(wid, state_dir)).update(restart_count=0)
                         launch_failures.pop(wid, None)
+                    if not should_run:
+                        replacing.discard(wid)
+                    elif is_live and changed:
+                        replacing.add(wid)
                     if is_live and (not should_run or changed or wid in restart_ids):
                         # Rounds are all-or-nothing: a restart (explicit, or for a changed definition)
                         # waits for the round in flight unless its optional deadline has passed.
@@ -1569,6 +1609,13 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                     ):
                         prior = observed
                     forced = wid in restart_ids or wid in enable_ids
+                    # A stopped record written before `full_quality = false` was serialised names the
+                    # same definition under its older hash; see WorkerSpec.recorded_fingerprints.
+                    recorded = prior.get("spec_hash") == spec.fingerprint() or (
+                        wid not in replacing
+                        and prior.get("spec_record_version") is None
+                        and prior.get("spec_hash") in spec.recorded_fingerprints()
+                    )
                     # Adopted wrappers are not Popen children. A missing terminal
                     # receipt must still honor their restart policy and backoff.
                     if (
@@ -1588,14 +1635,14 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                     if not forced and (
                         outcome[1] == EX_HALTED
                         if outcome and outcome[0] == spec.fingerprint()
-                        else prior.get("spec_hash") == spec.fingerprint() and prior.get("exit_code") == EX_HALTED
+                        else recorded and prior.get("exit_code") == EX_HALTED
                     ):
                         continue
                     if (
                         not forced
                         and not (outcome and outcome[0] == spec.fingerprint())
                         and spec.restart == "never"
-                        and prior.get("spec_hash") == spec.fingerprint()
+                        and recorded
                         and prior.get("stopped_at")
                     ):
                         continue
@@ -1608,7 +1655,7 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                         not forced
                         and not (outcome and outcome[0] == spec.fingerprint())
                         and spec.restart == "on-failure"
-                        and prior.get("spec_hash") == spec.fingerprint()
+                        and recorded
                         and prior.get("exit_code") == 0
                     ):
                         continue
@@ -1629,6 +1676,7 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                         unreported_exit(wid, spec.fingerprint())
                         continue
                     child_generations[wid] = spec.fingerprint()
+                    replacing.discard(wid)
                     exit_outcomes.pop(wid, None)
                     restart_ids.discard(wid)
                     restart_deadlines.pop(wid, None)
@@ -2671,6 +2719,9 @@ def parse_legacy_config(path: Path) -> list[WorkerSpec]:
             if token == "--no-all-roadmaps":
                 values["all_roadmaps"] = False
                 continue
+            if token in ("--not-full-quality", "--no-full-quality"):
+                values["full_quality"] = False
+                continue
             if token.startswith("--") and "=" in token:
                 token, value = token.split("=", 1)
             else:
@@ -2789,7 +2840,21 @@ def add_workers_parser(subparsers) -> None:
         "(see `tauceti work --help`)",
     )
     add.add_argument("--self-tested", action="store_true", help="apply the self-tested label after local verification")
-    add.add_argument("--full-quality", action="store_true", help="run all five quality-pass checks, not Q1, Q2, Q5")
+    add.add_argument(
+        "--not-full-quality",
+        dest="full_quality",
+        action="store_false",
+        default=None,
+        help="run only quality-pass checks Q1, Q2 and Q5, not all five (writes full_quality = false)",
+    )
+    add.add_argument(
+        "--full-quality",
+        dest="full_quality",
+        action="store_true",
+        default=None,
+        help="run all five quality-pass checks even under $TAUCETI_FULL_QUALITY=0 (writes full_quality = true); "
+        "with neither flag the worker inherits the environment, which means all five when unset",
+    )
     add.add_argument("--roadmap-only", help="pin roadmap rounds to one area or umbrella")
     add.add_argument("--roadmap-skip", default="", help="comma-separated roadmap areas to exclude")
     add.add_argument(

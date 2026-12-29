@@ -48,10 +48,12 @@ from .agents import (
     fill_prompt,
     host_agent_argv,
     local_verification,
+    note_claude_round_rejection,
     note_codex_round_rejection,
     prepare_checkout,
     quality_scope,
     resolve_authoring_profile,
+    resolve_claude_model_access,
     resolve_codex_model_access,
     review_in_bubble,
     review_roadmap,
@@ -458,6 +460,7 @@ class RoundOpts:
     authoring_profile: AuthoringProfile | None = None
     # The unresolved default that authoring_profile was resolved from, kept for every later candidate.
     codex_default_profile: AuthoringProfile | None = None
+    claude_default_profile: AuthoringProfile | None = None
     # --account: the Codex account this round is REQUIRED to spend under. Checked, never switched to.
     account: str | None = None
     # The two UNDOCUMENTED review throttles (see throttle_review). 0 = off, which is the default and
@@ -1312,6 +1315,12 @@ FILE_CHANGE_STAGES = {"rebase", "fix", "fix-ci", "bump", "lint-repair", "roadmap
 BRANCH_LEASE_STAGES = FILE_CHANGE_STAGES - {"roadmap"}
 # Stages whose pushes the worker labels `self-tested` itself; automatic bumps use bump_attestation.
 SELF_TESTED_STAGES = {"rebase", "fix", "fix-ci", "lint-repair", "roadmap"}
+
+
+def _can_self_test(stage, candidate):
+    return stage in SELF_TESTED_STAGES and not getattr(candidate, "import_repair", False)
+
+
 _MAX_CHANGED_FILES = 25
 # Source-preparation failures one round absorbs before backing off as a probable outage.
 MAX_UNAVAILABLE_SOURCES = 3
@@ -1761,9 +1770,8 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
             if live.get("mergeable") == "UNKNOWN" and resolver is not None:
                 # Never `shared=True`: a survey's shared answer only selects; this decides.
                 live["mergeable"] = resolver(w.gh, w.cfg.state, c.pr, c.head)
-            return live.get("mergeable") == "CONFLICTING" or (
-                "needs-rebase" in labels and w.gh.rebase_requested(c.pr, c.head)
-            )
+            c.live_conflict = live.get("mergeable") == "CONFLICTING"
+            return c.live_conflict or ("needs-rebase" in labels and w.gh.rebase_requested(c.pr, c.head))
     if stage == "bump" and getattr(c, "bump_integration_failure", False):
         return bool(w.gh.bump_repair_requested(c.pr, c.head))
     if stage == "bump" and getattr(c, "bump_pending", False):
@@ -2202,6 +2210,9 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         # checkout-independent and the selected profile is then consumed exactly once by either backend.
         opts.authoring_profile = resolve_codex_model_access(w.cfg, profile)
         opts.codex_default_profile = profile
+    if profile and profile.provider == "claude" and profile.fallback_models:
+        opts.authoring_profile = resolve_claude_model_access(w.cfg, profile)
+        opts.claude_default_profile = profile
     if needs_kiro_probe:
         # `--list-models` is authenticated but sends no model prompt. Require
         # the exact pin before entering either backend; Kiro Auto is never a
@@ -2289,12 +2300,17 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
                 raise
             raise admission_failure(str(error)) from None
         codex_default = getattr(opts, "codex_default_profile", None) if profile else None
+        claude_default = getattr(opts, "claude_default_profile", None) if profile else None
+        if codex_default is not None or claude_default is not None:
+            take_last_agent_run()  # a refusal left by an earlier run is not this round's
         try:
             rc = _run_github_stage(stage, fn, w, sv, c, opts, bubble)
         finally:
             last_run = take_last_agent_run()
             if codex_default is not None:
                 note_codex_round_rejection(w.cfg, codex_default, opts.authoring_profile, last_run)
+            if claude_default is not None:
+                note_claude_round_rejection(w.cfg, claude_default, opts.authoring_profile, last_run)
     if c.pr and stage in FILE_CHANGE_STAGES:
         pre = c.progress
         if pre is not None:
@@ -2338,7 +2354,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
                 progress = True
         except Exception as error:  # noqa: BLE001 - an attestation problem must not fail the round
             log(f"  {stage} #{c.pr}: self-tested attestation failed ({one_line(str(error))}); ordinary CI continues")
-    if stage in SELF_TESTED_STAGES and not bubble and not opts.dry_run:
+    if _can_self_test(stage, c) and not bubble and not opts.dry_run:
         # `self-tested` persists across pushes; the worker also labels each head the round
         # published, in case the agent did not, once it has checked the live head, this round's
         # verification receipt for exactly that commit, and the change's eligibility
@@ -2873,8 +2889,58 @@ def _do_fixlike(
             return None
     from .config import GitHubUnavailable, SourceUnavailable
 
+    import_scope = None
+    seen_import = (
+        label == "rebase"
+        and not foreign
+        and isinstance(w.gh, GitHub)
+        and (pr, head) in getattr(w.gh, "import_requests", set())
+    )
+    inspect_request = (
+        label == "rebase"
+        and not foreign
+        and (
+            seen_import
+            or "needs-rebase" in {v.lower() for v in getattr(p, "labels", ())}
+            or getattr(c, "reason", "") == "authenticated request for integration repair"
+        )
+    )
+    evidence = w.gh.rebase_request_body(pr, head) if inspect_request else None
+    # Dispatch's direct import decision is a one-way veto for this attempt.
+    # A lagging secondary read cannot downgrade it to ordinary branch work.
+    live_conflict = label == "rebase" and not foreign and getattr(c, "live_conflict", False)
+    if live_conflict:
+        # A newer main can turn the same PR head into a textual conflict. The old
+        # clean-merge diagnostic may neither authorize nor block ordinary conflict work.
+        seen_import = False
+        if evidence and "<!--tauceti-import-repair:" in evidence:
+            evidence = ""
+    if seen_import or (evidence and "<!--tauceti-import-repair:" in evidence):
+        from . import import_repair
+
+        bases = re.findall(r"^<!--tauceti-import-base:v1 ([0-9a-f]{40})-->$", evidence or "", re.MULTILINE)
+        if (
+            not evidence
+            or getattr(p, "automatic_bump", False)
+            or foreign
+            or label != "rebase"
+            or bubble  # The container has no access to the host's lease verifier.
+            or not isinstance(w.gh, GitHub)
+            or w.gh.repo != import_repair.REPO
+            or f"<!--tauceti-import-repair:v1 {head}-->" not in evidence.splitlines()
+            or len(bases) != 1
+            or claims_repo() != import_repair.CLAIMS
+        ):
+            for key in charged:
+                w.counters.write(key, max(0, w.counters.read(key) - 1))
+            log(f"  rebase #{pr}: no verifiable host import repair route — skipping")
+            return None
+        import_scope = (pr, head, p.head_ref, f"{p.head_owner}/{p.head_repo}", bases[0])
+        c.import_repair = True
+
     try:
-        acquired = w.claims.begin_branch_work(pr, head, p.head_ref, p.head_owner, p.head_repo)
+        strict = {"strict": True} if import_scope else {}
+        acquired = w.claims.begin_branch_work(pr, head, p.head_ref, p.head_owner, p.head_repo, **strict)
     except (SourceUnavailable, GitHubUnavailable):
         for key in charged:
             w.counters.write(key, max(0, w.counters.read(key) - 1))
@@ -2911,6 +2977,13 @@ def _do_fixlike(
     ):
         log(f"  {label} #{pr}: {incidents.HELD}; selecting unrelated work")
         return decline_repair()
+    if import_scope and (
+        held != (f"branch/{pr}", import_repair.CLAIMS)
+        or not w.claims.strict_owner
+        or not import_repair.authorized(*import_scope)
+    ):
+        return decline_repair()
+
     current_labels = getattr(p, "labels", ())
     if label in {"fix", "rebase"} or bubble:
         c.progress = _progress_snapshot(w, c)
@@ -2984,7 +3057,12 @@ def _do_fixlike(
 
         prompt += forgejo_builds.describe(source, pr, head)
     if label == "rebase":
-        evidence = w.gh.rebase_request_body(pr, head)
+        if evidence is None:
+            evidence = w.gh.rebase_request_body(pr, head)
+        if live_conflict and evidence and "<!--tauceti-import-repair:" in evidence:
+            evidence = ""
+        if evidence and "<!--tauceti-import-repair:" in evidence and not import_scope:
+            return decline_repair()
         prompt += (
             f"\nThis task was selected for exact head {head}. Verify the checkout and live PR still "
             "have that head before editing; stop if they moved. Read current authenticated recovery "
@@ -2993,6 +3071,8 @@ def _do_fixlike(
         )
         if evidence:
             prompt += f"\nAuthenticated recovery request for this head:\n{evidence}\n"
+        if live_conflict:
+            prompt += "\nOnly resolve the current Git conflict. Ignore obsolete clean-merge import requests.\n"
         if foreign:
             prompt += (
                 f"\nThe operator scoped this repair to PR #{pr}, starting head {head}, "
@@ -3016,7 +3096,9 @@ def _do_fixlike(
                 "existing branch lease and starting-head CAS. A new head ends this authorization.\n"
             )
     # Every PR repair runs unattended: repair, answer the finding, or close owned work.
-    may_close = not foreign and not getattr(p, "automatic_bump", False) and owns_pr(sv, p, casefold_legacy=True)
+    may_close = not (foreign or import_scope or getattr(p, "automatic_bump", False)) and owns_pr(
+        sv, p, casefold_legacy=True
+    )
     # The roadmaps, read-only, for a repair that finds the PR's roadmap statement wrong. They are
     # staged just before the agent starts (stage_roadmap), so a stale selection fetches nothing; an
     # unguessable slot keeps text quoted into the prompt from standing in for it.
@@ -3154,10 +3236,23 @@ def _do_fixlike(
         scoped_push_marker = f"refs/tauceti/published/scope/{push_scope}/{p.head_ref.removeprefix('refs/heads/')}"
         scoped_published_before = _rev(co, scoped_push_marker)
         prompt, _ = stage_roadmap(prompt)
+        import_env = {}
+        if import_scope:
+            if not import_repair.authorized(*import_scope) or not w.claims.holds_import_lease(pr):
+                return decline_repair()
+            import_env = import_repair.push_environment(import_scope, w.claims.strict_owner)
+            prompt += (
+                f"\nThis import repair is limited to the exact main commit {import_scope[-1]}. "
+                "Merge it without rewriting the selected head. Only fix the diagnosed stale imports. "
+                "Stop if main moved, the merge conflicts, the mapping is unclear, or other edits are needed. "
+                "Verify affected modules locally, keep CI enabled and publish only through git-safe-push. "
+                "Do not apply or request self-tested. This overrides earlier labelling instructions. "
+                "Do not close the PR or bypass a refused push.\n"
+            )
         agent_started = time.time()
         try:
             with (
-                environment(TAUCETI_PUSH_SCOPE=push_scope),
+                environment(TAUCETI_PUSH_SCOPE=push_scope, **import_env),
                 MaintenanceStop(w, c, explicit=explicit) as stop,
             ):
                 rc = run_agent_host(
