@@ -7,6 +7,7 @@ import contextlib
 import errno
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -15,6 +16,7 @@ import signal
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass, replace
@@ -24,7 +26,13 @@ from urllib.parse import urlsplit
 
 from tauceti_tools.forge import ForgeError
 
-from . import credit_findings, forge_lease_backoff, peer_claims, provider_pause
+from . import (
+    credit_findings,
+    forge_lease_backoff,
+    incidents,
+    peer_claims,
+    provider_pause,
+)
 from .agents import (
     AuthoringProfile,
     BuildCacheUnavailable,
@@ -40,10 +48,12 @@ from .agents import (
     fill_prompt,
     host_agent_argv,
     local_verification,
+    note_claude_round_rejection,
     note_codex_round_rejection,
     prepare_checkout,
     quality_scope,
     resolve_authoring_profile,
+    resolve_claude_model_access,
     resolve_codex_model_access,
     review_in_bubble,
     review_roadmap,
@@ -52,6 +62,7 @@ from .agents import (
     run_to_logfile,
     scope_policy,
     take_last_agent_infra_failure,
+    take_last_agent_run,
     validate_agy_model_access,
     validate_kiro_model_access,
     wrapper_bin,
@@ -76,6 +87,9 @@ from .config import (
     is_git_url,
     log,
     one_line,
+    progress_max_open,
+    progress_skip,
+    progress_strategy,
     respect_claims,
     roadmap_areas,
     roadmap_core_areas,
@@ -93,6 +107,7 @@ from .constants import (
     CONTEST_CLAIM_TTL,
     EX_CLAIM_COLLISION,
     EX_NOPROGRESS,
+    MAX_CI_PR_ATTEMPTS,
     MAX_FIX_ATTEMPTS,
     MAX_FIX_ROUNDS_WITHOUT_APPROVAL,
     MAX_INFRA_REFUNDS,
@@ -102,6 +117,8 @@ from .constants import (
     PR_TASKS,
     PROGRESS_ATTEMPT_GAP,
     PROGRESS_ERROR_KEY,
+    PROGRESS_FLAGS_KEY,
+    PROGRESS_POLL,
     PROGRESS_REF,
     PROGRESS_TOOL_LINE,
     PROGRESS_TOOL_TAIL,
@@ -117,10 +134,21 @@ from .constants import (
     TAUCETI,
 )
 from .excerpt import ends
-from .github import GitHub, GitHubError, can_push, claims_repo, ensure_fork, gh_run, me, review_publisher
+from .github import (
+    GitHub,
+    GitHubError,
+    _parse_iso8601,
+    can_push,
+    claims_repo,
+    ensure_fork,
+    gh_run,
+    me,
+    review_publisher,
+)
 from .github_state import enabled as github_state_enabled
 from .intentions import avoid_list
 from .paths import CLAIM_SH, HERE
+from .processes import owned_process
 from .quota import Quota, mirror_creds
 from .review_diagnostics import (
     clear_review_failure,
@@ -130,7 +158,7 @@ from .review_diagnostics import (
     recover_review_failures,
 )
 from .review_state import ReviewState
-from .round import Claims, RoundContext
+from .round import RENEW_TIMEOUT_S, Claims, RoundContext
 from .runtime_status import atomic_json, report_failure, report_runtime, runtime_snapshot
 from .survey import (
     TARGET_MARKER_RE,
@@ -149,6 +177,8 @@ from .survey import (
     prioritize_review_candidates,
     priority_note,
     progress_argv,
+    progress_flags_reason,
+    progress_poll_wait,
     review_cap_close_key,
     review_error_key,
     spread_candidates,
@@ -423,6 +453,7 @@ class RoundOpts:
     authoring_profile: AuthoringProfile | None = None
     # The unresolved default that authoring_profile was resolved from, kept for every later candidate.
     codex_default_profile: AuthoringProfile | None = None
+    claude_default_profile: AuthoringProfile | None = None
     # --account: the Codex account this round is REQUIRED to spend under. Checked, never switched to.
     account: str | None = None
     # The two UNDOCUMENTED review throttles (see throttle_review). 0 = off, which is the default and
@@ -448,7 +479,17 @@ class RoundOpts:
 
     @property
     def agent_name(self) -> str:
-        return AGENT_NAMES.get(self.work_model, self.work_model)
+        base = AGENT_NAMES.get(self.work_model, self.work_model)
+        profile = self.authoring_profile
+        if profile is None and self.work_model and self.work_model != "auto":
+            try:
+                profile = resolve_authoring_profile(self.work_model)
+            except Die:
+                profile = None
+        if profile is None or not profile.model:
+            return base
+        details = f"{profile.model}, effort={profile.effort}" if profile.effort else profile.model
+        return f"{base} ({details})"
 
     @property
     def effective_authoring_profile(self) -> AuthoringProfile:
@@ -537,7 +578,7 @@ def _throttle_review(sv: Survey, opts, *, now: float | None = None) -> None:
         return
     if not min_age:
         return
-    ready_at = {p.number: p.build_status_at for p in sv.open_prs}
+    ready_at = {p.number: p.review_ready_at for p in sv.open_prs}
     stamp = time.time() if now is None else now
     cutoff = stamp - min_age * 60
     kept = []
@@ -917,6 +958,8 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             if in_scope(pr):
                 log(f"  fix #{pr}: {why}")
 
+    note_spent_budgets(w, sv, opts)
+
     if global_pick:
         counts = ", ".join(
             f"{stage}={len(sv.kind(stage).actionable)}" for stage in round_stages(opts) if want(opts.only, stage)
@@ -1264,6 +1307,12 @@ FILE_CHANGE_STAGES = {"rebase", "fix", "fix-ci", "bump", "lint-repair", "roadmap
 BRANCH_LEASE_STAGES = FILE_CHANGE_STAGES - {"roadmap"}
 # Stages whose pushes the worker labels `self-tested` itself; automatic bumps use bump_attestation.
 SELF_TESTED_STAGES = {"rebase", "fix", "fix-ci", "lint-repair", "roadmap"}
+
+
+def _can_self_test(stage, candidate):
+    return stage in SELF_TESTED_STAGES and not getattr(candidate, "import_repair", False)
+
+
 _MAX_CHANGED_FILES = 25
 # Source-preparation failures one round absorbs before backing off as a probable outage.
 MAX_UNAVAILABLE_SOURCES = 3
@@ -1339,6 +1388,57 @@ def log_round_file_changes(cfg: Config, pre_head: str | None) -> None:
             log(f"    {ln.strip()}")
         if len(dirty) > _MAX_CHANGED_FILES:
             log(f"    … {len(dirty) - _MAX_CHANGED_FILES} more")
+
+
+def note_spent_budgets(w: Worker, sv: Survey, opts: RoundOpts) -> None:
+    """Leave a `budget-spent` record for each repair candidate the survey suppressed with its
+    attempts used up, within the round's `--pr` scope and not under `--dry-run`. A candidate held
+    back because its attempt count could not be read has not spent anything and is not recorded."""
+    if incidents.directory() is None or opts.dry_run:
+        return
+    targets = frozenset(getattr(opts, "prs", ()) or ())
+    for stage in incidents.STAGES:
+        for c in sv.kind(stage).suppressed:
+            if c.budget_unread:
+                continue
+            repository, repository_id = _incident_source(w, c)
+            if (not targets or c.pr in targets) and not incidents.declined(stage, c.pr, c.head, repository):
+                detail = f"{c.reason}; {c.attempts}/{c.budget} attempts used"
+                if stage == "fix-ci":
+                    detail += f" at this head, {w.counters.read(f'ci-pr-{c.pr}')}/{MAX_CI_PR_ATTEMPTS} on the PR"
+                incidents.note_budget_spent(
+                    stage, c.pr, c.head, detail, repository=repository, repository_id=repository_id
+                )
+
+
+def _incident_source(w, c) -> tuple:
+    return (
+        getattr(c, "source_repository", None) or incidents.source_of(getattr(w, "gh", None)),
+        getattr(c, "source_repository_id", None),
+    )
+
+
+def _record_declined(stage: str, w: Worker, sv: Survey, c: Candidate, run: dict | None) -> Path | None:
+    # An automatic bump is retried without an attempt budget, so no round on it is its last word.
+    if (
+        stage not in incidents.STAGES
+        or not c.pr
+        or incidents.directory() is None
+        or any(p.number == c.pr and getattr(p, "automatic_bump", False) for p in sv.open_prs)
+    ):
+        return None
+    run = run or {}
+    repository, repository_id = _incident_source(w, c)
+    return incidents.record_declined(
+        stage,
+        c.pr,
+        c.head,
+        repository=repository,
+        repository_id=repository_id,
+        reason=c.reason,
+        message=run.get("last_message") or "\n".join(run.get("tail") or ()),
+        transcript=run.get("transcript") or str(w.cfg.logdir),
+    )
 
 
 def _open_pr_numbers(w: Worker) -> set[int] | None:
@@ -1518,8 +1618,9 @@ def _progressed_direct(w: Worker, c: Candidate, pre: dict | None) -> bool | None
     return False
 
 
-def _host_agent_binary(stage: str, model: str) -> str | None:
+def _host_agent_binary(stage: str, model: AuthoringProfile | str) -> str | None:
     """The executable a HOST `stage` must resolve on PATH to run `model` (None ⇒ nothing to gate).
+    An authoring stage passes its resolved profile, so that no overridden default is validated instead.
 
     A review round shells the review engine, which gates on a literal `codex`/`claude`/`pi` via its own
     shutil.which (TauCetiReview runner/cli.py) and ignores TAUCETI_CLAUDE_CMD / PI_RUN. Every other model
@@ -1529,7 +1630,7 @@ def _host_agent_binary(stage: str, model: str) -> str | None:
     if stage == "review":
         if model in OPENROUTER_MODELS:
             return "pi"
-        return {"codex": "codex", "claude": "claude", "agy": "agy", "kiro": "kiro-cli"}.get(model)
+        return {"codex": "codex", "claude": "claude", "agy": "agy", "kiro": "kiro-cli", "grok": "grok"}.get(model)
     argv, _ = host_agent_argv("", model)
     return argv[0] if argv else None
 
@@ -1661,9 +1762,8 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
             if live.get("mergeable") == "UNKNOWN" and resolver is not None:
                 # Never `shared=True`: a survey's shared answer only selects; this decides.
                 live["mergeable"] = resolver(w.gh, w.cfg.state, c.pr, c.head)
-            return live.get("mergeable") == "CONFLICTING" or (
-                "needs-rebase" in labels and w.gh.rebase_requested(c.pr, c.head)
-            )
+            c.live_conflict = live.get("mergeable") == "CONFLICTING"
+            return c.live_conflict or ("needs-rebase" in labels and w.gh.rebase_requested(c.pr, c.head))
     if stage == "bump" and getattr(c, "bump_integration_failure", False):
         return bool(w.gh.bump_repair_requested(c.pr, c.head))
     if stage == "bump" and getattr(c, "bump_pending", False):
@@ -2008,6 +2108,14 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     ):
         log(f"  #{c.pr}: retained publication pending; selecting unrelated work")
         return None
+    if (
+        c.pr
+        and stage in incidents.STAGES
+        and incidents.hold_declined()
+        and incidents.declined(stage, c.pr, c.head, _incident_source(w, c)[0])
+    ):
+        log(f"  {stage} #{c.pr}: {incidents.HELD}; selecting unrelated work")
+        return None
     from .build_resources import queue_owned
 
     explicit = c.pr in (getattr(opts, "prs", ()) or ())
@@ -2052,7 +2160,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
             if needs_codex_probe
             else "kiro-cli"
             if needs_kiro_probe
-            else _host_agent_binary(stage, opts.work_model)
+            else _host_agent_binary(stage, profile or opts.work_model)
         )
         if binname and shutil.which(binname) is None:
             warn_red(
@@ -2092,6 +2200,9 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         # checkout-independent and the selected profile is then consumed exactly once by either backend.
         opts.authoring_profile = resolve_codex_model_access(w.cfg, profile)
         opts.codex_default_profile = profile
+    if profile and profile.provider == "claude" and profile.fallback_models:
+        opts.authoring_profile = resolve_claude_model_access(w.cfg, profile)
+        opts.claude_default_profile = profile
     if needs_kiro_probe:
         # `--list-models` is authenticated but sends no model prompt. Require
         # the exact pin before entering either backend; Kiro Auto is never a
@@ -2176,11 +2287,17 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
                 raise
             raise admission_failure(str(error)) from None
         codex_default = getattr(opts, "codex_default_profile", None) if profile else None
+        claude_default = getattr(opts, "claude_default_profile", None) if profile else None
+        if codex_default is not None or claude_default is not None:
+            take_last_agent_run()  # a refusal left by an earlier run is not this round's
         try:
             rc = _run_github_stage(stage, fn, w, sv, c, opts, bubble)
         finally:
+            last_run = take_last_agent_run()
             if codex_default is not None:
-                note_codex_round_rejection(w.cfg, codex_default, opts.authoring_profile)
+                note_codex_round_rejection(w.cfg, codex_default, opts.authoring_profile, last_run)
+            if claude_default is not None:
+                note_claude_round_rejection(w.cfg, claude_default, opts.authoring_profile, last_run)
     if c.pr and stage in FILE_CHANGE_STAGES:
         pre = c.progress
         if pre is not None:
@@ -2224,7 +2341,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
                 progress = True
         except Exception as error:  # noqa: BLE001 - an attestation problem must not fail the round
             log(f"  {stage} #{c.pr}: self-tested attestation failed ({one_line(str(error))}); ordinary CI continues")
-    if stage in SELF_TESTED_STAGES and not bubble and not opts.dry_run:
+    if _can_self_test(stage, c) and not bubble and not opts.dry_run:
         # `self-tested` persists across pushes; the worker also labels each head the round
         # published, in case the agent did not, once it has checked the live head, this round's
         # verification receipt for exactly that commit, and the change's eligibility
@@ -2247,6 +2364,8 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
             f"{stage}{tgt}: the agent finished but nothing landed on GitHub (no push, new PR, or "
             f"comment or closure). No durable PR outcome was confirmed. Transcript: {w.cfg.logdir}"
         )
+        if recorded := _record_declined(stage, w, sv, c, last_run):
+            reason += f"; the agent's final message is recorded at {recorded}"
         if not bubble and _candidate_checkout_unchanged(w.cfg, c):
             log(reason + "; checkout unchanged — selecting another candidate")
             report_runtime(
@@ -2751,8 +2870,58 @@ def _do_fixlike(
             return None
     from .config import GitHubUnavailable, SourceUnavailable
 
+    import_scope = None
+    seen_import = (
+        label == "rebase"
+        and not foreign
+        and isinstance(w.gh, GitHub)
+        and (pr, head) in getattr(w.gh, "import_requests", set())
+    )
+    inspect_request = (
+        label == "rebase"
+        and not foreign
+        and (
+            seen_import
+            or "needs-rebase" in {v.lower() for v in getattr(p, "labels", ())}
+            or getattr(c, "reason", "") == "authenticated request for integration repair"
+        )
+    )
+    evidence = w.gh.rebase_request_body(pr, head) if inspect_request else None
+    # Dispatch's direct import decision is a one-way veto for this attempt.
+    # A lagging secondary read cannot downgrade it to ordinary branch work.
+    live_conflict = label == "rebase" and not foreign and getattr(c, "live_conflict", False)
+    if live_conflict:
+        # A newer main can turn the same PR head into a textual conflict. The old
+        # clean-merge diagnostic may neither authorize nor block ordinary conflict work.
+        seen_import = False
+        if evidence and "<!--tauceti-import-repair:" in evidence:
+            evidence = ""
+    if seen_import or (evidence and "<!--tauceti-import-repair:" in evidence):
+        from . import import_repair
+
+        bases = re.findall(r"^<!--tauceti-import-base:v1 ([0-9a-f]{40})-->$", evidence or "", re.MULTILINE)
+        if (
+            not evidence
+            or getattr(p, "automatic_bump", False)
+            or foreign
+            or label != "rebase"
+            or bubble  # The container has no access to the host's lease verifier.
+            or not isinstance(w.gh, GitHub)
+            or w.gh.repo != import_repair.REPO
+            or f"<!--tauceti-import-repair:v1 {head}-->" not in evidence.splitlines()
+            or len(bases) != 1
+            or claims_repo() != import_repair.CLAIMS
+        ):
+            for key in charged:
+                w.counters.write(key, max(0, w.counters.read(key) - 1))
+            log(f"  rebase #{pr}: no verifiable host import repair route — skipping")
+            return None
+        import_scope = (pr, head, p.head_ref, f"{p.head_owner}/{p.head_repo}", bases[0])
+        c.import_repair = True
+
     try:
-        acquired = w.claims.begin_branch_work(pr, head, p.head_ref, p.head_owner, p.head_repo)
+        strict = {"strict": True} if import_scope else {}
+        acquired = w.claims.begin_branch_work(pr, head, p.head_ref, p.head_owner, p.head_repo, **strict)
     except (SourceUnavailable, GitHubUnavailable):
         for key in charged:
             w.counters.write(key, max(0, w.counters.read(key) - 1))
@@ -2780,6 +2949,21 @@ def _do_fixlike(
         for key in charged:
             w.counters.write(key, max(0, w.counters.read(key) - 1))
         return None
+
+    # A peer may have recorded its decline between dispatch's check and this claim.
+    if (
+        label in incidents.STAGES
+        and incidents.hold_declined()
+        and incidents.declined(label, pr, head, _incident_source(w, c)[0])
+    ):
+        log(f"  {label} #{pr}: {incidents.HELD}; selecting unrelated work")
+        return decline_repair()
+    if import_scope and (
+        held != (f"branch/{pr}", import_repair.CLAIMS)
+        or not w.claims.strict_owner
+        or not import_repair.authorized(*import_scope)
+    ):
+        return decline_repair()
 
     current_labels = getattr(p, "labels", ())
     if label in {"fix", "rebase"} or bubble:
@@ -2854,7 +3038,12 @@ def _do_fixlike(
 
         prompt += forgejo_builds.describe(source, pr, head)
     if label == "rebase":
-        evidence = w.gh.rebase_request_body(pr, head)
+        if evidence is None:
+            evidence = w.gh.rebase_request_body(pr, head)
+        if live_conflict and evidence and "<!--tauceti-import-repair:" in evidence:
+            evidence = ""
+        if evidence and "<!--tauceti-import-repair:" in evidence and not import_scope:
+            return decline_repair()
         prompt += (
             f"\nThis task was selected for exact head {head}. Verify the checkout and live PR still "
             "have that head before editing; stop if they moved. Read current authenticated recovery "
@@ -2863,6 +3052,8 @@ def _do_fixlike(
         )
         if evidence:
             prompt += f"\nAuthenticated recovery request for this head:\n{evidence}\n"
+        if live_conflict:
+            prompt += "\nOnly resolve the current Git conflict. Ignore obsolete clean-merge import requests.\n"
         if foreign:
             prompt += (
                 f"\nThe operator scoped this repair to PR #{pr}, starting head {head}, "
@@ -2886,7 +3077,9 @@ def _do_fixlike(
                 "existing branch lease and starting-head CAS. A new head ends this authorization.\n"
             )
     # Every PR repair runs unattended: repair, answer the finding, or close owned work.
-    may_close = not foreign and not getattr(p, "automatic_bump", False) and owns_pr(sv, p, casefold_legacy=True)
+    may_close = not (foreign or import_scope or getattr(p, "automatic_bump", False)) and owns_pr(
+        sv, p, casefold_legacy=True
+    )
     # The roadmaps, read-only, for a repair that finds the PR's roadmap statement wrong. They are
     # staged just before the agent starts (stage_roadmap), so a stale selection fetches nothing; an
     # unguessable slot keeps text quoted into the prompt from standing in for it.
@@ -2913,6 +3106,8 @@ def _do_fixlike(
             else "You may NOT close this PR: it is not your authored PR or has a special repair scope."
         ),
     )
+    if label in incidents.STAGES and incidents.directory() is not None and not getattr(p, "automatic_bump", False):
+        prompt += incidents.PROMPT
     if getattr(c, "final_resolution", False) and may_close:
         prompt += FINAL_ATTEMPT_INSTRUCTION
     if getattr(p, "automatic_bump", False):
@@ -3022,10 +3217,23 @@ def _do_fixlike(
         scoped_push_marker = f"refs/tauceti/published/scope/{push_scope}/{p.head_ref.removeprefix('refs/heads/')}"
         scoped_published_before = _rev(co, scoped_push_marker)
         prompt, _ = stage_roadmap(prompt)
+        import_env = {}
+        if import_scope:
+            if not import_repair.authorized(*import_scope) or not w.claims.holds_import_lease(pr):
+                return decline_repair()
+            import_env = import_repair.push_environment(import_scope, w.claims.strict_owner)
+            prompt += (
+                f"\nThis import repair is limited to the exact main commit {import_scope[-1]}. "
+                "Merge it without rewriting the selected head. Only fix the diagnosed stale imports. "
+                "Stop if main moved, the merge conflicts, the mapping is unclear, or other edits are needed. "
+                "Verify affected modules locally, keep CI enabled and publish only through git-safe-push. "
+                "Do not apply or request self-tested. This overrides earlier labelling instructions. "
+                "Do not close the PR or bypass a refused push.\n"
+            )
         agent_started = time.time()
         try:
             with (
-                environment(TAUCETI_PUSH_SCOPE=push_scope),
+                environment(TAUCETI_PUSH_SCOPE=push_scope, **import_env),
                 MaintenanceStop(w, c, explicit=explicit) as stop,
             ):
                 rc = run_agent_host(
@@ -3272,6 +3480,13 @@ def _close_owned_pr(w, sv, c, *, explicit, detail, comment, stage="fix", still_d
         if not _claim_held(w, c.pr):
             log(f"{stage} #{c.pr}: no confirmed branch claim; leaving the PR open")
             return None
+        if (
+            stage in incidents.STAGES
+            and incidents.hold_declined()
+            and incidents.declined(stage, c.pr, c.head, _incident_source(w, c)[0])
+        ):
+            log(f"  {stage} #{c.pr}: {incidents.HELD}; leaving it open")
+            return None
         with read_context(fresh=True, direct=True):
             if stage == "review":
                 if not _review_cap_still_holds(w, c):
@@ -3457,83 +3672,221 @@ PROGRESS_REPORT_CLAIMS = "progress-report"
 _PROGRESS_AREA_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # scripts/claim.sh require_key, without `/`
 
 
+def _progress_report_branch(plan) -> str | None:
+    """The branch `apply` publishes `plan`'s report on, `progress/<from7>-<to7>/<roadmap>`
+    (TauCetiProgress's `branch_name`, a pure function of the window); None for a plan without one."""
+    parts = [plan.get(key) if isinstance(plan, dict) else None for key in ("from_sha", "to_sha", "roadmap")]
+    if not all(isinstance(part, str) and part for part in parts):
+        return None
+    start, end, roadmap = parts
+    return f"progress/{start[:7]}-{end[:7]}/{roadmap}"
+
+
+def _claim_call(argv, *, env, timeout, text=False, cancel=None) -> subprocess.CompletedProcess:
+    """`argv` (one claim.sh call) run with its output captured, under the owner-pipe guardian
+    (processes.owned_process), outside the round's process group. The guardian stops claim.sh and
+    every Git child it left when the call ends, and when this process dies: a round killed during a
+    call, or after its grace while its cleanup releases a lease, leaves no claim.sh behind.
+
+    A call still running after `timeout` seconds, or once `cancel` is set, is stopped the same way
+    and reads as exit 2: an error, which says nothing about who holds the lease. A call `cancel`
+    stopped before it began is not started."""
+    empty = "" if text else b""
+    if cancel is not None and cancel.is_set():
+        return subprocess.CompletedProcess(argv, 2, empty, empty)
+    deadline = time.monotonic() + timeout
+    with owned_process(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=text) as proc:
+        while True:
+            left = max(0.0, deadline - time.monotonic())
+            try:
+                out, err = proc.communicate(timeout=min(left, 0.1) if cancel is not None else left)
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline or (cancel is not None and cancel.is_set()):
+                    break  # leaving owned_process stops the guardian, and with it the call
+            else:
+                return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+    return subprocess.CompletedProcess(argv, 2, empty, empty)
+
+
 class _ProgressClaim:
     """The leases a progress round holds: `progress` whenever `plan` chooses a roadmap, and
     `progress-report/<roadmap>` from then on, so the next worker can choose while this one writes.
     The host's progress lock is held exactly while `progress` is."""
 
-    def __init__(self, host_lock=None):
+    def __init__(self, account: str = "", host_lock=None):
         self.host_lock = host_lock
         # claim.sh lets equal owner strings renew and delete each other's leases, and a worker id
         # (`worker1`) is unique only on its host: the round owns its leases under a token of its own.
+        # The account after `@` is how a threshold round finds its account's reports being written.
         owner = f"{os.environ.get('TAUCETI_WORKER_ID') or socket.gethostname()}.{uuid.uuid4().hex}"
+        self.account = account.lower()
+        if self.account:
+            owner += "@" + self.account
         self.env = {**os.environ, "CLAIM_REPO": claims_repo(), "TAUCETI_WORKER_ID": owner}
+        self.env.pop("CLAIM_DETAIL", None)
         self.held = []
+        # The branch of the report each held `progress-report/<roadmap>` lease is for, which the
+        # lease records: an open report of the roadmap on another window is another report.
+        self.reports: dict[str, str] = {}
+        # The time each held lease certainly runs until (its term, counted from the whole second
+        # claim.sh was asked in), and whether one may have run out while held, when other rounds
+        # stopped counting it.
+        self.until: dict[str, float] = {}
+        self.lapsed = False
+        self.stopping: threading.Event | None = None  # set once `renewing()` stops its renewals
 
-    def _run(self, *args, **kwargs):
-        return subprocess.run([CLAIM_SH, *args], capture_output=True, env=self.env, **kwargs)
+    def _run(self, *args, text=False):
+        env = self.env
+        if len(args) > 1 and (report := self.reports.get(args[1])):
+            env = {**env, "CLAIM_DETAIL": report}
+        return _claim_call([CLAIM_SH, *args], env=env, timeout=RENEW_TIMEOUT_S, text=text, cancel=self.stopping)
 
     def acquire(self, key: str) -> int:
         """claim.sh's verdict, asked every time. A lease in `held` is renewed, never taken anew: one
         that lapsed and is another worker's, or was that worker's and is released, is lost and dropped."""
         if key == "progress" and key not in self.held and self.host_lock and not self.host_lock.take():
             return 1  # a sibling on this host is choosing
+        # claim.sh's lease runs from the whole second (`date +%s`) it was asked in or later, and is
+        # over from its last second on, for peers as here: count from the whole second asked in.
+        asked = math.floor(time.time())
         rc = self._run("renew" if key in self.held else "acquire", key, str(CLAIM_TTL_S)).returncode
-        if rc == 0 and key not in self.held:
-            self.held.append(key)
+        if rc == 0:
+            if key not in self.held:
+                self.held.append(key)
+            elif time.time() >= self.until.get(key, math.inf):
+                self.lapsed = True  # renewed, but perhaps only after its term ran out
+            self.until[key] = asked + CLAIM_TTL_S
         elif rc == 1 and key in self.held:
             self.held.remove(key)
+            self.until.pop(key, None)
+            self.reports.pop(key, None)
+            self.lapsed = True
         return rc
 
     def renew(self) -> bool:
         """Whether every lease in `held` is still this round's, each with a full term from now."""
         return all([self.acquire(key) == 0 for key in list(self.held)])
 
+    def kept(self) -> bool:
+        """Whether the held leases are this round's and none has run out since it was taken (or since
+        `lapsed` was last cleared), renewing them now; False whenever that cannot be confirmed."""
+        try:
+            return self.renew() and not self.lapsed
+        except (OSError, subprocess.SubprocessError):
+            return False
+
     def release(self, keep: str | None = None) -> None:
         for key in [key for key in self.held if key != keep]:
+            if time.time() >= self.until.pop(key, math.inf):
+                self.lapsed = True  # e.g. `progress` ran out under a long `plan`
             self._run("release", key)
             self.held.remove(key)
+            self.reports.pop(key, None)
         if self.host_lock and "progress" not in self.held:
             self.host_lock.close()
 
-    def narrow(self, area: str) -> int:
-        """Exchange the held leases for `area`'s, taking the new one first. claim.sh's verdict: on 0
-        the others are released; otherwise they are kept. A name that is no claim key keeps them."""
+    def narrow(self, area: str, report: str | None = None) -> int:
+        """Exchange the held leases for `area`'s, taking the new one first; its lease names `report`,
+        the branch of the report the round writes. claim.sh's verdict: on 0 the others are released;
+        otherwise they are kept. A name that is no claim key keeps them."""
         key = f"{PROGRESS_REPORT_CLAIMS}/{area}"
         if not _PROGRESS_AREA_KEY.fullmatch(area):
             return 0
+        if report:
+            self.reports[key] = report
+        else:
+            self.reports.pop(key, None)
         rc = self.acquire(key)
         if rc == 0:
             self.release(keep=key)
+        elif key not in self.held:
+            self.reports.pop(key, None)
         return rc
+
+    @contextlib.contextmanager
+    def renewing(self):
+        """Renew the held leases every third of their term while the body runs. A renewal that fails
+        is tried again at the next third; one that comes too late or not at all is in `kept()`. Once
+        the body is done, a renewal still running is stopped, Git children and all (_claim_call), so
+        a renewal stuck in Git cannot keep the round from saving what the body made."""
+        stop = threading.Event()
+        self.stopping = stop
+
+        def renew():
+            while not stop.wait(CLAIM_TTL_S / 3):
+                try:
+                    renewed = self.renew()
+                except (OSError, subprocess.SubprocessError):
+                    renewed = False
+                if not renewed and not stop.is_set():
+                    _best_effort_log("progress: could not renew this round's claim; trying again")
+
+        thread = threading.Thread(target=renew, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join()
+            self.stopping = None
+
+    def _report_leases(self) -> tuple[list[tuple[str, dict | None]], float] | None:
+        """Each report lease other than this round's, with its body (None if unreadable), and the time
+        the listing began; None when the namespace cannot be listed.
+
+        claim.sh lists the refs and then reads their leases one at a time, so a lease read early can
+        be renewed by its holder before the listing ends, by when the term that was read is over.
+        Leases are judged at the time the listing began: a lease its holder renewed in time was live
+        when its ref was listed, after that, and counts. One that ran out while the listing ran
+        counts too, which errs only towards waiting."""
+        begun = time.time()
+        try:
+            listing = self._run("list", "--full", PROGRESS_REPORT_CLAIMS, text=True)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if listing.returncode or not isinstance(listing.stdout, str):
+            return None
+        leases = []
+        for line in listing.stdout.splitlines():
+            key, _, body = line.partition("\t")
+            if key in self.held or not key.startswith(PROGRESS_REPORT_CLAIMS + "/"):
+                continue
+            try:
+                lease = json.loads(body)
+            except ValueError:
+                lease = None
+            leases.append((key[len(PROGRESS_REPORT_CLAIMS) + 1 :], lease if isinstance(lease, dict) else None))
+        return leases, begun
+
+    @staticmethod
+    def _live(lease: dict, at: float) -> bool:
+        expires = lease.get("expires_at")
+        return type(expires) is int and expires > at
 
     def written_elsewhere(self) -> list[str]:
         """The roadmaps other workers hold an unexpired report lease on; none when the listing fails."""
-        try:
-            listing = self._run("list", "--full", PROGRESS_REPORT_CLAIMS, text=True, timeout=60)
-        except (OSError, subprocess.SubprocessError):
-            return []
-        if listing.returncode or not isinstance(listing.stdout, str):
-            return []
-        areas, now = set(), time.time()
-        for line in listing.stdout.splitlines():
-            key, _, lease = line.partition("\t")
-            try:
-                expires = json.loads(lease).get("expires_at")
-            except (ValueError, AttributeError):
-                continue
-            if (
-                key not in self.held
-                and key.startswith(PROGRESS_REPORT_CLAIMS + "/")
-                and type(expires) is int
-                and expires > now
-            ):
-                areas.add(key[len(PROGRESS_REPORT_CLAIMS) + 1 :])
-        return sorted(areas)
+        leases, begun = self._report_leases() or ((), 0.0)
+        return sorted({area for area, lease in leases if lease and self._live(lease, begun)})
+
+    def written_by_account(self) -> dict[str, str | None] | None:
+        """The roadmaps this round's account is writing reports on in other rounds, each with the
+        branch of the report its lease names (None if it names none); None when that cannot be known:
+        the namespace cannot be listed, a lease in it cannot be read, or the round has no account."""
+        listed = self._report_leases()
+        if listed is None or not self.account or any(lease is None for _, lease in listed[0]):
+            return None
+        leases, begun = listed
+        writing = {}
+        for area, lease in leases:
+            _, at, account = str(lease.get("owner") or "").rpartition("@")
+            if at and account == self.account and self._live(lease, begun):
+                report = lease.get("detail")
+                writing[area] = report if isinstance(report, str) else None
+        return writing
 
 
 def _do_progress_claimed(w, opts, host_lock=None) -> int | None:
-    claim = _ProgressClaim(host_lock)
+    claim = _ProgressClaim(me(), host_lock)
     rc_claim = claim.acquire("progress")
     if rc_claim == 1:
         log("progress: another worker holds the progress claim — skipping (COOP dedup)")
@@ -3691,6 +4044,117 @@ def _progress_documentation_wait(w, reason, *, recovery=False):
     raise DocumentationUnavailable(f"waiting-documentation: {reason}", retry_at=retry_at)
 
 
+# Open roadmap PRs of the account listed to find its reports: `gh` pages 100 at a time and stops early.
+PROGRESS_REPORT_SCAN = 1000
+
+
+def _progress_reports_held(w, claim=None) -> str | None:
+    """Why the threshold strategy may not plan a report now, or None: the account's reports open in
+    the roadmap repository or being written under its report claims have reached progress_max_open,
+    or could not be counted."""
+    from .github_transport import read_context
+
+    limit = progress_max_open()
+    # Claims before pull requests: a round that opens its report and then releases its claim between
+    # the two listings is seen by one of them only in this order.
+    writing = claim.written_by_account() if claim else {}
+    try:
+        # A state mirror or cached listing can predate a report this account opened moments ago.
+        with read_context(fresh=True, direct=True, retry=False):
+            rows = GitHub(ROADMAP).pr_list(["number", "headRefName"], author=me(), limit=PROGRESS_REPORT_SCAN)
+    except GitHubError as exc:
+        reason = f"could not count this account's open reports ({one_line(str(exc), 120)})"
+    else:
+        reports = {r["number"]: str(r.get("headRefName") or "") for r in rows}
+        reports = {n: head for n, head in reports.items() if head.startswith("progress/")}
+        held = sorted(reports)
+        if len(rows) >= PROGRESS_REPORT_SCAN:
+            reason = (
+                f"could not count this account's open reports (more than {PROGRESS_REPORT_SCAN} "
+                "open pull requests in the roadmap repository)"
+            )
+        elif writing is None:
+            reason = "could not count the reports this account is writing (its report claims could not be listed)"
+        else:
+            # A report opened since its claim was listed counts once: the lease names the report's
+            # branch. An open report on another window of the roadmap is another report (the planner
+            # sets one aside after 72 hours), and a lease that names no branch counts on its own.
+            heads = set(reports.values())
+            writing = sorted(area for area, report in writing.items() if report not in heads)
+            if len(held) + len(writing) < limit:
+                return None
+            counted = [
+                f"{len(held)} report(s) of this account open"
+                + (f" ({', '.join(f'#{n}' for n in held)})" if held else "")
+            ]
+            if writing:
+                counted.append(f"{len(writing)} being written ({', '.join(writing)})")
+            reason = f"{' and '.join(counted)}, the limit is {limit}; waiting for one to land or close"
+    progress_poll_wait(w.cfg, w.counters, PROGRESS_TTL, reason)
+    return reason
+
+
+def _progress_place_lost(w, claim, area) -> str | None:
+    """Why a threshold round whose claims are not `kept()` may not write or publish `area`'s report
+    now, or None. The round's place under progress_max_open is its claims: while none has run out
+    since the round counted the account's reports, it keeps that place. Once one may have (a claims
+    outage outlasting the term stops renewal), another round of the account can have counted without
+    this report and taken the last place, so the round counts again, under the `progress` claim that
+    every count is made under."""
+
+    def taken(rc):
+        return "held by another worker" if rc == 1 else f"unavailable (rc={rc})"
+
+    key = f"{PROGRESS_REPORT_CLAIMS}/{area}"
+    report_claim = bool(_PROGRESS_AREA_KEY.fullmatch(area))  # otherwise the round writes under `progress`
+    if report_claim and key not in claim.held:
+        return f"this round's claim on {area}'s report ran out, and another worker took it"
+    if rc := claim.acquire("progress"):
+        return f"this round's claim ran out, and the progress claim is {taken(rc)}"
+    try:
+        if report_claim and (rc := claim.acquire(key)):
+            return f"this round's claim ran out, and {area}'s report claim is {taken(rc)}"
+        # Renewed under `progress` just now, the report's claim is in every later count.
+        if held := _progress_reports_held(w, claim):
+            return f"this round's claim ran out, and {held}"
+        claim.lapsed = False
+        return None
+    finally:
+        if report_claim:
+            claim.release(keep=key)
+
+
+def _progress_threshold_wait(w, table, proc):
+    """A threshold plan chose nothing: wait until its table says a roadmap qualifies with the pull
+    requests it has now. New merges can bring that forward, hence the PROGRESS_POLL ceiling."""
+    delay = PROGRESS_POLL
+    try:
+        if at := _parse_iso8601(json.loads(table.read_text()).get("next_qualifies_at")):
+            delay = at - time.time()
+    except (OSError, ValueError, AttributeError):
+        pass
+    said = [line.strip() for line in (proc.stderr or proc.stdout or "").splitlines() if line.strip()]
+    w.counters.write("progress-mechanical-retry-at", 0)
+    progress_poll_wait(
+        w.cfg,
+        w.counters,
+        min(PROGRESS_POLL, max(PROGRESS_TTL, delay)),
+        one_line(said[-1].removeprefix("not due: "), 160) if said else "no roadmap qualifies",
+    )
+
+
+def _progress_flags_rejected(w, proc):
+    """A TauCetiProgress pinned before the strategy flags existed stops at its argument parser.
+    Record that against the revision and fail this one round; the survey then holds the phase."""
+    if proc.returncode != 2 or not re.search(r"unrecognized arguments|invalid choice", proc.stderr or ""):
+        return
+    _progress_tool_failed(w, "plan", proc)
+    w.counters.write(PROGRESS_FLAGS_KEY, 1)
+    w.counters.write("progress-mechanical-retry-at", 0)
+    bust_progress_cache(w.cfg)
+    raise Die(f"progress: {progress_flags_reason()}")
+
+
 def _prepare_progress(w, run_tool, roadmap_dir, work, claim=None):
     """Retry only free mechanical work. Keep the last coherent artifacts until replacement succeeds."""
     from . import progress_publication as publication
@@ -3715,6 +4179,14 @@ def _prepare_progress(w, run_tool, roadmap_dir, work, claim=None):
     reason = ""
     invalid_plan = None
     recovery = False
+    threshold = progress_strategy() == "threshold"
+    table = w.cfg.state / "progress/table.json"
+    if threshold:
+        choice = ["--strategy", "threshold", "--table", str(table)]
+    else:
+        choice = ["--min-prs", "25"]
+    # One argument each: an area name is operator text and must not read as a flag.
+    choice += [f"--skip-area={area}" for area in progress_skip()]
 
     def source_binding(value):
         # Presence is part of the binding: an explicit null is not the legacy plan that has none.
@@ -3738,6 +4210,8 @@ def _prepare_progress(w, run_tool, roadmap_dir, work, claim=None):
         output.mkdir()
         plan_file, facts_file = output / "plan.json", output / "facts.json"
         plan = {}
+        if threshold:
+            table.unlink(missing_ok=True)  # a plan that stops before its choice must not leave the last table
         # Shared within an attempt, isolated from all other attempts and the global disk cache.
         with tempfile.TemporaryDirectory(prefix="docs-", dir=output) as cache:
             for stage, args in (
@@ -3750,8 +4224,7 @@ def _prepare_progress(w, run_tool, roadmap_dir, work, claim=None):
                         "origin/main",
                         "--code-dir",
                         str(w.cfg.checkout),
-                        "--min-prs",
-                        "25",
+                        *choice,
                         # Shared by the host's workers (one at a time, under the host progress
                         # lock): a later plan asks GitHub only for PRs closed since the last one,
                         # instead of every roadmap's full labelled history (about 300 GraphQL pages).
@@ -3769,9 +4242,14 @@ def _prepare_progress(w, run_tool, roadmap_dir, work, claim=None):
                     log(f"progress: nothing due after re-checking: {(proc.stderr or proc.stdout or '').strip()}")
                     w.counters.write("progress-docs-waits", 0)
                     w.counters.write("progress-docs-retry-at", 0)
-                    _progress_mechanical_delay(w)
+                    if threshold:
+                        _progress_threshold_wait(w, table, proc)
+                    else:
+                        _progress_mechanical_delay(w)
                     return None
                 if proc.returncode:
+                    if stage == "plan" and (threshold or progress_skip()):
+                        _progress_flags_rejected(w, proc)
                     reason = _progress_tool_failed(w, stage, proc)
                     if proc.returncode == 78:
                         recovery = True
@@ -3804,7 +4282,7 @@ def _prepare_progress(w, run_tool, roadmap_dir, work, claim=None):
                         w.counters.write("progress-docs-retry-at", 0)
                         _progress_mechanical_delay(w, PROGRESS_ATTEMPT_GAP)
                         return None
-                    if not _progress_narrow_claim(claim, plan["roadmap"]):
+                    if not _progress_narrow_claim(claim, plan["roadmap"], _progress_report_branch(plan)):
                         return _progress_contended(w)
             else:
                 try:
@@ -3921,11 +4399,12 @@ def _install_progress_tree(source, work):
     return target
 
 
-def _progress_narrow_claim(claim, area) -> bool:
-    """Whether the round may go on with `area`: its report lease is this round's, or there is no claim."""
+def _progress_narrow_claim(claim, area, report=None) -> bool:
+    """Whether the round may go on with `area` (writing the report on branch `report`): its report
+    lease is this round's, or there is no claim."""
     if claim is None:
         return True
-    rc = claim.narrow(area)
+    rc = claim.narrow(area, report)
     if rc == 1:
         log(f"progress: another worker is writing {area}'s report — skipping (COOP dedup)")
     elif rc:
@@ -3977,12 +4456,23 @@ def _do_progress_inner(w, opts, claim=None) -> int | None:
             return None
         # Before the attempt is charged: a roadmap held elsewhere is no attempt at publication.
         try:
-            area = json.loads((w.cfg.state / "progress/work/plan.json").read_text())["roadmap"]
+            prepared = json.loads((w.cfg.state / "progress/work/plan.json").read_text())
+            area = prepared["roadmap"]
         except (OSError, ValueError, KeyError, TypeError):
-            area = None
-        if isinstance(area, str) and not _progress_narrow_claim(claim, area):
+            prepared = area = None
+        # A report whose round's claims ran out while it was written lost its place under
+        # progress_max_open (_progress_place_lost): it is published only once a count, made under
+        # the `progress` claim this round still holds, finds it one. Nor is waiting for one an attempt.
+        if retained.get("place") and progress_strategy() == "threshold" and (held := _progress_reports_held(w, claim)):
+            publication.wait_for_place(w.cfg, retained, PROGRESS_TTL)
+            log(f"progress: the written report waits for a place: {held}")
+            return None
+        if isinstance(area, str) and not _progress_narrow_claim(claim, area, _progress_report_branch(prepared)):
             return None
         retained = publication.defer(w.cfg, retained)
+    elif progress_strategy() == "threshold" and (held := _progress_reports_held(w, claim)):
+        log(f"progress: {held}")
+        return None
     # Reserve separate mechanical spacing before checkout and every fallible preparation step.
     # Churn, deadline and not-due paths replace this reservation with their own retry delays.
     if not retained:
@@ -4080,11 +4570,15 @@ def _do_progress_inner(w, opts, claim=None) -> int | None:
     prepared = _prepare_progress(w, run_tool, roadmap_dir, work, claim)
     if prepared is None:
         return None
-    if claim and not claim.renew():
-        log("progress: this round's claim lapsed while it prepared — not writing")
-        return _progress_contended(w)
     new_plan, new_facts = prepared
     plan = json.loads(new_plan.read_text())
+    if claim and progress_strategy() == "threshold":
+        if not claim.kept() and (lost := _progress_place_lost(w, claim, plan["roadmap"])):
+            log(f"progress: {lost} — not writing")
+            return _progress_contended(w)
+    elif claim and not claim.renew():
+        log("progress: this round's claim lapsed while it prepared — not writing")
+        return _progress_contended(w)
     publication.begin_writing(w.cfg)
 
     def identity(p, f):
@@ -4166,7 +4660,9 @@ def _do_progress_inner(w, opts, claim=None) -> int | None:
     )
     w.counters.write("progress-mechanical-retry-at", 0)
     w.counters.write("progress-attempt-ts", int(time.time()))
-    rc = run_agent_host(writing, prompt, opts.work_model, w.cfg.logdir, quota_cfg=w.cfg)
+    # The roadmap's lease is also this report's place under progress_max_open, however long it takes.
+    with claim.renewing() if claim else contextlib.nullcontext():
+        rc = run_agent_host(writing, prompt, _effective_authoring_profile(opts), w.cfg.logdir, quota_cfg=w.cfg)
     if rc != 0:
         from .claude_api import blocked_failure
 
@@ -4181,8 +4677,16 @@ def _do_progress_inner(w, opts, claim=None) -> int | None:
 
     _install_progress_body(status_out, status_body)
     _install_progress_body(section_out, section_body)
-    receipt = publication.save(w.cfg, me(), PROGRESS_REF)
+    # Under the threshold strategy the round's claims were the report's place under progress_max_open.
+    # If one may have run out while it was written, the receipt says the report needs a place again:
+    # kept, it is published only once a count finds it one, in this round or a later one.
+    lapsed = bool(claim) and progress_strategy() == "threshold" and not claim.kept()
+    receipt = publication.save(w.cfg, me(), PROGRESS_REF, place=lapsed)
     shutil.rmtree(writing, ignore_errors=True)  # the receipted canonical bodies now retain the paid output
+    if lapsed and (lost := _progress_place_lost(w, claim, plan["roadmap"])):
+        publication.wait_for_place(w.cfg, receipt, PROGRESS_TTL)
+        log(f"progress: {lost}; the written report waits for a place")
+        return None
     receipt = publication.defer(w.cfg, receipt)
     return _publish_written_progress(w, run_tool, roadmap_dir, work, receipt)
 
@@ -4254,6 +4758,10 @@ def _apply_prepared_progress(w, run_tool, roadmap_dir, work, receipt):
     if proc.returncode == EX_NOPROGRESS:
         bust_progress_cache(w.cfg)
         raise NoProgress("progress: this window is already in flight or already landed")
+    if progress_strategy() == "threshold":
+        # A published report is paced by progress_max_open. The gap stays for 75: that includes a
+        # window closed unmerged, which the threshold planner can choose again on every poll.
+        w.counters.write("progress-attempt-ts", 0)
 
     # A report landed (as a PR). Clear the error streak, and drop the cached "due" verdict immediately:
     # otherwise this same worker would still read `due` from cache on its next round, minutes from now,

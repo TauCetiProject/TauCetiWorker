@@ -129,10 +129,13 @@ RUN_STDLIB=(
   claude_usage_isolation.py
   claims_repo.py
   codex_account.py
+  claude_fallback.py
   codex_fallback.py
+  grok_agent.py
   contest_claim.py
   compact_surveys.py
   cost_model.py
+  declined_incidents.py
   dispatch_revalidation.py
   fix_diagnostic.py
   fork_authoring.py
@@ -178,6 +181,7 @@ RUN_STDLIB=(
   ledger_blocking.py
   loop_sigterm.py
   graceful_restart.py
+  claude_token_rotation.py
   mirror_creds.py
   mirror_creds_macos.py
   oauth_refresh_loop.py
@@ -198,6 +202,7 @@ RUN_STDLIB=(
   progress_area_claims.py
   progress_host_lock.py
   progress_publication.py
+  progress_strategy.py
   process_cleanup.py
   prompt_wrapper_paths.py
   provider_usage.py
@@ -270,6 +275,7 @@ RUN_STDLIB=(
   queue_bors_import.py
   queue_approval_poll.py
   rebase_handoff.py
+  import_repair.py
   scoped_repair_route.py
   rebase_budget.py
   review_sync_failure.py
@@ -351,7 +357,7 @@ RUN_STDLIB=(
 # special-cased python tests (handled explicitly in run_one)
 RUN_SPECIAL=(parity_selectors.py dashboard.py)
 # bash tests
-RUN_SH=(docker_entrypoint.sh lifecycle.sh)
+RUN_SH=(docker_entrypoint.sh docs_only.sh lifecycle.sh)
 # Deliberate manual checks: egress needs the bubble sandbox/proxy; the cross-repo
 # repair fixture needs Lean, Elixir and a bors checkout (see its module docstring).
 # The source-read fixture starts a disposable Forgejo given FORGEJO_BINARY.

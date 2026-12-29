@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -611,6 +612,140 @@ def test_dashboard_migrates_host_pref():
             os.environ["TAUCETI_ROADMAP_SKIP"] = old_skip
 
 
+async def test_loading_progress_status():
+    """Live progress reporting updates the loading header during initial load and refreshes,
+    ignores stale sequence numbers, and clears once loaded."""
+    step1_seen = threading.Event()
+    step2_seen = threading.Event()
+    finish = threading.Event()
+
+    def staged_loader(progress):
+        progress("surveying open PRs")
+        step1_seen.wait(timeout=5)
+        progress("updating overlap mirror")
+        step2_seen.wait(timeout=5)
+        finish.wait(timeout=5)
+        return fake_survey(), {}, ["algebra", "topology"]
+
+    app = tc._dashboard_app(CFG, loader=staged_loader)
+    try:
+        async with app.run_test() as pilot:
+            for _ in range(40):
+                if app.loading_stage == "surveying open PRs":
+                    break
+                await pilot.pause(0.02)
+            check("initial load shows first progress stage", app.loading_stage == "surveying open PRs")
+            hdr = str(app.query_one("#hdr").content.renderable)
+            check("header renders loading… with stage", "loading… surveying open PRs" in hdr)
+
+            # Stale sequence must not overwrite the current stage.
+            app._set_loading_stage(app._load_seq - 1, "stale stage")
+            check("stale progress stage ignored", app.loading_stage == "surveying open PRs")
+
+            step1_seen.set()
+            for _ in range(40):
+                if app.loading_stage == "updating overlap mirror":
+                    break
+                await pilot.pause(0.02)
+            check("initial load advances to second progress stage", app.loading_stage == "updating overlap mirror")
+            hdr = str(app.query_one("#hdr").content.renderable)
+            check("header renders updated stage", "loading… updating overlap mirror" in hdr)
+
+            step2_seen.set()
+            finish.set()
+            await await_survey(app, pilot)
+            check("loading cleared once survey lands", app.loading is False and app.loading_stage == "")
+
+            # Subsequent refresh shows refreshing… while keeping the loaded header.
+            step1_seen.clear()
+            step2_seen.clear()
+            finish.clear()
+            app._refresh()
+            for _ in range(40):
+                if app.loading_stage == "surveying open PRs":
+                    break
+                await pilot.pause(0.02)
+            hdr = str(app.query_one("#hdr").content.renderable)
+            check("subsequent refresh shows refreshing… stage", "refreshing… surveying open PRs" in hdr)
+            step1_seen.set()
+            step2_seen.set()
+            finish.set()
+            for _ in range(40):
+                if not app.loading:
+                    break
+                await pilot.pause(0.02)
+            check("subsequent refresh clears loading stage", app.loading is False and app.loading_stage == "")
+    finally:
+        step1_seen.set()
+        step2_seen.set()
+        finish.set()
+
+
+async def test_quit_responsive_during_slow_load():
+    """Pressing `q` while a slow survey thread is blocked must return immediately (daemon thread),
+    not wait for the abandoned survey to finish."""
+    started = threading.Event()
+    unblock = threading.Event()
+
+    def blocking_loader(progress):
+        progress("updating overlap mirror")
+        started.set()
+        unblock.wait(timeout=30)
+        return fake_survey(), {}, []
+
+    app = tc._dashboard_app(CFG, loader=blocking_loader)
+    t0 = time.monotonic()
+    try:
+        async with app.run_test() as pilot:
+            for _ in range(40):
+                if started.is_set():
+                    break
+                await pilot.pause(0.02)
+            check("slow survey thread started as daemon", bool(app._survey_thread and app._survey_thread.daemon))
+            await pilot.press("q")
+        elapsed = time.monotonic() - t0
+        check("q exits immediately without waiting for slow survey", elapsed < 2.0)
+        check("app marked closing on quit", app._dashboard_closing is True)
+    finally:
+        unblock.set()
+
+
+def test_survey_progress_callback():
+    """survey() reports major phases when a progress callback is provided."""
+    survey_mod = sys.modules["tauceti_worker.survey"]
+
+    stages = []
+
+    class FakeGH:
+        repo = "TauCetiProject/TauCeti"
+
+        def open_prs(self):
+            return []
+
+    class FakeRS:
+        def observe(self, _prs):
+            pass
+
+    cfg = SimpleNamespace(wid="tester", state=Path(_CFGDIR) / "state")
+    orig_me = survey_mod.me
+    survey_mod.me = lambda: "tester"
+    try:
+        sv = tc.survey(
+            cfg,
+            FakeGH(),
+            FakeRS(),
+            tc.Counters(cfg),
+            deep=True,
+            stages={"review"},
+            progress=stages.append,
+        )
+    finally:
+        survey_mod.me = orig_me
+    check("survey completed with progress callback", not sv.github_failed)
+    check("survey reported open PR fetch", "surveying open PRs" in stages)
+    check("survey reported review state check", "checking review state" in stages)
+
+
 async def run_all():
     await test_dashboard()
     await test_cursor_before_load()
@@ -626,6 +761,9 @@ async def run_all():
     await test_skip_dashboard()
     await test_umbrella_skip_dial()
     await test_persistent_workers_view()
+    await test_loading_progress_status()
+    await test_quit_responsive_during_slow_load()
+    test_survey_progress_callback()
 
 
 asyncio.run(run_all())

@@ -40,7 +40,7 @@ check(
         "exec",
         "--json",
         "--model",
-        "gpt-6.1-sol",
+        "gpt-6.2-sol",
         "-c",
         'model_reasoning_effort="high"',
         "-c",
@@ -236,11 +236,18 @@ try:
         parity_dir = Path(td) / "parity"
         tc.run_agent_proc(["claude"], env={}, logdir=parity_dir, label="agent-claude", provider="claude")
         logged_transcript = next(parity_dir.glob("agent-claude-*.log")).read_text()
+        run = tc.agents.take_last_agent_run()
+        check(
+            "the run record keeps the final message and the transcript file",
+            (run["final_text"], run["last_message"], run["transcript"]),
+            ("working", "working", str(next(parity_dir.glob("agent-claude-*.log")))),
+        )
         os.environ["TAUCETI_STREAM"] = "1"
         streamed = io.StringIO()
         with redirect_stdout(streamed):
             tc.run_agent_proc(["claude"], env={}, logdir=parity_dir, label="agent-claude", provider="claude")
         os.environ.pop("TAUCETI_STREAM")
+        check("a streamed run names no transcript file", tc.agents.take_last_agent_run().get("transcript"), None)
         check("logfile and --stream transcripts match", streamed.getvalue(), logged_transcript)
         check(
             "Bubble prelude survives normalization", logged_transcript.startswith("bubble bootstrap complete\n"), True
@@ -430,9 +437,9 @@ try:
         (host_home / ".codex").mkdir()
         (host_home / ".codex" / "config.toml").write_text('model = "gpt-5.6-luna"\n')
         tc.agents._host_home = lambda: host_home
-        check("Codex default ignores host model selection", tc.agents._codex_model(), "gpt-6.1-sol")
+        check("Codex default ignores host model selection", tc.agents._codex_model(), "gpt-6.2-sol")
         (host_home / ".codex" / "config.toml").write_text("not valid [")
-        check("invalid host model config is irrelevant", tc.agents._codex_model(), "gpt-6.1-sol")
+        check("invalid host model config is irrelevant", tc.agents._codex_model(), "gpt-6.2-sol")
         os.environ["TAUCETI_CODEX_MODEL"] = "operator-model"
         check("bubble Codex model operator override", tc.agents._codex_model(), "operator-model")
 finally:
@@ -491,7 +498,7 @@ tc.agents.CLAUDE_CMD = _saved
 check(
     "Bubble Codex inner command",
     tc.agent_inner_cmd("codex"),
-    "env OPENAI_API_KEY= ANTHROPIC_API_KEY= codex exec --json --model gpt-6.1-sol "
+    "env OPENAI_API_KEY= ANTHROPIC_API_KEY= codex exec --json --model gpt-6.2-sol "
     "-c 'model_reasoning_effort=\"high\"' -c 'model_reasoning_summary=\"detailed\"' "
     "-c show_raw_agent_reasoning=false --sandbox danger-full-access --skip-git-repo-check "
     '"$(cat /opt/round/prompt.txt)"',
