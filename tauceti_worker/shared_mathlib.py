@@ -252,8 +252,16 @@ def overlay_command(lower, upper, work, target, pool, *, lease_fd=None):
     return view_command([(lower, upper, work, target)], pool, lease_fd=lease_fd)
 
 
-def capability(directory=None):
-    """Exercise the actual filesystem, namespace, OverlayFS and bwrap flag support."""
+# A host busy unpacking caches can hold the probe's mounts for longer than any short limit.
+PROBE_SECONDS = 30
+PROBE_TRIES = 2
+
+
+def capability(directory=None, *, tries=PROBE_TRIES):
+    """Exercise the actual filesystem, namespace, OverlayFS and bwrap flag support.
+
+    A probe that ran out of time has not answered, so it is tried again in a fresh directory. Only a
+    probe that answered reports the host as unable to share."""
     if platform.system() != "Linux":
         return (
             False,
@@ -281,7 +289,7 @@ def capability(directory=None):
                     str(lower),
                 ],
                 capture_output=True,
-                timeout=10,
+                timeout=PROBE_SECONDS,
             )
             if (lower / "probe").read_text() != "shared":
                 return (
@@ -296,7 +304,15 @@ def capability(directory=None):
                     + "; administrator may need to allow unprivileged user namespaces or provide an OverlayFS-capable filesystem",
                 )
         return True, "rootless OverlayFS works; immutable lower with private copy-on-write builds"
-    except (Unavailable, OSError, subprocess.TimeoutExpired) as error:
+    except subprocess.TimeoutExpired as error:
+        if tries > 1:
+            return capability(directory, tries=tries - 1)
+        return (
+            False,
+            f"rootless OverlayFS probe gave no answer in {PROBE_TRIES} tries of {error.timeout:g} seconds:"
+            " the host was too busy to tell whether it can share Mathlib; retry when it is less loaded",
+        )
+    except (Unavailable, OSError) as error:
         return (
             False,
             f"rootless OverlayFS unavailable: {error}; use a local OverlayFS-capable filesystem and allow user namespaces",
