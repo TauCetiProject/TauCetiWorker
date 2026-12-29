@@ -969,6 +969,48 @@ class ActivityTests(unittest.TestCase):
                 self.assertNotIn("pass", state)
                 self.assertEqual(state["through"], self.now)
 
+    def test_forgejo_proxy_connect_and_tls_share_the_pass_deadline(self):
+        from tauceti_worker import activity_forgejo
+
+        handshake = threading.Event()
+        release = threading.Event()
+
+        class Proxy(http.server.BaseHTTPRequestHandler):
+            def do_CONNECT(self):
+                time.sleep(0.7)
+                self.send_response_only(200, "Connection established")
+                self.end_headers()
+                self.connection.settimeout(2)
+                if self.rfile.read(1) == b"\x16":  # TLS handshake record
+                    handshake.set()
+                    release.wait(3)  # never answer the ClientHello
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as server, contextlib.ExitStack() as stack:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            stack.callback(server.shutdown)
+            stack.callback(release.set)
+            proxy = f"http://127.0.0.1:{server.server_port}"
+            env = {"TAUCETI_FORGEJO_ORIGIN": "https://forgejo.invalid"}
+            with (
+                contextlib.closing(a._connect()) as db,
+                patch.dict(os.environ, {"https_proxy": proxy, "no_proxy": "localhost"}),
+                patch.object(urllib.request, "_opener", None),  # discover the proxy from the environment
+                patch.object(activity_forgejo, "DEADLINE", 1.2),
+            ):
+                errors = []
+                started = time.monotonic()
+                activity_forgejo.refresh(db, "machine", self.now, errors, env)
+                elapsed = time.monotonic() - started
+                self.assertTrue(handshake.is_set())
+                self.assertLess(elapsed, 1.6)  # reusing the pre-CONNECT timeout takes about 1.9s
+                self.assertEqual(errors, [])
+                state = activity_forgejo._checkpoint(db, activity_forgejo.repository(env).key)
+                self.assertEqual(state["pass"]["page"], 1)
+                self.assertNotIn("through", state)
+
     def test_slow_forgejo_overlap_and_end_page_can_use_separate_budgets(self):
         pages = [[1]]
         with self.forgejo(pages) as fake:
