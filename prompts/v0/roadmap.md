@@ -31,10 +31,10 @@ Once you have settled on a target, derive a short stable id for it and claim it 
 - **Target id:** `<slug>` = the target's most identifying phrase (its declaration name if it has one, else the key noun phrase of its statement/docstring), lowercased with every run of non-alphanumeric characters replaced by a single `-`. Keep it short and deterministic — another agent picking the *same* target should produce the *same* slug. Example: "the Galois group of a multiquadratic field is (ℤ/2)ⁿ" → `galois-group-multiquadratic-z2n`.
 - **Claim it:**
   ```
-  "__BIN__/claim.sh" acquire "author/<target-roadmap>/<slug>" 21600
+  "__BIN__/claim.sh" acquire "author/<target-roadmap>/<slug>" __CLAIM_LEASE__
   ```
   Exit `0` = it's yours, proceed. Exit `1` = another agent already holds it — pick a DIFFERENT target and claim that instead. Exit `2` = the claim could not be registered (the worker's claim namespace, shared with other workers or in your fork, is unreachable); stop without building or opening a PR and say so in one line. Every other worker on this host is likely seeing the same error at the same moment, and an unclaimed target is how several of them would author it at once; the worker retries later.
-- **Keep it only while you work on it.** `21600` is the claim's lifetime in seconds, as long as a round can last: nothing renews it, and a shorter one lapses while you build, which lets another worker author the same target. If you give the target up before opening a PR (you switch to another target, or you retreat without a PR), release it at once, so that it is not kept from other workers for hours:
+- **Keep it only while you work on it.** `__CLAIM_LEASE__` is the claim's lifetime in seconds, at least as long as a round can last: nothing renews it, and a shorter one lapses while you build, which lets another worker author the same target. If you give the target up before opening a PR (you switch to another target, or you retreat without a PR), release it at once, so that it is not kept from other workers for hours:
   ```
   "__BIN__/claim.sh" release "author/<target-roadmap>/<slug>"
   ```

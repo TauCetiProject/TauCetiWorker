@@ -130,6 +130,7 @@ from .constants import (
     REVIEW_PROVIDER_DOWN_EXIT,
     REVIEW_PUBLICATION_SUPERSEDED_EXIT,
     ROADMAP,
+    ROUND_TIMEOUT,
     SANDBOX_DEFAULT,
     TAUCETI,
 )
@@ -5194,6 +5195,15 @@ def core_rule(only: str, root: Path) -> str:
     return " and whose `metadata.toml` sets `core = true` (a prerequisite you switch to under the next rule need not be core)"
 
 
+def authoring_claim_lease() -> int:
+    """Seconds of lease a free-choice authoring agent asks for the claim it takes itself.
+
+    Nothing renews that claim, so it lasts as long as a round can (TAUCETI_ROUND_TIMEOUT), and as
+    long as the operator's CLAIM_TTL when that is longer: without a lifetime argument claim.sh
+    used CLAIM_TTL, and the prompt's argument must not shorten such a lease."""
+    return max(ROUND_TIMEOUT, CLAIM_TTL_S)
+
+
 def do_roadmap(w, sv, c, opts, bubble) -> int:
     os.environ["TAUCETI_VERIFY_POLICY"] = "ordinary"
     only = c.reason or "any"
@@ -5382,6 +5392,7 @@ other contributors' claims, or the hard rules of the repo.
                 TARGET_LIST=assignment,
                 LOCAL_VERIFICATION=local_verification("ordinary", bubble),
                 QUALITY_SCOPE=quality_scope(),
+                CLAIM_LEASE=authoring_claim_lease(),
                 BIN=wrapper_bin(bubble=True),
             ),
             opts,
@@ -5417,6 +5428,7 @@ other contributors' claims, or the hard rules of the repo.
         TARGET_LIST=assignment,
         LOCAL_VERIFICATION=local_verification("ordinary", bubble),
         QUALITY_SCOPE=quality_scope(),
+        CLAIM_LEASE=authoring_claim_lease(),
         BIN=wrapper_bin(),
     )
     from .activity import current_round_id

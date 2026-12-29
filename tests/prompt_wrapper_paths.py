@@ -94,6 +94,7 @@ CALL_SITES = {
         EXTRA_ROADMAP_PROMPT="",
         UMBRELLA="",
         TARGET_LIST="",
+        CLAIM_LEASE=28800,
         BIN="/bin",
         **VERIFY,
         **QUALITY,
@@ -290,9 +291,10 @@ def main():
         missing = [phrase for phrase in no_wait if phrase not in text]
         check(f"roadmap.md: never waits in-round for a landing (TAUCETI_VERIFY_HELPER={helper})", not missing)
 
-    # Nothing renews the claim an authoring agent takes itself, so the lease the prompt asks for lasts
-    # as long as a round can, and an agent that gives its target up releases it (issue 1400), in
-    # either variant.
+    # Nothing renews the claim an authoring agent takes itself, so the prompt asks for the lease the
+    # worker computed (work_units.authoring_claim_lease; tests/roadmap_claim_namespace.py reads it
+    # back from the stored claim), and an agent that gives its target up releases it (issue 1400),
+    # in either variant.
     for helper in ("0", "1"):
         environment = {k: v for k, v in os.environ.items() if k != "TAUCETI_VERIFY_HELPER"}
         environment["TAUCETI_VERIFY_HELPER"] = helper
@@ -300,8 +302,8 @@ def main():
             text = fill_prompt(PROMPTS / "roadmap.md", **CALL_SITES["roadmap.md"])
         lease = re.search(r'^ *"/bin/claim\.sh" acquire "author/<target-roadmap>/<slug>" (\d+)$', text, re.M)
         check(
-            f"roadmap.md: the authoring claim lasts a whole round (TAUCETI_VERIFY_HELPER={helper})",
-            lease is not None and int(lease[1]) >= tc.constants.ROUND_TIMEOUT,
+            f"roadmap.md: the authoring claim asks for the worker's lease (TAUCETI_VERIFY_HELPER={helper})",
+            lease is not None and lease[1] == "28800" and "`28800` is the claim's lifetime in seconds" in text,
         )
         check(
             f"roadmap.md: a target given up is released (TAUCETI_VERIFY_HELPER={helper})",
