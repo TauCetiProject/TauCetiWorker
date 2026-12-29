@@ -63,29 +63,20 @@ def _signed(comments, signers):
 # ============================================================================
 
 META_RE = re.compile(r"<!--tauceti-meta:v1 (.*?)-->", re.S)
-# Contest answers the review engine posts in-thread: <!--tauceti-reply:RUBRIC:through:ID-->.
-REPLY_THROUGH_RE = re.compile(r"<!--tauceti-reply:[a-z][a-z-]*:through:(\d+)-->")
 
 
-def contest_answer_through(comments) -> int:
-    """Highest author-reply id a contest-answer marker on this PR has closed, or 0."""
-    best = 0
-    for comment in comments or []:
-        match = REPLY_THROUGH_RE.search((comment or {}).get("body") or "")
-        if match:
-            best = max(best, int(match.group(1)))
-    return best
-
-
-def scoreboard_at_head(comments, head: str):
+def scoreboard_at_head(comments, head: str, signers=None):
     """Newest completed scoreboard whose meta `head_sha` is `head`, or None.
 
     `scoreboard()` returns the newest board at any head. Contest eligibility has to
     follow the verdict published at the head under review: an older board's
     `replies_through` does not answer replies posted after that earlier review.
+    When `signers` is set, only boards that set counts are eligible, matching
+    `gh_meta()` and Review's scoreboard reader.
     """
     if not head:
         return None
+    comments = _signed(comments, signers)
     marked = [
         c
         for _, c in sorted(
@@ -109,14 +100,13 @@ def scoreboard_at_head(comments, head: str):
     return None
 
 
-def contest_is_pending(reply, meta, head: str, *, marker_through: int = 0, published_at=None, parse_time=None) -> bool:
+def contest_is_pending(reply, meta, head: str, *, published_at=None, parse_time=None) -> bool:
     """Whether `reply` is an author contest the published verdict at `head` has not answered.
 
     The review engine's preparation check uses the current-head scoreboard's
-    `replies_through`. A contest-answer marker is the same watermark written on the
-    thread. A board for another head is ignored: its watermark belongs to that earlier
-    review. When neither watermark is available, a reply older than `published_at`
-    was already present for the round that recorded the unchanged verdict.
+    `replies_through`. A board for another head is ignored: its watermark belongs to
+    that earlier review. When that watermark is unavailable, a reply older than
+    `published_at` was already present for the round that recorded the unchanged verdict.
     """
     if not isinstance(reply, dict) or not isinstance(reply.get("id"), int):
         return False
@@ -125,8 +115,6 @@ def contest_is_pending(reply, meta, head: str, *, marker_through: int = 0, publi
         value = meta.get("replies_through")
         if isinstance(value, int):
             through = value
-    if isinstance(marker_through, int) and marker_through > 0:
-        through = marker_through if through is None else max(through, marker_through)
     if through is not None:
         return reply["id"] > through
     if published_at is None:
@@ -708,49 +696,36 @@ class ReviewState:
 
     # --- predicates over the meta (the cascade's clean-head / blocking rules) ---
     def published_at_head(self, pr: int, head: str, *, force: bool = False) -> Meta:
-        """The newest completed scoreboard published at `head`, ignoring boards for other heads.
+        """The newest completed signed scoreboard published at `head`, ignoring boards for other heads.
 
-        Survey facts keep the newest board at any head. A reviewer worker may then replace
-        that with an older signed board. Contest eligibility follows the verdict at this
-        head, which is what the review engine's preparation check reuses.
+        `gh_meta()` already applies the signer filter and returns the newest counted board
+        at any head. When that board is at `head`, it is the verdict contest eligibility
+        follows. Otherwise the counted board at this head is read from history through
+        the same cache-only budget as every other survey read.
         """
-        if force:
-            self._survey_facts.pop(pr, None)
-        facts = None if force else self._survey_facts.get(pr)
-        if facts and facts.get("issue_complete"):
-            meta = facts.get("meta") if isinstance(facts.get("meta"), dict) else {}
-            if str(meta.get("head_sha") or "") == head:
-                return self._meta(compact_meta(meta) or meta, "fresh")
-            # Complete facts keep only the newest board. If that board is for another
-            # head, this head has no published verdict in the survey snapshot.
+        newest = self.gh_meta(pr, force=force)
+        if newest.provenance in {"deferred", "stale", "fetch_failed"}:
+            if str((newest.data or {}).get("head_sha") or "") == head:
+                return newest
+            return self._meta({}, newest.provenance)
+        if str((newest.data or {}).get("head_sha") or "") == head:
+            return newest
+        if newest.provenance == "missing" or not newest.data:
             return self._meta({}, "missing")
+
+        def read():
+            return self._issue_comments(pr, force=force)
+
         try:
-            comments, _ = self._issue_comments(pr, force=force)
+            comments, _ = self._budgeted(pr, read, force)
         except _Deferred:
             return self._meta({}, "deferred")
         if comments is None:
             return self._meta({}, "fetch_failed")
-        found = scoreboard_at_head(comments, head)
+        found = scoreboard_at_head(comments, head, self._signers())
         if found is None:
             return self._meta({}, "missing")
         return self._meta(compact_meta(found) or found, "fresh")
-
-    def contest_marker_through(self, pr: int, *, force: bool = False) -> int:
-        """Highest reply id closed by a contest-answer marker, or 0 if unread or none."""
-        if force:
-            self._survey_facts.pop(pr, None)
-
-        def read():
-            with read_context(fresh=force, revision=self._observed.get(pr, "")):
-                return self.gh.review_comments(pr)
-
-        try:
-            comments = self._budgeted(pr, read, force)
-        except _Deferred:
-            return 0
-        if comments is None:
-            return 0
-        return contest_answer_through(comments)
 
     def board_reviewed_at(self, pr: int, head: str, meta: dict | None = None) -> bool:
         """Whether `meta` is a completed published verdict for `head`."""

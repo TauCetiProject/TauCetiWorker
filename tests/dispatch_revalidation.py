@@ -64,6 +64,16 @@ class FakeRS:
         self.forced.append(("contest", force))
         return self._contest
 
+    def published_at_head(self, pr, head, *, force=False):
+        self.forced.append(("published", force))
+        if str(self.meta.data.get("head_sha") or "") == head:
+            return self.meta
+        return tc.Meta({}, "missing")
+
+    def board_reviewed_at(self, pr, head, meta=None):
+        meta = meta if isinstance(meta, dict) else self.meta.data
+        return str(meta.get("head_sha") or "") == head and self._clean_head == head
+
 
 class FakeGH:
     """The PR itself as a live re-read sees it, plus the reaction claim on a contested reply."""
@@ -180,6 +190,20 @@ check(
     ),
     False,
 )
+older_meta = FakeRS(
+    meta=tc.Meta({"head_sha": "older", "replies_through": 3}, "fresh"),
+    clean_head=HEAD,
+    contest={"id": 7, "rubric": "reuse"},
+)
+older_meta.published_at_head = lambda pr, head, force=False: (
+    older_meta.forced.append(("published", force)) or tc.Meta({"head_sha": HEAD, "replies_through": 7}, "fresh")
+)
+check(
+    "a contest answered on the current-head board is declined even if gh_meta is an older head",
+    still("review", older_meta, contest_c),
+    False,
+)
+check("...having asked for the current-head board live", ("published", True) in older_meta.forced, True)
 check(
     "a contest a peer has just claimed with an emoji is declined",
     still(
