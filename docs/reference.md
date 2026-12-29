@@ -99,9 +99,11 @@ to pin a namespace of your own anyway, for instance to keep two fleets under
 different `gh` accounts from contending with each other. Free-choice roadmap
 agents on the GitHub host path receive that resolved namespace for their own
 `author/<area>/<slug>` claims; a failed namespace lookup falls back to the
-already selected authoring fork. With a target list, the worker takes its claim
-before launching the agent instead. Native sources retain their own claim
-wrapper and source identity.
+already selected authoring fork. Nothing renews such a claim, so the prompt has
+the agent ask for a lease as long as a round's limit (21600 seconds) and release
+it when it gives the target up. With a target list, the worker takes its claim
+before launching the agent instead, and renews it. Native sources retain their
+own claim wrapper and source identity.
 
 Claims are cooperative. Honouring one only avoids duplicate work; the guarantee
 that two workers cannot clobber each other's branch is the `--force-with-lease`

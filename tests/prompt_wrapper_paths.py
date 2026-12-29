@@ -290,6 +290,24 @@ def main():
         missing = [phrase for phrase in no_wait if phrase not in text]
         check(f"roadmap.md: never waits in-round for a landing (TAUCETI_VERIFY_HELPER={helper})", not missing)
 
+    # Nothing renews the claim an authoring agent takes itself, so the lease the prompt asks for lasts
+    # as long as a round can, and an agent that gives its target up releases it (issue 1400), in
+    # either variant.
+    for helper in ("0", "1"):
+        environment = {k: v for k, v in os.environ.items() if k != "TAUCETI_VERIFY_HELPER"}
+        environment["TAUCETI_VERIFY_HELPER"] = helper
+        with patch.dict(os.environ, environment, clear=True):
+            text = fill_prompt(PROMPTS / "roadmap.md", **CALL_SITES["roadmap.md"])
+        lease = re.search(r'^ *"/bin/claim\.sh" acquire "author/<target-roadmap>/<slug>" (\d+)$', text, re.M)
+        check(
+            f"roadmap.md: the authoring claim lasts a whole round (TAUCETI_VERIFY_HELPER={helper})",
+            lease is not None and int(lease[1]) >= tc.constants.ROUND_TIMEOUT,
+        )
+        check(
+            f"roadmap.md: a target given up is released (TAUCETI_VERIFY_HELPER={helper})",
+            '"/bin/claim.sh" release "author/<target-roadmap>/<slug>"' in text,
+        )
+
     # 8) Agents run every check by default (TAUCETI_FULL_QUALITY unset or 1), and only the duplicate and
     # proof-length checks, declining the others, when the operator chose --not-full-quality
     # (TAUCETI_FULL_QUALITY=0), in every quality-pass prompt of either variant.
