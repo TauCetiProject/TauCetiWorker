@@ -386,11 +386,9 @@ other top-level key is an error, as is any unrecognized field inside a
 | `roadmap_extra_identities` | string list | `[]` | Extra GitHub logins whose claimed intentions count as this worker's own |
 | `extra_roadmap_prompt` | string | unset | Operator guidance rendered into the roadmap prompt, steering target choice within the designated roadmap. Not blank, at most 4096 characters; other phases ignore it |
 | `respect_claims` | bool | `true` | Whether to avoid intentions others have claimed |
+| `own_branches` | string | unset | Regular expression searched in a pull request's head branch name. When set, `rebase`, `fix`, `fix-ci`, `bump`, and `lint-repair` take only matching pull requests, and `max_open_prs` counts only this account's matching ones; reviews are unaffected, but automatic closure takes only matching pull requests. For an account that several operators share: roadmap branches end in `-<worker id>`, so `-(alpha\|beta)$` selects the work of the workers `alpha` and `beta`. Rejected by `apply --check` if malformed |
 | `full_quality` | bool | unset | Whether agents run every quality-pass check of the PR template. `true`: all five, even when the manager's environment or `env` sets `TAUCETI_FULL_QUALITY=0` (the worker is launched with `--full-quality`). `false`: only Q1, Q2 and Q5 run, and each other line reads `declined — not run` (`--not-full-quality`). Unset: as that environment says, which means all five when it is unset too. `tauceti workers` keeps an explicit value as written |
 | `reactions` | bool | `true` | Whether a contest re-review is claimed with a 👀 on GitHub as well as in the shared GitHub state directory; `false` keeps the claim only in that directory (`--no-reactions`); no effect on a Forgejo source, which coordinates with Git leases |
-`add` cannot set `roadmap_extra_identities`, `respect_claims`, `reactions`,
-the `progress_*` keys, or `restart`, and always writes `enabled = true`. Use
-`workers edit` for those.
 | `source` | string | unset | Supplementary repository directory or URL. Requires `roadmap` in `only` and a non-empty `roadmap_only` |
 | `author_model` | string | unset | Exact authoring model. Requires an `agent` other than `auto` |
 | `author_effort` | string | unset | Authoring reasoning effort for Codex, Claude, Antigravity, Kiro, or Grok. Requires an explicit `agent` |
@@ -1007,11 +1005,9 @@ entry with `enabled = true`.
 | `--stream` | `stream` |
 | `--isolate-home` | `isolate_home`; useful when the id is `default` |
 
-`add` cannot set `roadmap_extra_identities`, `respect_claims`, the `progress_*` keys, or `restart`, and
-always writes `enabled = true`. Use `workers edit` for those.
-`add` cannot set `roadmap_extra_identities`, `respect_claims`, `reactions`,
-or `restart`, and always writes `enabled = true`. Use `workers edit` for
-those.
+`add` cannot set `roadmap_extra_identities`, `respect_claims`, `own_branches`,
+`reactions`, the `progress_*` keys, or `restart`, and always writes
+`enabled = true`. Use `workers edit` for those.
 
 ## Actions
 
