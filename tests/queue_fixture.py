@@ -2446,6 +2446,45 @@ class MissingSource(QueueFixture):
     def rechecks(self):
         return self.controller.store.count("journal", {"kind": "missing-source-recheck"})
 
+    def test_blob_ids_preserve_unusual_paths_even_without_git_batch_z(self):
+        name = "TauCeti/Line\r\nBreak\t[1].lean"
+        head = self.approve(101, {name: "module\n", "TauCeti/Plain.lean": "module\n"})
+        self.tick()
+        plain = f"{head}:TauCeti/Plain.lean"
+        odd = f"{head}:{name}"
+        absent = f"{head}:TauCeti/Missing\nFile.lean"
+        separator = f"{head}:TauCeti/Missing\u2028File.lean"
+        oid = self.controller._blob_ids([plain])[plain]
+        self.assertTrue(oid)
+        expected = {plain: oid, odd: oid, absent: "", separator: ""}
+        self.assertEqual(self.controller._blob_ids(list(expected)), expected)
+        original = chain._git
+
+        def older_git(repo, *args, **kwargs):
+            if "-Z" in args:
+                return types.SimpleNamespace(returncode=129)
+            return original(repo, *args, **kwargs)
+
+        with patch.object(chain, "_git", side_effect=older_git):
+            # Even a batch larger than the command line limit must use stdin.
+            expected.update({f"{head}:TauCeti/{i}\r\n{'x' * 220}.lean": "" for i in range(10000)})
+            self.assertEqual(self.controller._blob_ids(list(expected)), expected)
+
+    def test_newline_importer_does_not_block_other_refusals_after_restart(self):
+        for number, name in ((101, "Line\nBreak"), (102, "Ordinary")):
+            self.approve(number, {f"TauCeti/{name}.lean": "module\nimport TauCeti.Later\n"})
+        self.tick(2)
+        for number in (101, 102):
+            self.assertTrue(self.refused(number))
+        self.controller = reopen_controller(self.root, self.github, self.repo, self.clock)
+        self.addCleanup(self.controller.store.close)
+        self.controller.recover()
+        self.repo.advance_main({"TauCeti/Later.lean": "module\ndef later := 1\n"})
+        self.tick(2)
+        self.assertEqual(self.rechecks(), 2)
+        for number in (101, 102):
+            self.assertEqual(self.states(number), ["inserted"])
+
     def test_refused_import_is_readmitted_at_its_age_once_main_gains_the_source(self):
         self.approve(101, {"TauCeti/Consumer.lean": "module\nimport TauCeti.Later\n"})
         self.tick(2)

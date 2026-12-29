@@ -43,7 +43,8 @@ def imports(text: str) -> list[str]:
     from .repair_context import _strip_comments
 
     out = []
-    for line in _strip_comments(text.splitlines()):
+    # Lean line comments end at LF. splitlines() also treats e.g. U+2028 inside a comment as a newline.
+    for line in _strip_comments(text.split("\n")):
         line = line.strip()
         if not line or line in ("module", "prelude"):
             continue

@@ -5970,17 +5970,15 @@ class Controller:
         def provider(module: str) -> str:
             return module.replace(".", "/") + ".lean"
 
-        # `cat-file --batch-check` reads one spec per line, so a path with a line break cannot be asked.
-        askable = [(path, module) for path, module in gaps if not any(c in path + module for c in "\r\n")]
         commits = [since, head, *([tip] if tip else [])]
         try:
             ids = self._blob_ids(
-                [f"{c}:{p}" for path, module in askable for c in commits for p in (path, provider(module))]
+                [f"{c}:{p}" for path, module in gaps for c in commits for p in (path, provider(module))]
             )
         except chain.ChainError:
             return None
         inherited = set()
-        for path, module in askable:
+        for path, module in gaps:
             importer = ids.get(f"{head}:{path}", "")
             if not importer or importer != ids.get(f"{since}:{path}", ""):
                 continue
@@ -6067,14 +6065,52 @@ class Controller:
         )
 
     def _blob_ids(self, specs: list[str]) -> dict[str, str]:
-        """The blob id at each `commit:path` in `specs`, "" where there is none, in one `cat-file` call."""
+        """Batch the blob IDs for commit:path specs, returning "" for non-blobs and missing paths."""
         specs = sorted(set(specs))
         if not specs:
             return {}
+        # A missing object echoes the full spec, so both directions need unambiguous framing.
+        # Retain the older Git protocol for ordinary paths and split only on its actual delimiter.
+        nul = any("\n" in spec or "\r" in spec for spec in specs)
+        sep = "\0" if nul else "\n"
         result = chain._git(
-            self.clone, "cat-file", "--batch-check=%(objectname) %(objecttype)", input="\n".join(specs) + "\n"
+            self.clone,
+            "cat-file",
+            "--batch-check=%(objectname) %(objecttype)",
+            *(["-Z"] if nul else []),
+            input=sep.join(specs) + sep,
         )
-        lines = result.stdout.splitlines() if result.returncode == 0 else []
+        if nul and result.returncode == 129:
+            # Older Git supports NUL input (-z) but still ends responses with LF. A missing
+            # path is echoed verbatim, so consume that exact record before looking for LF.
+            # Use bytes to preserve CRLF, and keep even large batches off the command line.
+            try:
+                raw = self._planner().git(
+                    "cat-file",
+                    "--batch-check=%(objectname) %(objecttype)",
+                    "-z",
+                    data=("\0".join(specs) + "\0").encode(),
+                )
+            except (OSError, subprocess.SubprocessError) as error:
+                raise chain.ChainError(f"git cat-file --batch-check failed: {error}") from error
+            ids = {}
+            pos = 0
+            for spec in specs:
+                missing = spec.encode() + b" missing\n"
+                if raw.startswith(missing, pos):
+                    ids[spec] = ""
+                    pos += len(missing)
+                    continue
+                end = raw.find(b"\n", pos)
+                match = re.fullmatch(rb"([0-9a-f]+) (blob|tree|commit|tag)", raw[pos:end])
+                if end < 0 or not match:
+                    raise chain.ChainError("unexpected git cat-file --batch-check record")
+                ids[spec] = match[1].decode() if match[2] == b"blob" else ""
+                pos = end + 1
+            if pos != len(raw):
+                raise chain.ChainError("extra git cat-file --batch-check output")
+            return ids
+        lines = result.stdout.removesuffix(sep).split(sep) if result.returncode == 0 else []
         if len(lines) != len(specs):
             raise chain.ChainError(f"git cat-file --batch-check failed: {result.stderr.strip()}")
         ids = {}

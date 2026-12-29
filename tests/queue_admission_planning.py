@@ -186,6 +186,12 @@ class ImportGaps(unittest.TestCase):
         )
         self.assertEqual(self.gaps(tree), (frozenset(), None))
 
+    def test_unicode_separator_does_not_end_line_comment_during_gap_confirmation(self):
+        # The block comment triggers a candidate for the absent module, forcing header confirmation.
+        source = "-- note\u2028import TauCeti.Gone\n/-\nimport TauCeti.Gone -- example\n-/\ndef x := 1\n"
+        tree, _ = self.tree({"TauCeti/A.lean": source})
+        self.assertEqual(self.gaps(tree), (frozenset(), None))
+
     def test_grep_records_with_newlines_in_paths_and_no_final_source_newline(self):
         path = "TauCeti/Line\nBreak.lean"
         tree, _ = self.tree({path: "import TauCeti.Gone"})
