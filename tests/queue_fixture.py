@@ -2789,6 +2789,19 @@ class InsertionRepair(QueueFixture):
         self.assertEqual(self.controller.store.count("tasks"), 0)
         admission.withdraw.assert_not_called()
 
+    def test_unread_candidate_header_does_not_authorise_insertion_repair(self):
+        self.approve(
+            101,
+            {
+                "TauCeti/Shared.lean": "conflict\n",
+                "TauCeti/Uses.lean": "import TauCeti.Missing\n--" + "x" * admission_planning.MAX_FILE_BYTES,
+            },
+            start=self.base,
+        )
+        self.tick()
+        self.assertEqual(self.controller.inputs()[0]["reason"], "conflicts-with-main")
+        self.assertEqual(self.controller.store.count("tasks"), 0)
+
     def test_bad_import_on_the_approved_tree_does_not_create_a_repair(self):
         self.approve(
             101, {"TauCeti/Shared.lean": "conflict\n", "TauCeti/Uses.lean": "import TauCeti.Missing\n"}, start=self.base

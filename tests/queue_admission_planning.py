@@ -161,7 +161,7 @@ class ImportGaps(unittest.TestCase):
             },
             start=base_sha,
         )
-        self.assertEqual(self.gaps(big), (frozenset(), None))
+        self.assertEqual(self.gaps(big), (frozenset(), "unavailable import header: TauCeti/Big.lean"))
 
     def test_gap_memo_is_bounded(self):
         _, base_sha = self.tree({"TauCeti/A.lean": "module\n"})

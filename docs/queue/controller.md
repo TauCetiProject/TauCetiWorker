@@ -219,6 +219,8 @@ The controller squashes the approved GitHub head on its unique
 merge base with current main and checks that replaying that one commit reproduces the conflict.
 An opt-out, control input, emergency, disabled publication, zero repair concurrency, unsupported scope, unavailable
 import scan or new import gap on the source chain keeps the ordinary refusal path.
+If the existing scan cannot read a candidate header on either side, ordinary
+admission still uses known gaps, but the trial does not start a repair.
 The controller rechecks the live PR and admission, then records the member and a
 `rebase_conflict` task atomically. The batch accepts no further inputs on that initial
 tree. The task waits for publication of both the batch and input refs before a worker

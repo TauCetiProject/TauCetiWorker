@@ -18,9 +18,9 @@ from pathlib import Path
 from tauceti_tools.forge import RepositoryRef
 from tauceti_tools.roadmap_labels import label_key
 
-from . import peer_claims
+from . import incidents, peer_claims
 from .bump_push import service as bump_push_service
-from .config import Config, log, roadmap_only, roadmap_skip
+from .config import Config, log, progress_skip, progress_strategy, roadmap_only, roadmap_skip
 from .config import max_open_prs as configured_max_open_prs
 from .constants import (
     AUTO_STAGES,
@@ -43,6 +43,7 @@ from .constants import (
     PROGRESS,
     PROGRESS_ATTEMPT_GAP,
     PROGRESS_ERROR_KEY,
+    PROGRESS_FLAGS_KEY,
     PROGRESS_REF,
     PROGRESS_TTL,
     REVIEW_AFFINITY_GRACE_S,
@@ -347,6 +348,16 @@ class PRInfo:
         return self.build_success or (self.self_tested and not self.scope_failed)
 
     @property
+    def review_ready_at(self) -> int | None:
+        """When this head became reviewable, or None when unknown: when its `build` status was posted.
+
+        A self-tested head skips PR CI and never gets that status, so its last update stands in: a push,
+        label or comment restarts the clock, which can only understate the wait."""
+        if self.build_status_at is None and self.self_tested:
+            return _parse_iso8601(self.updated_at)
+        return self.build_status_at
+
+    @property
     def needs_ci_repair(self) -> bool:
         return self.build_failed and not self.self_tested
 
@@ -422,7 +433,10 @@ class Candidate:
     ready_at: int | None = None  # when this exact review unit became actionable
     preferred_reviewer: str = ""  # latest scoreboard publisher; gets a short first refusal
     rebase_budget_key: str = ""  # immutable budget chosen by this survey, including its verified progress epoch
+    budget_unread: bool = False  # attempts set to the cap only because the stored count could not be read
     foreign_repair_base: str = ""  # explicit one-PR operator scope; never adds the fork to other stages
+    import_repair: bool = False  # keep ordinary CI on every publication from the import-only route
+    live_conflict: bool = False  # set only by dispatch's fresh check of the selected head
     bump_integration_failure: bool = False
     bump_pending: bool = False  # an automatic bump taken before its build finished
     automatic_bump: bool = False  # the review bot's own bump PR, whose red head has unlimited rounds
@@ -840,6 +854,25 @@ def progress_argv(state: Path, *args: str) -> list[str]:
     ]
 
 
+def progress_flags_reason() -> str:
+    return (
+        f"{PROGRESS} at {PROGRESS_REF[:12]} rejected the `plan` flags that progress_strategy and "
+        "progress_skip add; set TAUCETI_PROGRESS_REF to a revision that has them, or unset both "
+        f"settings (not retried on this revision; clear state/{PROGRESS_FLAGS_KEY} to retry)"
+    )
+
+
+def progress_poll_wait(cfg: Config, counters: Counters, delay: float, reason: str) -> None:
+    """Under the threshold strategy, hold the next plan for `delay` seconds and keep why for the survey."""
+    counters.write("progress-poll-at", int(time.time() + delay))
+    try:
+        cache = cfg.state / "cache" / "progress-poll.json"
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps({"reason": reason}))
+    except OSError:
+        pass
+
+
 def progress_due(cfg: Config, counters: Counters) -> tuple[bool, str]:
     """Is a roadmap progress report due? `(due, reason)`.
 
@@ -869,10 +902,15 @@ def progress_due(cfg: Config, counters: Counters) -> tuple[bool, str]:
         if prepared["actor"] != selected:
             return False, "prepared progress belongs to another GitHub actor"
         if prepared.get("retry_at", 0) > time.time():
+            if prepared.get("place"):
+                return False, "prepared progress report waiting for a place under progress_max_open"
             return False, "prepared progress publication waiting for reconciliation"
         return True, "prepared progress report ready to resume publication"
     if (cfg.state / "progress/work/publication.json").exists():
         return False, "prepared progress receipt needs recovery; files preserved"
+    threshold = progress_strategy() == "threshold"
+    if (threshold or progress_skip()) and counters.read(PROGRESS_FLAGS_KEY):
+        return False, progress_flags_reason()
     if (retry_at := counters.read("progress-docs-retry-at")) > time.time():
         when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(retry_at))
         return (
@@ -883,7 +921,7 @@ def progress_due(cfg: Config, counters: Counters) -> tuple[bool, str]:
         return False, "progress mechanical work is cooling down; prose cadence remains unspent"
     cache = cfg.state / "cache" / "progress-due.json"
     try:
-        if cache.exists() and (time.time() - cache.stat().st_mtime) < PROGRESS_TTL:
+        if not threshold and cache.exists() and (time.time() - cache.stat().st_mtime) < PROGRESS_TTL:
             d = json.loads(cache.read_text())
             return bool(d.get("due")), str(d.get("reason") or "")
     except (OSError, ValueError):
@@ -901,6 +939,17 @@ def progress_due(cfg: Config, counters: Counters) -> tuple[bool, str]:
             f"progress rounds have failed {counters.read(PROGRESS_ERROR_KEY)}x; "
             f"backing off (clear state/{PROGRESS_ERROR_KEY} to retry)"
         )
+
+    if threshold:
+        # No `due` here: the strategy has no project-wide cadence to ask about. The round's `plan` is
+        # the poll, and the round sets when the next one is worth making (progress_poll_wait).
+        if (poll_at := counters.read("progress-poll-at")) > time.time():
+            try:
+                reason = str(json.loads((cfg.state / "cache" / "progress-poll.json").read_text())["reason"])
+            except (OSError, ValueError, KeyError, TypeError):
+                reason = "no roadmap qualified at the last threshold plan"
+            return False, f"{reason}; next plan after {time.strftime('%H:%M UTC', time.gmtime(poll_at))}"
+        return True, "threshold plan: looking for a roadmap to report on"
 
     try:
         proc = subprocess.run(progress_argv(cfg.state, "due"), capture_output=True, text=True, timeout=300)
@@ -974,6 +1023,11 @@ def _umbrella_reader(read_survey, umbrella):
     return read
 
 
+def _report_progress(progress, stage: str) -> None:
+    if progress is not None:
+        progress(stage)
+
+
 def survey(
     cfg: Config,
     gh: GitHub,
@@ -987,6 +1041,7 @@ def survey(
     count_all_roadmaps=False,
     cached_only=False,
     umbrella=None,
+    progress=None,
 ) -> Survey:
     """Classify relevant open PRs per enabled work-kind, without writes or model work.
 
@@ -1028,6 +1083,7 @@ def survey(
     if seed := getattr(rs, "seed_survey", None):
         seed()
     try:
+        _report_progress(progress, "surveying open PRs")
         from .github_state import read_survey
 
         if sv.umbrella is not None:
@@ -1106,6 +1162,7 @@ def survey(
         compact=compact,
         cached_only=cached_only,
         allow_queue_owned=bool(numbers),
+        progress=progress,
     )
     if deep:
         from .github_transport import event
@@ -1140,6 +1197,7 @@ def classify_survey(
     supports_external_repair=True,
     pending=None,
     allow_queue_owned=False,
+    progress=None,
 ):
     """One scheduling policy over normalized inventory and source capabilities.
 
@@ -1149,6 +1207,7 @@ def classify_survey(
     from .review_runtime import pending_reviews
 
     enabled = set(enabled)
+    source = incidents.source_of(gh)
     pending = (pending_reviews(cfg) if deep else set()) if pending is None else pending
     prs = sv.open_prs
 
@@ -1231,18 +1290,25 @@ def classify_survey(
             and p.mergeable != "CONFLICTING"
             and "needs-rebase" in labels
             and not facts.get(p.number, {}).get("issue_complete")
+            and not isinstance(gh, GitHub)
         ):
             gaps.add(p.number)
             continue
-        handoff = foreign or (
-            p.mergeable != "CONFLICTING"
-            and "needs-rebase" in labels
-            and (
-                p.head_oid in rs._survey_facts[p.number]["rebase_heads"]
-                if getattr(rs, "_survey_facts", {}).get(p.number, {}).get("issue_complete")
-                else gh.rebase_requested(p.number, p.head_oid)
-            )
-        )
+        handoff = foreign
+        pending_handoff = False
+        if not foreign and p.mergeable != "CONFLICTING" and "needs-rebase" in labels:
+            compact = getattr(rs, "_survey_facts", {}).get(p.number, {})
+            handoff = compact.get("issue_complete") and p.head_oid in compact["rebase_heads"]
+            # Old compact records deliberately omit import-specific requests. A negative
+            # generic match cannot rule them out. Planning-only passes may not go online.
+            if not handoff and (not compact.get("issue_complete") or isinstance(gh, GitHub)):
+                if cached_only:
+                    gaps.add(p.number)
+                    # The cache is a scheduling hint only. Dispatch requires a fresh
+                    # exact-head request (or an independently verified Git conflict).
+                    pending_handoff = handoff = True
+                else:
+                    handoff = gh.rebase_requested(p.number, p.head_oid)
         # Healthy tended PRs must be observed too: they replenish the budget
         # before a later main change makes them conflicting again. Test doubles
         # without persistent state retain the legacy counter interface.
@@ -1269,12 +1335,15 @@ def classify_survey(
         if p.mergeable != "CONFLICTING":
             if not handoff:
                 continue
-            reason = "authenticated request for integration repair"
+            reason = (
+                "check integration repair request"
+                if pending_handoff
+                else "authenticated request for integration repair"
+            )
         c = Candidate(p.number, p.head_oid, reason)
         if foreign:
             c.foreign_repair_base = integration
             c.reason = "explicitly scoped foreign-fork integration repair"
-        unreadable = False
         try:
             if budget_error:
                 raise RebaseBudgetUnavailable(budget_error)
@@ -1288,15 +1357,17 @@ def classify_survey(
         except RebaseBudgetUnavailable as error:
             c.reason = f"{reason}; {error}"
             c.attempts = MAX_REBASE_ATTEMPTS
-            unreadable = True
+            c.budget_unread = True
         c.budget = 1 if foreign else MAX_REBASE_ATTEMPTS
-        if c.attempts >= c.budget and not (foreign or handoff or unreadable) and sv.owns(p):
+        if held := incidents.declined("rebase", p.number, p.head_oid, source):
+            c.reason = incidents.HELD
+        elif c.attempts >= c.budget and not (foreign or handoff or c.budget_unread) and sv.owns(p):
             # Dispatch closes it after re-reading the budget, the claim and the live PR.
             c.final_resolution = True
             c.reason = "rebase attempts spent; close the authored PR"
             sv.rebaseable.actionable.append(c)
             continue
-        (sv.rebaseable.suppressed if c.attempts >= c.budget else sv.rebaseable.actionable).append(c)
+        (sv.rebaseable.suppressed if held or c.attempts >= c.budget else sv.rebaseable.actionable).append(c)
 
     # 2) review: non-draft, build-green. Eligible when the head is NOT cleanly reviewed (a new commit
     #    or an errored round → normal review; no round budget here, CI retires a non-converging PR),
@@ -1326,6 +1397,8 @@ def classify_survey(
         else:
             sv.reviewable.actionable.append(c)
 
+    if deep and enabled & {"review", "fix"}:
+        _report_progress(progress, "checking review state")
     scope = peer_claims.scope_of(gh)
     for p in nondraft if "review" in enabled else []:
         if {label.lower() for label in p.labels} & {"hold", "wip", "human", "on-hold"}:
@@ -1352,7 +1425,7 @@ def classify_survey(
             if published_at is None:
                 sv.reviewable.actionable.append(
                     Candidate(
-                        p.number, p.head_oid, "ready for review, head not cleanly reviewed", ready_at=p.build_status_at
+                        p.number, p.head_oid, "ready for review, head not cleanly reviewed", ready_at=p.review_ready_at
                     )
                 )
             continue
@@ -1367,7 +1440,7 @@ def classify_survey(
                     "ready for review; review history incomplete, investigate in review engine",
                     attempts=counters.read(f"review-err-{p.number}"),
                     budget=MAX_REVIEW_ERRORS,
-                    ready_at=p.build_status_at,
+                    ready_at=p.review_ready_at,
                     partial_history=True,
                 )
                 _file_review_candidate(sv, counters, p, c)
@@ -1387,7 +1460,7 @@ def classify_survey(
                 "ready for review, head not cleanly reviewed",
                 attempts=counters.read(f"review-err-{p.number}"),
                 budget=MAX_REVIEW_ERRORS,
-                ready_at=p.build_status_at,
+                ready_at=p.review_ready_at,
                 preferred_reviewer=_scoreboard_reviewer(m),
                 rereview=str(m.data.get("head_sha") or p.head_oid) != p.head_oid,
                 native_review=hasattr(sv, "source_repository"),
@@ -1447,9 +1520,11 @@ def classify_survey(
                         partial_history=True,
                     )
                     c.final_resolution = c.attempts >= c.budget - 1 and sv.owns(p) and not p.automatic_bump
+                    if held := incidents.declined("fix", p.number, p.head_oid, source):
+                        c.reason, c.final_resolution = incidents.HELD, False
                     (
                         sv.needs_fix.suppressed
-                        if c.attempts >= c.budget and not c.final_resolution
+                        if held or (c.attempts >= c.budget and not c.final_resolution)
                         else sv.needs_fix.actionable
                     ).append(c)
                 continue
@@ -1479,6 +1554,12 @@ def classify_survey(
                 unlimited=p.automatic_bump,
             )
             if disp == "skip":
+                continue
+            if disp in ("actionable", "exhausted") and incidents.declined("fix", p.number, p.head_oid, source):
+                sv.fix_waiting.append((p.number, incidents.HELD))
+                sv.needs_fix.suppressed.append(
+                    Candidate(p.number, p.head_oid, incidents.HELD, attempts=per_head, budget=MAX_FIX_ATTEMPTS)
+                )
                 continue
             if disp == "actionable":
                 c = Candidate(
@@ -1514,7 +1595,9 @@ def classify_survey(
         per_head = counters.read(f"ci-{p.number}-{p.head_oid[:12]}")
         per_pr = counters.read(f"ci-pr-{p.number}")
         c.attempts, c.budget = per_head, MAX_CI_ATTEMPTS
-        if per_head >= MAX_CI_ATTEMPTS or per_pr >= MAX_CI_PR_ATTEMPTS:
+        if held := incidents.declined("fix-ci", p.number, p.head_oid, source):
+            c.reason = incidents.HELD
+        if held or per_head >= MAX_CI_ATTEMPTS or per_pr >= MAX_CI_PR_ATTEMPTS:
             sv.red_ci.suppressed.append(c)
         else:
             sv.red_ci.actionable.append(c)
@@ -1599,14 +1682,19 @@ def classify_survey(
         if not any(u.get("overlap") for u in project.raw.get("upstreams", [])):
             enabled -= {"overlap-scan", "overlap-fix"}
     if deep and "progress" in enabled:
+        _report_progress(progress, "checking roadmap progress")
         due, reason = progress_due(cfg, counters)
         c = Candidate(0, "", reason or "progress report")
         (sv.progress.actionable if due else sv.progress.suppressed).append(c)
 
     if deep and enabled & {"overlap-scan", "overlap-fix"}:
+        _report_progress(progress, "checking overlaps")
         from .overlaps import survey_overlaps
 
-        survey_overlaps(cfg, gh, sv)
+        if progress is not None:
+            survey_overlaps(cfg, gh, sv, progress=progress)
+        else:
+            survey_overlaps(cfg, gh, sv)
     sv.discovery_gaps = len(gaps)
     sv.discovery_gap_prs = sorted(gaps)
     mark_priority_reviews(sv)

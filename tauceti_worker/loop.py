@@ -77,7 +77,7 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
     then settle (short pause if productive, escalating back-off otherwise). Ctrl-C stops the current
     round and exits. Keeps the escalating back-off that stopped ~700 no-op rounds hammering a
     rate-limited GitHub."""
-    unpaced = agent in OPENROUTER_MODELS or agent == "kiro" or api_mode()
+    unpaced = agent in OPENROUTER_MODELS or agent in ("kiro", "grok") or api_mode()
     ignore_quota = getattr(args, "ignore_quota", False)
     bubble = getattr(args, "bubble", False)
     quota_cmd = getattr(args, "quota_cmd", None)
@@ -290,8 +290,8 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
                 tail += ["--author-model", profile.model]
                 if profile.effort:
                     tail += ["--author-effort", profile.effort]
-                if profile.fallback_model:
-                    tail += ["--resolved-author-fallback-model", profile.fallback_model]
+                if profile.fallback_models:
+                    tail += ["--resolved-author-fallback-model", ",".join(profile.fallback_models)]
             # --account must travel to the child: the child is what actually spends, and this argv is
             # built explicitly rather than inherited, so a flag omitted here is a check that silently
             # does not happen for the entire loop.
@@ -628,7 +628,7 @@ def resolve_work_model(
     `already_paced` carries only the parent's soft pacing decision, never outage permission."""
     if dry:
         return agent
-    if agent in OPENROUTER_MODELS or agent == "kiro":
+    if agent in OPENROUTER_MODELS or agent in ("kiro", "grok"):
         return agent
     if ignore_quota and not quota_cmd and agent == "auto":
         raise SystemExit(

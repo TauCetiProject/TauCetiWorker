@@ -320,7 +320,8 @@ def import_gaps(planner: Planner, tree: str) -> tuple[frozenset[tuple[str, str]]
     with no source in the inventory, which are rare, are confirmed by parsing that importer's
     header through the planner's blob cache: a match inside a comment or after the header is not
     an import. An importer whose blob the cache omits (oversize or non-text) is unknown, which can
-    hide a gap but never invent one. Returns `(None, reason)` when the scan is unavailable.
+    hide a gap but never invent one. Report the reason alongside known gaps for partial scans
+    and return `(None, reason)` when the whole scan is unavailable.
     """
     if tree in planner.gaps:
         return planner.gaps[tree]
@@ -356,9 +357,10 @@ def import_gaps(planner: Planner, tree: str) -> tuple[frozenset[tuple[str, str]]
                 for path, modules in candidates.items():
                     header = planner.headers.get(files[path])
                     if header is None:
+                        reason = f"unavailable import header: {path}"
                         continue  # omitted blob: its imports are unknown
                     gaps.update((path, module) for module in modules if module in header)
-                result = (frozenset(gaps), None)
+                result = (frozenset(gaps), reason)
     except (ValueError, UnicodeError, subprocess.SubprocessError) as error:
         result = (None, type(error).__name__ + ": " + str(error)[:200])
     planner.gaps[tree] = result

@@ -5453,6 +5453,9 @@ class Controller:
 
     def _waiting(self) -> list[dict[str, Any]]:
         rows = self.store.rows("inputs", {"repository": self.repository, "state": INPUT_WAITING})
+        return self._waiting_order(rows)
+
+    def _waiting_order(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         from .mixed_identity import SourceNumber
 
         rows = [
@@ -6222,15 +6225,16 @@ class Controller:
         batch's base appears in both scans, while adding an importer after a batch-mate removed its
         source creates a new gap. Returns the sorted new gaps, or `([], reason)` when either scan is unavailable,
         in which case the insertion proceeds and the CI preflight remains the authority.
+        Keep known gaps on partial scans, but propagate uncertainty for insertion repair.
         """
         planner = self._planner()
-        before, why = admission_planning.import_gaps(planner, chain.tree_of(self.clone, tip))
+        before, before_reason = admission_planning.import_gaps(planner, chain.tree_of(self.clone, tip))
         if before is None:
-            return [], why
+            return [], before_reason
         after, why = admission_planning.import_gaps(planner, chain.tree_of(self.clone, result.tip))
         if after is None:
             return [], why
-        return sorted(after - before), None
+        return sorted(after - before), before_reason or why
 
     def _providers_in_flight(self, batch: dict[str, Any], gaps: list[tuple[str, str]]) -> list[int] | None:
         """Batches or the current canonical tree supplying every missing source, else None.
@@ -15806,7 +15810,12 @@ class Controller:
         with self._lock:
             now = self.clock()
             settings = self.effective_settings()
-            waiting = self._waiting()
+            # A probe releases the lock after reserving an input but before adding
+            # a member. Expose all pending numbers without changing the draw.
+            pending_inputs = self.store.rows(
+                "inputs", {"repository": self.repository, "state": [INPUT_WAITING, INPUT_RESERVED]}
+            )
+            waiting = self._waiting_order([row for row in pending_inputs if row["state"] == INPUT_WAITING])
             open_batches = self._open_batches(include_inert=True)
             open_batch = open_batches[0] if open_batches else None
             head = self._head()
@@ -15884,6 +15893,7 @@ class Controller:
                     else {}
                 ),
                 "inference_hold": hold,
+                "pending_input_numbers": sorted({int(row["number"]) for row in pending_inputs}),
                 "waiting": {
                     "count": len(waiting),
                     "urgent": sum(1 for row in waiting if row["urgent"]),
