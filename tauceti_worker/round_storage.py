@@ -327,11 +327,16 @@ def validate_shared_views(env, *, enforce: bool) -> dict:
         elif entry.resolve().parent != entries.resolve():
             problem = "the entry resolves outside the pool"
         else:
-            ready = read_json(entry / "ready.json")
-            if ready.get("key") != key or not ready.get("inventory"):
-                problem = "ready.json does not describe this entry"
-            elif shared_mathlib.inventory(entry / "build") != ready["inventory"]:
-                problem = "files differ from the published inventory"
+            # Held open so that a refreshed record lands in the directory that was checked.
+            directory = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                ready = read_json(entry / "ready.json")
+                if ready.get("key") != key or not ready.get("inventory"):
+                    problem = "ready.json does not describe this entry"
+                elif not shared_mathlib.entry_intact(entry, ready, directory):
+                    problem = "files differ from the published inventory"
+            finally:
+                os.close(directory)
     except (OSError, shared_mathlib.Unavailable) as error:
         problem = str(error)
     if problem is None:
