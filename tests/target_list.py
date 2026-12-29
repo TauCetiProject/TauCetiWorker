@@ -1804,6 +1804,7 @@ class Wiring(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             self.assertEqual(cli.main(["_fleet-protocol"]), 0)
         self.assertEqual(json.loads(out.getvalue())["goal"], 1)
+        self.assertEqual(json.loads(out.getvalue())["targets_format"], 2)
 
 
 GOAL = """# Goal: the strong law
