@@ -76,12 +76,16 @@ class SharedAttemptsTests(unittest.TestCase):
         with patch.dict(os.environ, environment):
             return survey_mod.Counters(SimpleNamespace(state=self.root / worker))
 
+    def number(self, path):
+        """The number a shared counter file starts with; its stamp follows."""
+        return path.read_text().split()[0]
+
     def test_unset_keeps_every_counter_in_the_worker_state(self):
         first, second = self.counters("first", shared=False), self.counters("second", shared=False)
         for name in SHARED_NAMES + WORKER_NAMES:
             self.assertEqual(first.incr(name), 1)
             self.assertEqual(second.read(name), 0)
-            self.assertTrue((self.root / "first" / name).is_file())
+            self.assertEqual((self.root / "first" / name).read_text(), "1")
         first.write(FIX, 0)
         self.assertEqual(first.read(FIX), 0)
         first.observe_rebase_progress(healthy(), handoff=False)
@@ -114,8 +118,8 @@ class SharedAttemptsTests(unittest.TestCase):
         self.assertEqual(native[1].incr(FIX), 2)
         self.assertEqual((github.read(FIX), elsewhere.read(FIX)), (1, 0))
         digest = source_config(host("one"), source).state.name
-        self.assertEqual((self.shared / FIX).read_text(), "1")
-        self.assertEqual((self.shared / "sources" / digest / FIX).read_text(), "2")
+        self.assertEqual(self.number(self.shared / FIX), "1")
+        self.assertEqual(self.number(self.shared / "sources" / digest / FIX), "2")
         for directory in (self.shared / "sources", self.shared / "sources" / digest):
             self.assertEqual(directory.stat().st_mode, self.shared.stat().st_mode)
 
@@ -131,7 +135,7 @@ class SharedAttemptsTests(unittest.TestCase):
             self.assertEqual(first.incr(name), 1)
             self.assertEqual(second.incr(name), 2)
             self.assertEqual(first.read(name), 2)
-            self.assertEqual((self.shared / name).read_text(), "2")
+            self.assertEqual(self.number(self.shared / name), "2")
         for name in WORKER_NAMES:
             first.incr(name)
             self.assertEqual(second.read(name), 0)
@@ -648,7 +652,7 @@ class SharedAttemptsTests(unittest.TestCase):
         for partial in (False, True):
             self.assertEqual(classify(partial=partial), ([], 1), partial)
         # Once the last attempt completes, the owned head is offered for closure.
-        first.settle({FIX: (0, 0)})
+        first.settle({FIX: (0, {})})
         for partial in (False, True):
             self.assertEqual(classify(partial=partial), ([(7, True)], 0), partial)
         # An operator resets the budget: the head is offered for repair, before and after the first one.
@@ -729,6 +733,88 @@ class SharedAttemptsTests(unittest.TestCase):
                     spend(worker)
                     (self.shared / name).unlink()
 
+    def test_an_attempt_in_progress_at_a_reset_stays_out_of_the_new_budget(self):
+        candidate = SimpleNamespace(pr=7, head=HEAD)
+        counter, done = self.shared / FIX, self.shared / (survey_mod.COMPLETED_PREFIX + FIX)
+
+        def counted():
+            fresh = self.counters("fresh")
+            return fresh.read(FIX), survey_mod.completed_attempts(fresh, FIX)
+
+        def refunded(worker):
+            work_units._refund(SimpleNamespace(counters=worker), (FIX,))
+
+        def paused(_worker):
+            raise GitHubUnavailable("paused")
+
+        def edit_the_number():
+            text = counter.read_text()
+            self.assertTrue(text.startswith("2 "), text)
+            counter.write_text("1" + text[1:])
+
+        resets = (
+            ("deleted", 0, counter.unlink),
+            ("lowered", 1, lambda: counter.write_text("1\n")),
+            ("lowered beside its stamp", 1, edit_the_number),
+        )
+        for reset, left, change in resets:
+            for end in (lambda _worker: 0, refunded, paused):
+                for peer_first in (True, False):
+                    with self.subTest(reset=reset, end=end.__name__, peer_first=peer_first):
+                        first, second = self.counters("first"), self.counters("second")
+                        self.run_fix_stage(first, candidate)
+                        saved = second.checkpoint((FIX,))
+
+                        def stage(*_args, first=first, second=second, change=change, end=end, peer_first=peer_first):
+                            self.assertTrue(first.charge({FIX: survey_mod.MAX_FIX_ATTEMPTS}))
+                            change()
+                            if peer_first:
+                                self.assertTrue(second.charge({FIX: survey_mod.MAX_FIX_ATTEMPTS}))
+                            return end(first)
+
+                        with self.assertRaises(GitHubUnavailable) if end is paused else contextlib.nullcontext():
+                            self.run_fix_stage(first, candidate, stage=stage)
+                        if not peer_first:
+                            self.assertEqual(counted(), (left, left))
+                            self.assertTrue(second.charge({FIX: survey_mod.MAX_FIX_ATTEMPTS}))
+                        # The new budget holds the peer's attempt, still in progress, and nothing of the old one.
+                        self.assertEqual(counted(), (left + 1, left))
+                        second.settle(saved)
+                        self.assertEqual(counted(), (left + 1, left + 1))
+
+                        # The same process charges, refunds and completes attempts of the new budget.
+                        def again(*_args, first=first):
+                            self.assertTrue(first.charge({FIX: survey_mod.MAX_FIX_ATTEMPTS}))
+                            return refunded(first)
+
+                        self.run_fix_stage(first, candidate, stage=again)
+                        self.assertEqual(counted(), (left + 1, left + 1))
+                        self.run_fix_stage(first, candidate)
+                        self.assertEqual(counted(), (left + 2, left + 2))
+                        counter.unlink()
+                        done.unlink()
+
+        # A reset between the start of a stage and its charge: the attempt is one of the new budget.
+        first = self.counters("first")
+        self.run_fix_stage(first, candidate)
+
+        def reset_before_the_charge(*_args):
+            counter.unlink()
+            self.assertTrue(first.charge({FIX: survey_mod.MAX_FIX_ATTEMPTS}))
+            return 0
+
+        self.run_fix_stage(first, candidate, stage=reset_before_the_charge)
+        self.assertEqual(counted(), (1, 1))
+
+        # Each counter has its own generations: resetting one of a stage's two keeps the other's refund.
+        keys = {"ci-7-" + HEAD[:12]: None, "ci-pr-7": None}
+        saved = first.checkpoint(keys)
+        self.assertTrue(first.charge(keys))
+        (self.shared / "ci-pr-7").unlink()
+        self.assertTrue(self.counters("second").charge(keys))
+        first.restore(saved)
+        self.assertEqual([self.number(self.shared / key) for key in keys], ["1", "1"])
+
     def test_a_spent_rebase_budget_closes_a_pr_only_on_completed_attempts(self):
         first, surveyor = self.counters("first"), self.counters("surveyor")
         rebase = "rebase-pr-7"
@@ -779,7 +865,7 @@ class SharedAttemptsTests(unittest.TestCase):
         self.assertEqual(workers["default"].rebase_budget_key(7), "rebase-pr-7")
         self.assertNotEqual(workers["same"].rebase_budget_key(7), "rebase-pr-7")
         fork = self.shared / "github" / "fork" / "tauceti"
-        self.assertEqual((fork / FIX).read_text(), "2")
+        self.assertEqual(self.number(fork / FIX), "2")
         self.assertTrue((fork / "rebase-progress-7.json").is_file())
         self.assertEqual(sorted(path.name for path in self.shared.iterdir()), ["github"])
         for directory in (self.shared / "github", self.shared / "github" / "fork", fork):
@@ -811,7 +897,7 @@ class SharedAttemptsTests(unittest.TestCase):
 
         # A new head of a PR whose lifetime budget is spent; the second read under the lock fails, or
         # finds something that is no count.
-        for content in (spent, b"", b"five", b"\xff", "\u00b2".encode()):
+        for content in (spent, b"", b"five", b"5 five", b"\xff", "\u00b2".encode()):
             (self.shared / per_pr).write_bytes(content)
             failure = self.unreadable(per_pr) if content == spent else contextlib.nullcontext()
             worker = SimpleNamespace(counters=self.counters("first"), cfg=None)
@@ -830,7 +916,7 @@ class SharedAttemptsTests(unittest.TestCase):
         # A missing counter is still an unspent budget.
         (self.shared / per_pr).unlink()
         self.assertTrue(self.counters("first").charge(limits))
-        self.assertEqual(files(), {per_head: b"1", per_pr: b"1"})
+        self.assertEqual({name: self.number(self.shared / name) for name in files()}, {per_head: "1", per_pr: "1"})
 
         # A worker's own counters read as before.
         private = self.counters("private", shared=False)
@@ -994,7 +1080,7 @@ class SharedAttemptsTests(unittest.TestCase):
             with self.assertRaises(NoProgress):
                 work_units._refund_infra_failure(SimpleNamespace(counters=counters), candidate, "fix", (FIX,))
         self.assertEqual(first.read(FIX), 0)
-        self.assertEqual((self.shared / "infra-fix-7").read_text(), "2")
+        self.assertEqual(self.number(self.shared / "infra-fix-7"), "2")
 
 
 if __name__ == "__main__":

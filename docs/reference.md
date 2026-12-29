@@ -440,12 +440,26 @@ attempt counted. A worker closes its spent pull request only on attempts whose s
 one whose worker was stopped or died mid-stage stays charged but never counts as ended, so that
 head is not closed automatically.
 
-Only a missing counter file counts as zero. While a file exists but cannot be read, or holds no
-number, workers start no attempt on that budget, refund nothing to it and leave the file as it is;
-the log names the pull request and the counter. Repair the file, or delete it to start that budget
-again. The count of ended attempts beside it (`done-*`) needs no change: attempts that ended before the
-reset no longer count, so they neither close the pull request nor make a new attempt the last, and the
-next charge removes them. An unreadable `done-*` count only keeps the pull request from being closed.
+A counter file holds the number of attempts charged and, after it, a stamp that repeats the number and
+names the budget's generation. Only a missing file counts as zero. While a file exists but cannot be
+read, or holds anything else, workers start no attempt on that budget, refund nothing to it and leave
+the file as it is; the log names the pull request and the counter. An attempt that ends meanwhile stays
+charged but does not count as ended.
+
+To start a budget again, delete its file; to give back some of its attempts, or to repair the file,
+write the number alone. Workers need not be stopped first. The next charge begins a new generation, and
+an attempt still in progress from an earlier one belongs to that one: it is not refunded to the new
+budget, and its end does not count there. Take the lock on the file's directory for the change, so that
+a worker writing the same counter at that moment does not undo it:
+
+```
+flock /srv/tauceti/attempts rm /srv/tauceti/attempts/ci-pr-1234
+```
+
+The count of ended attempts beside it (`done-*`) needs no change. No more of the attempts that ended
+before the reset still count than the number written, and none after a deletion, so those neither close
+the pull request nor make a new attempt the last; the next charge corrects the count. An unreadable
+`done-*` count only keeps the pull request from being closed.
 
 Counter files take the directory's read and write bits. Workers running as different users
 share a budget through a directory their common group can write, with the setgid bit so new

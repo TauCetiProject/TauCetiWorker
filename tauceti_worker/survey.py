@@ -11,6 +11,7 @@ import math
 import os
 import random
 import re
+import secrets
 import stat
 import subprocess
 import tempfile
@@ -92,23 +93,30 @@ UNCHANGED_REVIEW_TTL = peer_claims.UNCHANGED_REVIEW_TTL_S
 
 COMPLETED_PREFIX = "done-"
 
+# A shared counter: its number, then the stamp of the last worker to write it, `<number>-<generation>`.
+SHARED_COUNT_RE = re.compile(r"(\d+)(?: (\d+)-([0-9a-f]{16}))?", re.ASCII)
 
-def checkpoint_counters(counters, names) -> dict[str, tuple[int, int]]:
+# What `checkpoint_counters` saves of each counter: its value, and the net charges this process has made
+# to it by budget generation.
+SavedCounters = dict[str, tuple[int, dict[str, int]]]
+
+
+def checkpoint_counters(counters, names) -> SavedCounters:
     take = getattr(counters, "checkpoint", None)
-    return take(names) if take else {name: (counters.read(name), 0) for name in names}
+    return take(names) if take else {name: (counters.read(name), {}) for name in names}
 
 
-def restore_counters(counters, saved: dict[str, tuple[int, int]]) -> None:
+def restore_counters(counters, saved: SavedCounters) -> None:
     """Undo the attempts charged since `checkpoint_counters`, leaving a refund already made in place."""
     restore = getattr(counters, "restore", None)
     if restore:
         restore(saved)
         return
-    for name, (value, _added) in saved.items():
+    for name, (value, _charges) in saved.items():
         counters.write(name, min(value, counters.read(name)))
 
 
-def settle_counters(counters, saved: dict[str, tuple[int, int]]) -> None:
+def settle_counters(counters, saved: SavedCounters) -> None:
     settle = getattr(counters, "settle", None)
     if settle:
         settle(saved)
@@ -144,6 +152,10 @@ class Counters:
     more than this process has added to it: a refund hands back the caller's own charge and leaves
     what peers charged meanwhile. A counter there that exists but cannot be read raises
     AttemptsUnavailable and is never replaced; only a missing one is 0.
+
+    An operator resets a shared counter by deleting its file or changing its number, perhaps while an
+    attempt charged to it is in progress. The first charge after that begins a new generation of the
+    budget, and a charge is refunded to, or completed in, only the generation it was made in.
     """
 
     def __init__(self, cfg: Config):
@@ -159,7 +171,7 @@ class Counters:
             # Another GitHub repository (TAUCETI_REPO) numbers its pull requests independently.
             self.shared = self._shared_root.joinpath("github", *TAUCETI.casefold().split("/"))
         self._seen: dict[str, int] = {}
-        self._added: dict[str, int] = {}
+        self._added: dict[str, dict[str, int]] = {}
 
     def _store(self, name: str) -> Path:
         shared = self.shared is not None and SHARED_ATTEMPT_RE.fullmatch(name.removeprefix(COMPLETED_PREFIX))
@@ -181,6 +193,11 @@ class Counters:
         return value
 
     def _read(self, name: str) -> int:
+        return self._load(name)[0]
+
+    def _load(self, name: str) -> tuple[int, str]:
+        """`name`'s count and, for a shared counter, its budget generation: "" when its file is missing or
+        its number was changed by hand, until the next charge begins a new one."""
         store = self._store(name)
         # Taken for 0, an unreadable count would reopen a budget the workers have spent, and the next
         # charge would replace it. Among a worker's own counters only the rebase budget is this strict.
@@ -192,14 +209,19 @@ class Counters:
         try:
             txt = (store / name).read_text().strip()
         except FileNotFoundError:
-            return 0
+            return 0, ""
         except (OSError, UnicodeError):
             if unavailable:
                 raise unavailable(f"{what} is unreadable") from None
-            return 0
+            return 0, ""
+        if store is not self.state:
+            if not (counter := SHARED_COUNT_RE.fullmatch(txt)):
+                raise unavailable(f"{what} is malformed")
+            count, stamped, generation = counter.groups()
+            return int(count), generation if stamped == count else ""
         if unavailable and not (txt.isascii() and txt.isdigit()):
             raise unavailable(f"{what} is malformed")
-        return int(txt) if txt.isdigit() else 0
+        return int(txt) if txt.isdigit() else 0, ""
 
     def write(self, name: str, value: int) -> None:
         self._write(name, value)
@@ -209,22 +231,28 @@ class Counters:
             self._atomic_write(name, str(value))
             return value
         with self._locked():
-            stored = self._read(name)
-            stored = self._apply(name, stored, value - self._seen.get(name, stored))
+            stored, generation = self._load(name)
+            stored = self._apply(name, stored, generation, value - self._seen.get(name, stored))
         self._seen[name] = value
         return stored
 
-    def _apply(self, name: str, stored: int, change: int) -> int:
+    def _apply(self, name: str, stored: int, generation: str, change: int) -> int:
+        added = self._added.setdefault(name, {})
         if change < 0:
-            change = -min(-change, stored, self._added.get(name, 0))
+            change = -min(-change, stored, added.get(generation, 0))
         if change > 0:
             self._drop_stale_completions(name, stored)
+            generation = generation or secrets.token_hex(8)
         if change:
             stored += change
-            self._atomic_write(name, str(stored))
+            self._atomic_write(name, f"{stored} {stored}-{generation}")
             # Only a published change is this process's: `settle` counts what it added as attempts made.
-            self._added[name] = self._added.get(name, 0) + change
+            added[generation] = added.get(generation, 0) + change
         return stored
+
+    def _charged_since(self, charges: dict[str, int], name: str, generation: str) -> int:
+        """This process's net charge to `name` in `generation` since `checkpoint` saved `charges`."""
+        return self._added.get(name, {}).get(generation, 0) - charges.get(generation, 0)
 
     def _drop_stale_completions(self, name: str, stored: int) -> None:
         """Lower `name`'s completed count to the `stored` attempts charged to it. More than that were
@@ -240,35 +268,43 @@ class Counters:
         except AttemptsUnavailable:
             pass  # `completed` takes it for 0, and `settle` leaves it alone
 
-    def checkpoint(self, names) -> dict[str, tuple[int, int]]:
-        """Each counter's value and this process's net charge to it, for `restore`."""
-        return {name: (self.read(name), self._added.get(name, 0)) for name in names}
+    def checkpoint(self, names) -> SavedCounters:
+        """Each counter's value and this process's net charges to it, for `restore` and `settle`."""
+        return {name: (self.read(name), dict(self._added.get(name, {}))) for name in names}
 
-    def restore(self, saved: dict[str, tuple[int, int]]) -> None:
+    def restore(self, saved: SavedCounters) -> None:
         """Hand back what this process charged since `checkpoint`; a private counter returns to at most
         its checkpoint value, and a shared one keeps whatever peers charged or refunded meanwhile. One
-        that cannot be read stays charged: the caller is unwinding a pause that must still be raised."""
-        for name, (value, added) in saved.items():
+        that was reset since the charge has nothing to hand back. One that cannot be read stays charged:
+        the caller is unwinding a pause that must still be raised."""
+        for name, (value, charges) in saved.items():
             try:
                 if self._store(name) is self.state:
                     self.write(name, min(value, self.read(name)))
                     continue
                 with self._locked():
-                    stored = self._apply(name, self._read(name), min(0, added - self._added.get(name, 0)))
+                    stored, generation = self._load(name)
+                    change = min(0, -self._charged_since(charges, name, generation))
+                    stored = self._apply(name, stored, generation, change)
                 self._seen[name] = stored
             except AttemptsUnavailable as error:
                 log(f"  {error}; nothing is refunded to it")
 
-    def settle(self, saved: dict[str, tuple[int, int]]) -> None:
-        """Record what this process still has charged since `checkpoint` as completed attempts."""
-        for name, (_value, added) in saved.items():
-            if self._store(name) is self.state or (finished := self._added.get(name, 0) - added) <= 0:
+    def settle(self, saved: SavedCounters) -> None:
+        """Record what this process still has charged since `checkpoint` as completed attempts. One
+        charged before the counter was reset is no attempt of the budget that is there now."""
+        for name, (_value, charges) in saved.items():
+            if self._store(name) is self.state:
                 continue
+            if not any(self._charged_since(charges, name, generation) > 0 for generation in self._added.get(name, {})):
+                continue
+            done = COMPLETED_PREFIX + name
             try:
                 with self._locked():
-                    self._atomic_write(COMPLETED_PREFIX + name, str(self._read(COMPLETED_PREFIX + name) + finished))
+                    if (finished := self._charged_since(charges, name, self._load(name)[1])) > 0:
+                        self._atomic_write(done, str(self._read(done) + finished))
             except AttemptsUnavailable as error:
-                log(f"  {error}; the finished attempt is not recorded there")
+                log(f"  {error}; the finished attempt is not recorded")
 
     def completed(self, name: str, *, charged: bool = False) -> int:
         """In the shared directory, the attempts whose stage has settled; otherwise the counter itself,
@@ -336,11 +372,11 @@ class Counters:
         shared = {name: limit for name, limit in limits.items() if self._store(name) is not self.state}
         if shared:
             with self._locked():
-                stored = {name: self._read(name) for name in shared}
-                if any(limit is not None and stored[name] >= limit for name, limit in shared.items()):
+                loaded = {name: self._load(name) for name in shared}
+                if any(limit is not None and loaded[name][0] >= limit for name, limit in shared.items()):
                     return False
                 for name in shared:
-                    self._seen[name] = self._apply(name, stored[name], 1)
+                    self._seen[name] = self._apply(name, *loaded[name], 1)
         for name in limits:
             if name not in shared:
                 self.incr(name)
