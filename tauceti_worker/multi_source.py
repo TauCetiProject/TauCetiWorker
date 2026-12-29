@@ -76,6 +76,7 @@ def collect(w, opts, *, use_fleet_focus=True, display=False, progress=None):
             numbers=opts.prs,
             count_all_roadmaps=global_pick or focused_round,
             umbrella=umbrella,
+            progress=progress,
         )
         result.append(("forgejo", worker, native))
     except (Die, ForgeError, OSError, ValueError) as error:

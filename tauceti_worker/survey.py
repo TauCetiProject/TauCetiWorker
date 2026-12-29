@@ -1066,7 +1066,7 @@ def survey(
         from .source_survey import inventory_survey, worker_survey
 
         consumer = worker_survey if getattr(gh, "worker_capable", False) is True else inventory_survey
-        runtime = {"rs": rs, "counters": counters} if consumer is worker_survey else {}
+        runtime = {"rs": rs, "counters": counters, "progress": progress} if consumer is worker_survey else {}
         return consumer(
             cfg,
             gh,
