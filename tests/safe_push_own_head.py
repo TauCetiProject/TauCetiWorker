@@ -5,6 +5,7 @@ TAUCETI_PUSH_EXPECT names the head the round started from, so a fix round that p
 as stale when it later pushed a merge of main it had verified. git-safe-push now expects the round's own
 last confirmed push. These tests pin what must stay refused: any head this round did not push, a branch
 put back to the starting head, and a record that belongs to another round, start, branch or remote.
+The queue's repair task, which reuses its scope and keeps its own expected head, must not change.
 """
 
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
@@ -12,9 +13,15 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 # isort: split
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tauceti_queue import repair_task
 
 SAFE_PUSH = Path(__file__).resolve().parents[1] / "scripts/git-safe-push"
 IDENTITY = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e"}
@@ -184,6 +191,55 @@ class SafePushOwnHead(unittest.TestCase):
         self.commit("more")
         self.assertEqual(self.push(**repair), STALE)
         self.assertEqual(seen.read_text().split(), [self.start, self.start])
+
+    def test_a_tag_or_branch_named_like_the_record_is_not_read(self):
+        other = self.foreign(self.start)
+        self.seed(self.remote, "pr", other)
+        name = f"{self.remote}\nrefs/heads/pr\n{self.start}\n"
+        key = subprocess.run(
+            ["git", "hash-object", "--stdin"], cwd=self.work, input=name, capture_output=True, text=True, check=True
+        ).stdout.strip()
+        record = f"refs/tauceti/own-push/round-1/{key}"
+        self.commit("fix")
+        for kind in ("tags", "heads"):
+            with self.subTest(kind):
+                self.git("update-ref", f"refs/{kind}/{record}", other)
+                self.assertEqual(self.push(), STALE)
+                self.assertEqual(self.head(), other)
+                self.git("update-ref", "-d", f"refs/{kind}/{record}")
+        # The name above is the one the script uses.
+        self.seed(self.remote, "pr", self.start)
+        self.assertEqual(self.push(), 0)
+        self.assertEqual(self.git("rev-parse", record), self.git("rev-parse", "HEAD"))
+
+    def test_a_failed_record_keeps_the_push_successful(self):
+        own = self.commit("fix")
+        (self.work / ".git/refs/tauceti").mkdir()
+        (self.work / ".git/refs/tauceti/own-push").write_text("in the way")
+        self.assertEqual(self.push(), 0)
+        self.assertEqual(self.head(), own)
+        self.commit("merge main")
+        self.assertEqual(self.push(), STALE)
+
+    def test_queue_task_deliveries_are_unchanged(self):
+        # A runner that stopped between its push and its checkpoint delivers again with no expected head,
+        # under the same scope and claim: create-only first, then once against whatever is there.
+        ref = "refs/tauceti-queue/submissions/7/1"
+        task = SimpleNamespace(task_id="7", repository="t/t", submission_ref=ref, binding=None)
+        cfg = SimpleNamespace(push_remote=str(self.remote), binding=None)
+
+        def deliver(tip, expect=None):
+            with patch.object(repair_task, "refresh_github_token", return_value=None):
+                result = repair_task.push_result(cfg, task, self.work, tip, self.tmp, expect)
+            live = self.git("ls-remote", str(self.remote), ref).split("\t")[0]
+            return result["rc"], result.get("superseded"), live
+
+        first, second = self.commit("tip"), self.commit("next tip")
+        self.assertEqual(deliver(first), (0, None, first))
+        self.git("push", "-q", str(self.remote), f":{ref}")
+        self.assertEqual(deliver(first), (0, None, first), "a deleted submission ref is created again")
+        self.assertEqual(deliver(second), (0, first, second), "the tip found there is reported")
+        self.assertEqual(deliver(first, second), (0, None, first))
 
 
 if __name__ == "__main__":

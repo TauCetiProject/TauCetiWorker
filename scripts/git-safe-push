@@ -9,8 +9,8 @@
 #     expected = <oid>  → succeeds iff the remote branch still equals the oid we observed at checkout
 #     expected = ""     → create-only (succeeds iff the branch does not exist) — for authoring
 #
-# A later push of the same round expects the round's own last confirmed push instead: that commit is
-# no longer what the round observed at checkout, but nobody else wrote it. Any other head is refused.
+# A later push of the same round expects the commit its own last confirmed push put there instead. The
+# branch must be at exactly that commit; how it got there is not checked (a reset back to it passes).
 #
 # If a claim is in play, it is re-checked/renewed immediately before the push and the push FAILS CLOSED
 # if the lease was lost (someone took over). The claim is [COOP] (avoids duplicate work); the branch CAS
@@ -21,6 +21,7 @@
 #   TAUCETI_PUSH_EXPECT  observed remote head oid; empty/unset ⇒ create-only (new branch)
 #   TAUCETI_PUSH_REMOTE  git remote or URL to push to (default: origin)
 #   TAUCETI_PUSH_SCOPE   optional id unique to this round; without it a second push is refused
+#   TAUCETI_PUSH_OID     optional commit to push instead of HEAD; the caller then tracks EXPECT itself
 #   TAUCETI_CLAIM_KEY    optional claim key to verify/renew before pushing
 #   TAUCETI_CLAIM_REPO   repository containing that claim (default: claim.sh's normal selection)
 #   TAUCETI_CLAIM_SH     path to claim.sh (default: alongside this script)
@@ -96,13 +97,18 @@ fi
 DEST="$REF"
 [[ "$DEST" == refs/* ]] || DEST="refs/heads/$REF"
 # This round's last confirmed push replaces the head it started from. The record's name binds it to the
-# round, destination and starting head, so no other round's or branch's record is ever read. Without a
-# scope there is no round to bind to, and an import repair is authorized for its one exact head only.
+# scope, destination and starting head. Not used without a scope, which would leave no round to bind to;
+# for an import repair, authorized for its one exact head only; or when the caller names the commit
+# (TAUCETI_PUSH_OID): the queue's repair task reuses its scope and keeps its own expected head.
 OWN_PUSH=""
-if [[ -n "${TAUCETI_PUSH_SCOPE:-}" && -z "${TAUCETI_IMPORT_REPAIR:-}" ]]; then
+if [[ -n "${TAUCETI_PUSH_SCOPE:-}" && -z "${TAUCETI_IMPORT_REPAIR:-}${TAUCETI_PUSH_OID:-}" ]]; then
     KEY="$(printf '%s\n' "$REMOTE" "$DEST" "$EXPECT" | git hash-object --stdin)" || infra_die "cannot name the push record"
     OWN_PUSH="refs/tauceti/own-push/$TAUCETI_PUSH_SCOPE/$KEY"
-    EXPECT="$(git rev-parse --verify --quiet "$OWN_PUSH^{commit}")" || EXPECT="${TAUCETI_PUSH_EXPECT:-}"
+    # show-ref reads this exact ref; rev-parse would fall back to a tag or branch of the same name.
+    if OWN_HEAD="$(git show-ref --verify --hash "$OWN_PUSH" 2>/dev/null)" &&
+       [[ "$(git cat-file -t "$OWN_HEAD" 2>/dev/null)" == commit ]]; then
+        EXPECT="$OWN_HEAD"
+    fi
 fi
 echo "git-safe-push: $REMOTE ${OID:0:12}:$REF (--force-with-lease=$REF:${EXPECT:-<create-only>})" >&2
 PUSH_STATUS="$(mktemp)" || infra_die "cannot record push status"
@@ -123,7 +129,8 @@ git update-ref "$ATTEMPT_REF" "$ATTEMPT" || infra_die "cannot retain push attemp
 published() {
     # Only a push that moved the branch is this round's own; "up to date" may be someone else's commit.
     if [[ "$CHANGED" == 1 && -n "$OWN_PUSH" ]]; then
-        git update-ref "$OWN_PUSH" "$OID" 2>/dev/null || true
+        git update-ref "$OWN_PUSH" "$OID" 2>/dev/null ||
+            echo "git-safe-push: pushed, but could not record it; another push in this round will be refused" >&2
     fi
     # Local publication evidence: checkout preparation treats commits reachable from
     # refs/tauceti/published/* as published, so pushed work is not mistaken for unfinished source.
@@ -169,7 +176,11 @@ if [[ -n "${TAUCETI_PUSH_SERVICE:-}" ]]; then
         "${TAUCETI_PUSH_SERVICE%/}/bump-push")" || HTTP="${HTTP:-000}"
     DETAIL="$(head -c 2000 "$RESPONSE" 2>/dev/null)"
     case "$HTTP" in
-        200) echo "$DETAIL" >&2; CHANGED=1; published ;;
+        200)
+            echo "$DETAIL" >&2
+            # "already": the branch was at this commit before the request, perhaps by someone else's push.
+            if ! grep -q '"pushed"' "$RESPONSE" || grep -q '"already"' "$RESPONSE"; then OWN_PUSH=""; fi
+            CHANGED=1; published ;;
         409) refused 78 "stale destination ($DETAIL); re-integrate before another push" ;;
         400|403|404|422) refused 79 "the bump push service refused this push: $DETAIL" ;;
         401) refused 77 "the bump push service did not accept this account's token: $DETAIL" ;;
