@@ -53,9 +53,8 @@ ensure_repo() {
         mkdir -p "$(dirname "$GITDIR")"
         git init -q --bare "$GITDIR" || return 2
     fi
-    git -C "$GITDIR" remote get-url origin >/dev/null 2>&1 \
-        || git -C "$GITDIR" remote add origin "$URL"
-    git -C "$GITDIR" remote set-url origin "$URL" || return 2
+    g remote get-url origin >/dev/null 2>&1 || g remote add origin "$URL" || return 2
+    g remote set-url origin "$URL" || return 2
     if [[ "$CLAIM_TARGET" != origin ]]; then
         # A configured pushurl disables pushInsteadOf for origin, but not
         # for the literal URL we pass to Git. Require identical resolution.
@@ -67,7 +66,9 @@ ensure_repo() {
            "$(g remote get-url --push --all origin)" == "$URL" ]] || return 2
     fi
 }
-g() { git -C "$GITDIR" "$@"; }
+
+# Name the scratch repo explicitly, including in shells with safe.bareRepository=explicit.
+g() { git --git-dir="$GITDIR" "$@"; }
 
 empty_tree() { g hash-object -t tree -w /dev/null; }
 
@@ -225,7 +226,7 @@ cmd_list() {
         fi
         under="$1/"
     fi
-    ensure_repo
+    ensure_repo || return 2
     g ls-remote origin "$NS/$under*" 2>/dev/null | while read -r oid ref; do
         local key="${ref#"$NS"/}"
         if [[ -n "$full" ]]; then
