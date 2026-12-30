@@ -7,6 +7,7 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 import copy
 import sys
 import unittest
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -325,6 +326,42 @@ class NativeAdapter(unittest.TestCase):
             source.target_queue_landed(7, "release/next")
         with self.assertRaises(SourceUnavailable):
             self.source(None).target_queue_landed(7, "release/next")
+
+    def test_closed_pull_requests_are_read_on_by_time_and_within_a_second_by_page(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        from tauceti_tools.forge import PAGE_SIZE, ForgeError
+
+        from tauceti_worker.config import SourceUnavailable
+
+        at = "2026-12-01T00:00:{:02}Z".format
+        rows = [{"number": n, "title": "x", "body": "", "pull_request": {"merged": True}} for n in range(1, 141)]
+        for row in rows:  # 9 rows, then 130 in one second, then one too recent to pass
+            row["updated_at"] = at(1 if row["number"] < 10 else 2 if row["number"] < 140 else 50)
+        rows[0].update(title="[Merged by Bors] - x", pull_request={"merged": False})
+        rows[1]["pull_request"] = {"merged": False}
+        source = self.source([])
+
+        def index(method, path):
+            query = {k: v[0] for k, v in parse_qs(urlsplit(path).query).items()}
+            self.assertEqual((query["type"], query["state"], query["sort"]), ("pulls", "closed", "leastupdate"))
+            size, start = int(query["limit"]), (int(query["page"]) - 1) * int(query["limit"])
+            return [r for r in rows if r["updated_at"] >= query.get("since", "")][start : start + size]
+
+        source.api.request.side_effect = index
+        before = datetime.fromisoformat("2026-12-01T00:00:30+00:00").timestamp()
+        seen, cursor, more, cursors = [], None, True, []
+        while more:
+            found, cursor, more = source.closed_prs_after(cursor, before=before)
+            seen += [(d["number"], d["state"]) for d in found]
+            cursors.append(cursor)
+        self.assertEqual(PAGE_SIZE, 50)
+        self.assertEqual(cursors, [at(2), f"{at(2)} 2", f"{at(2)} 3", at(2)])
+        self.assertEqual({n for n, _ in seen}, set(range(1, 141)) - {2})
+        self.assertIn((1, "CLOSED"), seen)
+        source.api.request.side_effect = ForgeError("down", status=502)
+        with self.assertRaises(SourceUnavailable):
+            source.closed_prs_after(cursor, before=before)
 
 
 if __name__ == "__main__":

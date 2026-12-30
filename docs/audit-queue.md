@@ -265,10 +265,12 @@ gates.
    assessment of the queued goals cites as marker evidence and that is
    neither listed nor kept (a fresh state directory) is read with `pr_view`
    and kept from then on, each by the source its ref names.
+   Older landings are found in the source's history (see Older landings) and
+   read the same way.
    Those reads share one budget of 40 `pr_view` reads a source and round with the merge
    commit and time of merged rows whose marker names a section of the queued
    goals: the reads asked longest ago first and, on a
-   tie, a rebuild first. Landing commits found are reused by later rounds
+   tie, a rebuild first and a landing found in the history last. Landing commits found are reused by later rounds
    without asking again, since a landing does not move, so each round spends
    its reads on unresolved rows and every cited or queued landing is resolved
    in time. Reads the budget has left re-read kept rows the listing no longer
@@ -384,6 +386,40 @@ One entry per round, one pull request per entry. Batching entries of one
 roadmap into one pull request would save pull requests but not model runs,
 which are the cost; it would make one refused record hold back the others,
 and a round would run for as many model calls as it batched.
+
+### Older landings
+
+The merged listing's 200 rows are a few hours of landings, so what landed before
+a worker's first round, or while it was stopped, may never be in one. Each round
+therefore also reads on through the closed pull requests of each source, least
+recently updated first, at most 20 pages (`closed_prs_after`: 100 pull requests
+a page on GitHub, one GraphQL point each; 50 on Forgejo, from the issue index).
+At 72,000 and 23,000 closed pull requests (30 December 2026) that is about 37
+and 24 rounds for the first pass, and a page or two a round afterwards.
+
+- `history` in `audit/landings.json` holds each source's cursor. It moves only
+  past a page that was read whole and is written before the round reads anything
+  else, so a failed page or an interrupted round costs at most its own pages. A
+  page that cannot be read does not end the round.
+- Any update moves a pull request to the end, ahead of the cursor, so none is
+  skipped, and one that lands or is edited after it was passed comes up again.
+  A landing already kept is not noted: step 3 reads it again.
+  Rows updated in the last 10 minutes are read again by the next round. The pass
+  has no finished state: once it reaches the end, it follows what changes.
+- A merged pull request or possible queue closure whose marker names a section
+  is noted in `found` by number. A note is not evidence. When a queued goal has
+  the section, the pull request itself is read, verified and kept as any other
+  landing is, a queue closure by the queue's proof, so an older copy never
+  replaces what a listing showed. One whose proof fails or cannot be read stays
+  noted and is asked for once a day, or sooner when it is updated; it does not
+  end the round.
+- A marker is noted when its id is a section of the queued goals or has the form
+  of a section key (`Area.1.2`), so a goal added later finds its older landings
+  without a second pass. An older id of any other form is found only if it is a
+  section of the queued goals when it is passed.
+
+The searches of both forges are no substitute: GitHub's gives at most 1000 rows
+and matches a marker's id only loosely, and Forgejo's index does not find it.
 
 ### Unanswered sections
 

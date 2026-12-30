@@ -1219,6 +1219,16 @@ _OPEN_PRS_QUERY = """query($owner:String!,$repo:String!,$n:Int!,$cursor:String){
 }"""
 
 
+# An update moves a pull request to the end, ahead of every cursor, so the cursor skips none.
+_CLOSED_PRS_QUERY = """query($owner:String!,$repo:String!,$n:Int!,$cursor:String){
+  repository(owner:$owner,name:$repo){
+    pullRequests(states:[MERGED,CLOSED],first:$n,after:$cursor,orderBy:{field:UPDATED_AT,direction:ASC}){
+      pageInfo{hasNextPage}
+      edges{cursor node{number title body state baseRefName updatedAt}}
+    }
+  }
+}"""
+
 BORS_MERGED_PREFIX = "[Merged by Bors] - "
 
 
@@ -1427,6 +1437,31 @@ class GitHub:
 
         result = transport.shared_read(["merged_prs", "candidates-v3", self.repo, search, limit], fetch, ttl=120)
         return MergedPRs(result["rows"], complete=result["complete"])
+
+    def closed_prs_after(self, cursor: str | None, *, before: float) -> tuple[list[dict], str | None, bool]:
+        """One page of the closed pull requests, least recently updated first, after `cursor` (None: the
+        first): the rows `merged_prs` would give, the cursor for the next page, and whether to read on.
+        The cursor stops at the last row updated before `before`, since an update can become visible
+        after a later one. Raises GitHubError when the page cannot be read."""
+        owner, _, name = self.repo.partition("/")
+        args = ["api", "graphql", "-F", f"owner={owner}", "-F", f"repo={name}", "-F", "n=100"]
+        if cursor:
+            args += ["-f", f"cursor={cursor}"]
+        p = self._gh([*args, "-f", f"query={_CLOSED_PRS_QUERY}"])
+        if p.returncode != 0:
+            raise GitHubError(f"closed PR query failed: {one_line(p.stderr or p.stdout, 160)}")
+        try:
+            payload = json.loads(p.stdout)
+            if payload.get("errors"):
+                raise ValueError("GraphQL reported errors")
+            found = payload["data"]["repository"]["pullRequests"]
+            edges, more = found["edges"], found["pageInfo"]["hasNextPage"] is True
+            settled = [e["cursor"] for e in edges if _parse_iso8601(e["node"]["updatedAt"]) < before]
+            rows = [e["node"] for e in edges]
+        except (ValueError, TypeError, KeyError) as e:
+            raise GitHubError(f"closed PR query returned no pull requests ({e})") from e
+        landed = [d for d in rows if d["state"] == "MERGED" or str(d.get("title") or "").startswith(BORS_MERGED_PREFIX)]
+        return landed, settled[-1] if settled else cursor, more and len(settled) == len(edges) > 0
 
     def target_marker_prs(self, *, limit: int = 200, search: str = "") -> list[dict]:
         """Number, title, body, head (`headRefOid`), base branch (`baseRefName`) and state (OPEN, CLOSED or

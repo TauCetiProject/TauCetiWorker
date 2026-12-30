@@ -44,6 +44,8 @@ from .constants import AUDIT_ATTEMPT_KEY, AUDIT_ERROR_KEY, CLAIM_TTL_S, ROADMAP
 
 QUEUE_LIMIT = 10
 MAX_ENRICHED = 40  # pr_view reads per round: cited rebuilds, landing commits, stale kept rows
+HISTORY_PAGES = 20  # pages of closed pull requests a round reads of each source for older landings
+HISTORY_SETTLE_S = 600  # rows updated this recently are read again next round
 REREAD_S = aq.DAY_S  # a kept landing the listing no longer shows is read again at most this often
 MAX_AUDIT_ERRORS = 3
 ERROR_BACKOFF_S = 6 * 3600
@@ -71,6 +73,7 @@ _ANY_ASSESSMENT = re.compile(r"assess/[^/]+/([A-Za-z0-9]+)")
 _RECORDS_PATH = re.compile(r"(?:TauCetiRoadmap|Completed)/([A-Za-z0-9]+)/ASSESSMENTS\.md")
 CONTENT_REF = "origin/docgen"
 OPEN_LIST_LIMIT = 1000
+_SECTION_KEY = re.compile(r"[A-Za-z0-9]+\.[A-Za-z0-9._-]+")
 _CLAIM_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 ANSWER_NOTE = """
@@ -512,24 +515,71 @@ def _kept_fact(row: dict) -> dict:
     return fact
 
 
+def _read_history(source, saved: dict, keys: set) -> bool:
+    """Read on through the source's closed pull requests, least recently updated first, from where the
+    last round stopped, at most HISTORY_PAGES pages; whether `saved` changed. `saved["history"]` holds
+    each source's cursor, moved only past pages read whole, and `saved["found"]` the (focus, id) pairs
+    of each landing whose marker names a section: one of `keys`, or any id in the form of a section
+    key, so that a goal added later needs no second pass. A row here is no evidence: `landings` reads
+    the pull request itself before it keeps it."""
+    from tauceti_tools.forge import ForgeError
+
+    from .github import GitHubError
+    from .targets import _markers, content_base
+
+    turn = getattr(source, "closed_prs_after", None)
+    if turn is None:
+        return False
+    name, before = _source_key(source), time.time() - HISTORY_SETTLE_S
+    start = cursor = saved["history"].get(name)
+    changed, more, pages = False, True, 0
+    while more and pages < HISTORY_PAGES:
+        try:
+            rows, cursor, more = turn(cursor, before=before)
+        except (GitHubError, ForgeError, SourceUnavailable) as error:
+            log(f"audit: {name}: older landings unreadable ({error}); the next round reads on from there")
+            break
+        pages += 1
+        for row in rows:
+            named = sorted({k for k, _ in _markers(row["body"]) if k in keys or _SECTION_KEY.fullmatch(k[1])})
+            if not named or row.get("baseRefName", content_base()) != content_base():
+                continue
+            k = f"{name}#{row['number']}"
+            if not (saved["kept"].get(k) or {}).get("markers"):
+                saved["found"][k], changed = [list(pair) for pair in named], True
+                saved["tried"].pop(k, None)  # updated since it was last asked for
+        saved["history"][name] = cursor
+    if pages > 1:
+        log(f"audit: {name}: read {pages} page(s) of older pull requests" + ("; more next round" if more else ""))
+    return changed or cursor != start
+
+
+def _names(named, keys: set) -> bool:
+    return isinstance(named, list) and any(isinstance(pair, list) and tuple(pair) in keys for pair in named)
+
+
 def landings(source, sections, memory: Path | None = None, cited=()) -> list[dict]:
     """The source's open and recently merged pull requests as landing rows (audit_queue.landing_facts),
     a queue landing with the commit its proof established, together with every verified landing an
     earlier round kept. The merged listing is cut at MERGED_LIMIT, so each verified landing with a
     marker is kept in `memory` as last observed and rebuilt from there once it leaves the listing.
+    Those that left it before any round saw them are found by `_read_history`.
 
     `memory` is `{"kept": {"<source>#<number>": row}, "resolved": {...: {revision, merged_at?,
-    queue?}}, "tried": {...: time}, "seen": {...: time}}`. Reads by `pr_view` share one budget of
-    MAX_ENRICHED a round, the least recently asked first and on a tie a rebuild first: rebuilding
-    each pull request of `cited` that is neither listed nor kept, and the merge commit and
-    time of a merged row whose marker names one of `sections`. Reads left over re-read kept rows the
+    queue?}}, "tried": {...: time}, "seen": {...: time}, "history": {"<source>": cursor}, "found":
+    {"<source>#<number>": [[focus, id]]}}`. Reads by `pr_view` share one budget of
+    MAX_ENRICHED a round, the least recently asked first and on a tie in this order: rebuilding
+    each pull request of `cited` that is neither listed nor kept, the merge commit and
+    time of a merged row whose marker names one of `sections`, and a landing `found` for one of
+    `sections` and not kept yet. Reads left over re-read kept rows the
     listing no longer shows, cited or naming one of `sections`, neither observed nor asked for
     REREAD_S, the least recently observed or asked first. A listed row replaces a kept one for the round; a kept row is dropped
     once its pull request is seen open again, and kept when a later queue proof fails, which cannot
     be told from a failed read. Every row names the repository the source reads (`source`); of
     `cited` (marker refs) the source reads only those that name its own pull requests."""
-    from .config import SourceUnavailable
-    from .github import _parse_iso8601
+    from tauceti_tools.forge import ForgeError
+
+    from .github import GitHubError, _parse_iso8601
     from .targets import MERGED_LIMIT, MERGED_SEARCH, _markers, content_base
 
     rows = source.open_prs()
@@ -537,9 +587,12 @@ def landings(source, sections, memory: Path | None = None, cited=()) -> list[dic
         raise SourceUnavailable("open pull requests are unavailable")
     rows = [*rows, *source.merged_prs(f"{MERGED_SEARCH} base:{content_base()} sort:updated-desc", limit=MERGED_LIMIT)]
     saved = _read_json(memory)
-    kept, resolved, tried, seen = (
-        saved.get(name) if isinstance(saved.get(name), dict) else {} for name in ("kept", "resolved", "tried", "seen")
-    )
+    names = ("kept", "resolved", "tried", "seen", "history", "found")
+    saved = {name: saved.get(name) if isinstance(saved.get(name), dict) else {} for name in names}
+    kept, resolved, tried, seen, found = (saved[name] for name in names if name != "history")
+    keys = {(s.area, s.key) for s in sections}
+    if memory is not None and _read_history(source, saved, keys):
+        _write_json(memory, saved)  # before the reads below, whose failure ends the round
     prefix = _source_key(source) + "#"
     origin = aq.source_of(source)
     cited = {n for ref in cited if (n := aq.ref_number(origin or aq.CONTENT_SOURCE, ref)) is not None}
@@ -606,8 +659,10 @@ def landings(source, sections, memory: Path | None = None, cited=()) -> list[dic
             if row["number"] not in listed and row.get("markers"):
                 facts.append(rebuilt(k, row))
     present = {f["number"] for f in facts} | set(held)
+    for k in [k for k in found if (kept.get(k) or {}).get("markers")]:
+        found.pop(k)
+        changed = True
 
-    keys = {(s.area, s.key) for s in sections}
     wanted = []
     for fact in facts:
         if fact["state"] != "MERGED" or "revision" in fact:
@@ -621,12 +676,16 @@ def landings(source, sections, memory: Path | None = None, cited=()) -> list[dic
                 fact.setdefault("merged_at", known["merged_at"])
             continue
         wanted.append((1, fact))
-    wanted += [(0, {"number": n}) for n in sorted(set(cited) - present)]
+    missing = set(cited) - present
+    wanted += [(0, {"number": n}) for n in sorted(missing)]
 
     def asked(item):
         at = tried.get(key(item[1]), 0)
         return (at if isinstance(at, (int, float)) else 0, item[0], item[1]["number"])
 
+    older = {int(k[len(prefix) :]) for k, named in found.items() if k.startswith(prefix) and _names(named, keys)}
+    waiting = [(2, {"number": n}) for n in older - listed - missing]
+    wanted += [item for item in waiting if now - asked(item)[0] >= REREAD_S]  # an unproven one: once a day
     reads = sorted(wanted, key=asked)[:MAX_ENRICHED]
     reading = {f["number"] for _, f in reads}
 
@@ -646,16 +705,23 @@ def landings(source, sections, memory: Path | None = None, cited=()) -> list[dic
     }
     reads += [(0, {"number": n}) for n in sorted(due, key=lambda n: (stale(n), n))[: MAX_ENRICHED - len(reads)]]
     for rank, fact in reads:
-        view = source.pr_view(fact["number"], _VIEW_FIELDS if rank == 0 else ["mergedAt", "mergeCommit"]) or {}
+        view = source.pr_view(fact["number"], _VIEW_FIELDS if rank != 1 else ["mergedAt", "mergeCommit"]) or {}
         tried[key(fact)], changed = now, True
-        if rank == 0:
+        if rank != 1:
             if view.get("number") != fact["number"] or not isinstance(view.get("body"), str):
                 continue
-            found = aq.landing_facts([{**view, "state": str(view.get("state", "")).upper()}], source, queued())
-            if not found:
+            try:
+                read = aq.landing_facts([{**view, "state": str(view.get("state", "")).upper()}], source, queued())
+            except (GitHubError, ForgeError, SourceUnavailable):
+                if rank == 2:  # nothing depends on it yet: it waits its turn again
+                    continue
+                raise
+            if not read:
                 continue
-            fact = found[0]
+            fact = read[0]
             observe(fact, view)
+            if fact["state"] != "CLOSED" or not any(True for _ in _markers(fact["body"])):
+                found.pop(key(fact), None)  # open or without a marker: an update brings it back
             row = kept.get(key(fact))
             if isinstance(row, dict) and row.get("markers"):
                 fact = rebuilt(key(fact), row)
@@ -676,7 +742,7 @@ def landings(source, sections, memory: Path | None = None, cited=()) -> list[dic
             resolved[key(fact)] = {"revision": commit, **({"merged_at": when} if when is not None else {})}
             tried.pop(key(fact), None)
     if memory is not None and changed:
-        _write_json(memory, {"kept": kept, "resolved": resolved, "tried": tried, "seen": seen})
+        _write_json(memory, saved)
     return facts
 
 

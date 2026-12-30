@@ -4926,6 +4926,12 @@ class _SharedGitHubReads:
         with shared_github_environment():
             return self.gh.merged_prs(search, limit=limit)
 
+    def closed_prs_after(self, cursor, *, before):
+        from .worker_sources import shared_github_environment
+
+        with shared_github_environment():
+            return self.gh.closed_prs_after(cursor, before=before)
+
     def target_queue_landed(self, number, branch):
         from .worker_sources import shared_github_environment
 

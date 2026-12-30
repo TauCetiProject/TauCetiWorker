@@ -200,6 +200,53 @@ class ForgejoWorkerSource(ForgejoReadSource):
             raise SourceUnavailable("Forgejo merged pull request listing is unavailable")
         return MergedPRs(result["rows"], complete=result["complete"])
 
+    def closed_prs_after(self, cursor, *, before):
+        """`GitHub.closed_prs_after` on this source, from the issue index, whose rows name no base branch.
+        The cursor is a time and, for a second that fills a page, the page within it. Raises
+        SourceUnavailable when the page cannot be read."""
+        import urllib.parse
+
+        from tauceti_tools.forge import PAGE_SIZE
+
+        from .config import SourceUnavailable
+        from .github import BORS_MERGED_PREFIX, _parse_iso8601
+
+        since, _, page = (cursor or "").partition(" ")
+
+        def fetch():
+            query = {"type": "pulls", "state": "closed", "sort": "leastupdate", "limit": PAGE_SIZE, "page": page or 1}
+            if since:
+                query["since"] = since
+            path = f"repos/{self.repository.name}/issues?{urllib.parse.urlencode(query)}"
+            batch = self.api.request("GET", path)
+            if not isinstance(batch, list):
+                raise Incomplete("Forgejo issue index page was not an array")
+            rows = [
+                {
+                    "number": r["number"],
+                    "title": r.get("title") or "",
+                    "body": r.get("body") or "",
+                    "url": self.repository.pull_url(r["number"]),
+                    "state": "MERGED" if (r.get("pull_request") or {}).get("merged") is True else "CLOSED",
+                }
+                for r in batch
+            ]
+            updated = [r["updated_at"] for r in batch]
+            settled = [at for at in updated if _parse_iso8601(at) < before]
+            return {"rows": rows, "settled": settled, "full": len(batch) >= PAGE_SIZE}
+
+        result = self._read("closed_prs_after", [cursor], fetch, cacheable=False)
+        if result is None:
+            raise SourceUnavailable("Forgejo closed pull request index is unavailable")
+        rows, settled = result["rows"], result["settled"]
+        more = result["full"] and len(settled) == len(rows)
+        if more and settled[-1] == since:
+            following = f"{since} {int(page or 1) + 1}"
+        else:
+            following = settled[-1] if settled else since or None
+        landed = [d for d in rows if d["state"] == "MERGED" or d["title"].startswith(BORS_MERGED_PREFIX)]
+        return landed, following, more
+
     def target_queue_landed(self, number, branch):
         return self.target_queue_landing(number, branch) is not None
 
