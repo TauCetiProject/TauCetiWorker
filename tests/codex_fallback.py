@@ -4,6 +4,7 @@
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import contextlib
 import json
 import os
 import subprocess
@@ -308,6 +309,69 @@ def codex_login(cfg, account):
     )
 
 
+def login_changes_during_probes(served, switches, *, then=()):
+    """Resolve while the login changes under the probes, then once more for each login in ``then``.
+
+    ``served`` maps an account to the models it has. ``switches`` maps a probe's number to the login
+    that replaces the current one while that probe runs. Returns (model, or None if the resolver
+    paused, and number of probes) for each resolution, then the first resolution's cache entry as
+    (account, model), or None."""
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg(Path(td))
+        fingerprint = tc.quota.Quota(cfg).codex_account_fingerprint
+        accounts = {}
+        for account in reversed(served):  # leaves the first one logged in
+            codex_login(cfg, account)
+            accounts[fingerprint()] = account
+        probes = []
+
+        def fake_run(argv, **kwargs):
+            model = argv[argv.index("--model") + 1]
+            refusal = SimpleNamespace(returncode=1, stdout=live_rejection(model), stderr="")
+            result = OK if model in served[accounts[fingerprint()]] else refusal
+            probes.append(model)
+            if len(probes) in switches:
+                codex_login(cfg, switches[len(probes)])
+            return result
+
+        def resolve():
+            before = len(probes)
+            try:
+                model = tc.resolve_codex_model_access(cfg, make_profile()).model
+            except tc.NoProgress:
+                model = None
+            return model, len(probes) - before
+
+        saved_run, tc.agents.run_process = tc.agents.run_process, fake_run
+        try:
+            outcomes = [resolve()]
+            path = cfg.quota_cache / "codex-model-access.json"
+            entry = json.loads(path.read_text()) if path.exists() else None
+            for account in then:
+                codex_login(cfg, account)
+                outcomes.append(resolve())
+        finally:
+            tc.agents.run_process = saved_run
+        return outcomes, entry and (accounts[entry["fp"]], entry["selected_model"])
+
+
+check(
+    "a new login's refusals are not saved under the login the probes started with",
+    login_changes_during_probes({"a": {SOL_FALLBACK, LUNA}, "b": {LUNA}}, {1: "b"}, then=("a",)),
+    ([(LUNA, 8), (SOL_FALLBACK, 3)], ("b", LUNA)),
+)
+check(
+    "a login that arrives during the probes gets its own model",
+    login_changes_during_probes({"a": {LUNA}, "b": {SOL, SOL_FALLBACK, LUNA}}, {4: "b"}, then=("b",)),
+    ([(SOL, 5), (SOL, 0)], ("b", SOL)),
+)
+check(
+    "a login that keeps changing pauses after three attempts and saves nothing",
+    login_changes_during_probes({"a": {LUNA}, "b": {LUNA}}, {4: "b", 8: "a", 12: "b", 16: "a"}),
+    ([(None, 12)], None),
+)
+
+
 def round_outcome(
     transcript, *, rc=1, account=True, selected_model=SOL, switch_before_launch=None, switch_to=None, launch_known=True
 ):
@@ -457,8 +521,10 @@ def launched_login(switch_to):
 check("a Codex run records the login it was launched with", launched_login("acct-b"), (True, False))
 
 
-def consecutive_dispatches(*, decline_first):
-    """One run_round's opts across a declined progress candidate and a roadmap round the model rejects."""
+@contextlib.contextmanager
+def dispatching(do_roadmap, *, run_process=lambda argv, **kwargs: OK, account=None):
+    """Yield a config and a function that dispatches (stage, path) with one run_round's opts; only the
+    probe, the stages and the reads around them are faked."""
     from unittest.mock import patch
 
     wu = tc.work_units
@@ -467,26 +533,14 @@ def consecutive_dispatches(*, decline_first):
         cfg = make_cfg(root)
         cfg.wid, cfg.checkout, cfg.logdir = "test", root / "checkout", root / "logs"
         w = SimpleNamespace(cfg=cfg, counters=SimpleNamespace(read=lambda key: 0, write=lambda *a: None))
-        opts = tc.RoundOpts(only=[], agent="codex", work_model="codex", sandbox_host=True, dry_run=False)
-        renderer = tc.agents.AgentTranscriptRenderer("codex")
-        for line in METADATA_MISS.splitlines():
-            renderer.render_line(line + "\n")
-
-        def rejected_round(*args):
-            tc.agents._LAST_AGENT_RUN = {
-                "provider": "codex",
-                "account": tc.quota.Quota(cfg).codex_account_fingerprint(),
-                "rc": 1,
-                "saw_work": renderer.saw_work,
-                "terminal_failure": renderer.terminal_failure_text,
-            }
-            return 1
-
+        opts = tc.RoundOpts(
+            only=[], agent="codex", work_model="codex", sandbox_host=True, dry_run=False, account=account
+        )
         with (
-            patch.object(tc.agents, "run_process", return_value=OK),
+            patch.object(tc.agents, "run_process", side_effect=run_process),
             patch.object(tc.agents, "warn_red"),
             patch.object(wu, "do_progress", return_value=None),
-            patch.object(wu, "do_roadmap", side_effect=rejected_round),
+            patch.object(wu, "do_roadmap", side_effect=lambda *args: do_roadmap(cfg)),
             patch.object(wu, "_bubble", return_value=False),
             patch.object(wu.shutil, "which", return_value="/usr/bin/codex"),
             patch.object(wu, "_still_actionable", return_value=True),
@@ -498,14 +552,38 @@ def consecutive_dispatches(*, decline_first):
             patch("tauceti_worker.activity.select"),
             patch("tauceti_worker.claude_api.api_mode", return_value=False),
         ):
-            if decline_first:
-                wu.dispatch("progress", w, SimpleNamespace(open_prs=[]), tc.Candidate(0, "", "report"), opts)
-            try:
-                wu.dispatch("roadmap", w, SimpleNamespace(open_prs=[]), tc.Candidate(0, "", "any"), opts)
-            except tc.NoProgress:
-                pass
-            following = tc.resolve_codex_model_access(cfg, make_profile())
-        return following.model
+            yield (
+                cfg,
+                lambda stage, path: wu.dispatch(
+                    stage, w, SimpleNamespace(open_prs=[]), tc.Candidate(0, "", path), opts
+                ),
+            )
+
+
+def consecutive_dispatches(*, decline_first):
+    """One run_round's opts across a declined progress candidate and a roadmap round the model rejects."""
+    renderer = tc.agents.AgentTranscriptRenderer("codex")
+    for line in METADATA_MISS.splitlines():
+        renderer.render_line(line + "\n")
+
+    def rejected_round(cfg):
+        tc.agents._LAST_AGENT_RUN = {
+            "provider": "codex",
+            "account": tc.quota.Quota(cfg).codex_account_fingerprint(),
+            "rc": 1,
+            "saw_work": renderer.saw_work,
+            "terminal_failure": renderer.terminal_failure_text,
+        }
+        return 1
+
+    with dispatching(rejected_round) as (cfg, dispatch):
+        if decline_first:
+            dispatch("progress", "report")
+        try:
+            dispatch("roadmap", "any")
+        except tc.NoProgress:
+            pass
+        return tc.resolve_codex_model_access(cfg, make_profile()).model
 
 
 check("a rejected round records its miss", consecutive_dispatches(decline_first=False), SOL_FALLBACK)
@@ -514,6 +592,64 @@ check(
     consecutive_dispatches(decline_first=True),
     SOL_FALLBACK,
 )
+
+
+def switch_during_probe(number, *, refused, account):
+    """Dispatch a round whose login changes from acct-test to acct-other during probe ``number``, or after
+    dispatch's own --account check for 0. The first ``refused`` probes refuse their model, later ones succeed.
+
+    Returns the logins that probed, the logins that reached authoring, the login the cache entry is for,
+    and whether --account stopped the round."""
+    from unittest.mock import patch
+
+    probed, authored = [], []
+
+    def login():
+        return tc.quota.Quota(cfg).codex_account().account_id
+
+    def switch(*args, **kwargs):
+        if len(probed) == number:
+            codex_login(cfg, "acct-other")
+        return True
+
+    def probe(argv, **kwargs):
+        probed.append(login())
+        switch()
+        model = argv[argv.index("--model") + 1]
+        return SimpleNamespace(returncode=1, stdout=live_rejection(model), stderr="") if len(probed) <= refused else OK
+
+    with dispatching(lambda cfg: authored.append(login()), run_process=probe, account=account) as (cfg, dispatch):
+        stopped = False
+        with patch.object(tc.work_units, "_still_actionable", side_effect=switch):
+            try:
+                dispatch("roadmap", "any")
+            except tc.config.Die as error:
+                stopped = "--account acct-test, but" in str(error)
+        cached = (tc.quota._read_json_file(cfg.quota_cache / "codex-model-access.json") or {}).get("fp")
+        if cached == tc.quota.Quota(cfg).codex_account_fingerprint():
+            cached = login()
+    return probed, authored, cached, stopped
+
+
+for moment, number, refused, probes_after in (
+    ("before the first probe", 0, 0, 1),
+    ("during a successful probe", 1, 0, 1),
+    ("during a refused probe", 1, 1, 2),
+    ("during the confirmation of a refusal", 2, 2, 2),
+    ("during a successful fallback probe", 3, 2, 1),
+    ("during a refused fallback probe", 3, 3, 2),
+    ("during the last fallback probe", 4, 4, 1),
+):
+    check(
+        f"--account stops a round whose login changes {moment}",
+        switch_during_probe(number, refused=refused, account="acct-test"),
+        (["acct-test"] * number, [], None, True),
+    )
+    check(
+        f"without --account a login that changes {moment} is probed and authors",
+        switch_during_probe(number, refused=refused, account=None),
+        (["acct-test"] * number + ["acct-other"] * probes_after, ["acct-other"], "acct-other", False),
+    )
 
 print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} mismatch(es)")
 sys.exit(1 if fails else 0)

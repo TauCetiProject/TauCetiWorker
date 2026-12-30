@@ -309,8 +309,10 @@ def _without_usage_credentials(env: dict) -> dict:
     }
 
 
-def _codex_model_probe(cfg: Config, model: str) -> subprocess.CompletedProcess[str]:
-    """Make one read-only, ephemeral request that cannot mutate the authoring checkout."""
+def _codex_model_probe(cfg: Config, model: str, *, account: str | None = None) -> subprocess.CompletedProcess[str]:
+    """Make one read-only, ephemeral request that cannot mutate the authoring checkout.
+
+    Raises Die instead when the login is not the ``account`` requested with --account."""
     cfg.state.mkdir(parents=True, exist_ok=True)
     env = _without_usage_credentials(dict(os.environ))
     env.pop("OPENAI_API_KEY", None)  # authoring is subscription-paced; probe that same account
@@ -335,6 +337,9 @@ def _codex_model_probe(cfg: Config, model: str) -> subprocess.CompletedProcess[s
     if _codex_store_setting(codex_dir(cfg.home) / "config.toml") == "file" and quota._codex_project_store() is None:
         command += ["-c", 'cli_auth_credentials_store="file"']
     command.append(_CODEX_MODEL_ACCESS_PROMPT)
+    # The login can change between any two probes, so --account is checked right before each one.
+    if account and (problem := quota.codex_account_problem(account)):
+        raise Die(f"codex model-access probe: {problem}")
     try:
         return run_process(
             command,
@@ -362,12 +367,12 @@ def _codex_probe_failure(model: str, result: subprocess.CompletedProcess[str]) -
     )
 
 
-def codex_model_accessible(cfg: Config, model: str) -> bool:
+def codex_model_accessible(cfg: Config, model: str, *, account: str | None = None) -> bool:
     """Whether Codex serves `model` to this account and CLI; NoProgress when the probe cannot tell."""
     # Reconfirm a rejection before reporting it. Both probes are trivial, read-only, and
     # checkout-independent; the real authoring prompt is still executed exactly once.
     for _ in range(2):
-        result = _codex_model_probe(cfg, model)
+        result = _codex_model_probe(cfg, model, account=account)
         if result.returncode == 0:
             return True
         if not _codex_model_unavailable(result.returncode, result.stdout or ""):
@@ -385,11 +390,15 @@ def codex_default_unavailable(model: str) -> str:
     )
 
 
-def resolve_codex_model_access(cfg: Config, profile: AuthoringProfile) -> AuthoringProfile:
+def resolve_codex_model_access(
+    cfg: Config, profile: AuthoringProfile, *, account: str | None = None
+) -> AuthoringProfile:
     """Resolve a default Codex profile along its fallback chain before the real task runs.
 
     Explicit model pins have no fallback and bypass this probe. A confirmed result is cached per worker
     and account; failures that might be transient are never cached and never cause a downgrade.
+    Raises NoProgress when the login changes during each of three rounds of probes, and Die when a probe
+    would run under a login that is not the ``account`` requested with --account.
     """
     fallbacks = profile.fallback_models
     if profile.provider != "codex" or not fallbacks:
@@ -417,7 +426,18 @@ def resolve_codex_model_access(cfg: Config, profile: AuthoringProfile) -> Author
     ):
         selected_model = cached_selected
     else:
-        selected_model = next((model for model in chain[:-1] if codex_model_accessible(cfg, model)), chain[-1])
+        # If the login changed during the probes, we cannot tell which login each answer is from, so the
+        # answers are dropped and the current login is probed.
+        for _ in range(3):
+            selected_model = next(
+                (model for model in chain[:-1] if codex_model_accessible(cfg, model, account=account)), chain[-1]
+            )
+            probed_fp, fp = fp, Quota(cfg).codex_account_fingerprint()
+            if fp == probed_fp:
+                break
+            log("codex: the login changed during the model-access probes")
+        else:
+            raise NoProgress("the Codex login kept changing during the model-access probes; not launching authoring")
 
         if fp is not None:
             _record_codex_model_access(cfg, fp, profile, selected_model)
