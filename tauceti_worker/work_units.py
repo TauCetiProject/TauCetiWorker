@@ -1364,8 +1364,9 @@ def log_round_file_changes(cfg: Config, pre_head: str | None) -> None:
     nothing is said about commits. When the round merged a newer main or rebased onto one, HEAD is
     compared with git's own merge of `pre_head` and that main, so main's files are not listed. When that
     merge has conflicts its tree cannot be compared line by line: a file one side deleted is in it
-    without markers, and one displaced by a directory is under a made-up name. The files are then
-    listed without line counts, every conflicted one included, however the round resolved it.
+    without markers, and one displaced by a directory or moved along with a renamed one is under a
+    path of git's own. The files are then listed without line counts, every conflicted one included,
+    however the round resolved it, and only under paths that `pre_head`, main or HEAD has.
 
     Best effort throughout: this is a log line. Any git failure is silently nothing rather than an
     error on a round that may well have succeeded."""
@@ -1387,23 +1388,33 @@ def log_round_file_changes(cfg: Config, pre_head: str | None) -> None:
         return set(git(*args).split("\0")) - {""}
 
     trunk = "refs/remotes/origin/" + os.environ.get("TAUCETI_BASE_BRANCH", "main")
-    base, conflicts = pre_head, []
+    base, unmerged, conflicts = pre_head, [], []
     main = git("merge-base", "HEAD", trunk).strip() if pre_head else ""
     if main and main == git("rev-parse", "HEAD").strip():
         base = None  # HEAD is a commit of main: nothing of the round's is on it
     elif main and git("merge-base", pre_head, main).strip() != main:
-        # Exit 1 is a merge with conflicts: the paths in conflict follow the merged tree.
-        merged = git("merge-tree", "--write-tree", "--name-only", "-z", "--no-messages", pre_head, main, ok=(0, 1))
-        base, *conflicts = merged.rstrip("\0").split("\0")
-    if conflicts:
+        # Exit 1 is a merge with conflicts. After the merged tree come the unmerged paths, an empty
+        # field, and for each message its number of paths, the paths, its type and its text.
+        merged = git("merge-tree", "--write-tree", "--name-only", "-z", pre_head, main, ok=(0, 1))
+        base, *fields = merged.split("\0")
+        while fields and fields[0]:
+            unmerged.append(fields.pop(0))
+        fields = fields[1:]
+        while fields and fields[0].isdecimal():
+            end = int(fields[0]) + 1
+            conflicts += [(kind, fields[1:end]) for kind in fields[end : end + 1] if kind.startswith("CONFLICT")]
+            fields = fields[end + 2 :]
+    if unmerged or conflicts:
         real = set().union(*(names("ls-tree", "-r", "-z", "--name-only", rev) for rev in (pre_head, main, "HEAD")))
-        # git's made-up name for a displaced file is its own name, "~" and the side it came from.
-        made_up = re.compile(rf"~({re.escape(pre_head)}|{main})(_\d+)?$")
-        found = {
-            path if path in real else made_up.sub("", path): " | conflict" if path in conflicts else ""
-            for path in sorted(names("diff", "--name-only", "--no-renames", "-z", base, "HEAD")) + conflicts
-        }
-        lines = [path + note for path, note in sorted(found.items()) if path in real]
+        marked = set(unmerged)
+        for kind, paths in conflicts:
+            if real.isdisjoint(set(paths) & set(unmerged)):
+                # Its unmerged path, if any, is git's own: the message also names the files it stands for.
+                marked.update(paths)
+                if "split" in kind:  # it names only the directory whose new files have no clear place
+                    marked |= names("ls-tree", "-r", "-z", "--name-only", base, paths[0] + "/")
+        changed = names("diff", "--name-only", "--no-renames", "-z", base, "HEAD")
+        lines = [path + " | conflict" * (path in marked) for path in sorted((changed | marked) & real)]
         count = len(lines)
     else:
         lines = [ln for ln in git("diff", "--stat", base, "HEAD").splitlines() if ln.strip()] if base else []
