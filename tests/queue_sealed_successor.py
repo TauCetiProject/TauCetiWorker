@@ -212,6 +212,68 @@ class SealedSuccessor(ControllerCase):
         self.assertEqual((self.row(first)["sealed"], self.row(later)["sealed"]), (1, 1))
         self.controller.renew_task(task.task_id, task.claim_token)
 
+    def headless(self, late=True):
+        """The head landed while the next batch is being prepared; returns it, the one behind, the task."""
+        self.controller.set_setting("late_successor_insertion_enabled", late, "test")
+        first, later = self.first(), self.later()
+        self.controller.tick()
+        task = self.claim_prepare()
+        run_git(
+            self.repo.clone, "push", "-q", str(self.repo.origin), f"{self.controller._head()['tip']}:refs/heads/main"
+        )
+        self.controller.tick()
+        self.assertIsNone(self.controller._head())
+        self.controller.renew_task(task.task_id, task.claim_token)
+        return first, later, task
+
+    def batch_of(self, number):
+        return self.controller.input_for(PROJECT, number)["batch_id"]
+
+    def test_late_insertion_is_off_by_default(self):
+        self.assertIs(DEFAULT_SETTINGS["late_successor_insertion_enabled"], False)
+        first, later, _ = self.headless(late=False)
+        self.assertEqual((self.row(first)["sealed"], self.row(later)["sealed"]), (1, 1))
+
+    def test_late_pr_joins_the_batch_behind_until_the_next_batch_is_the_head(self):
+        first, later, task = self.headless()
+        self.assertEqual((self.row(first)["sealed"], self.row(later)["sealed"]), (1, 0))
+        self.approve(501, {"P501.lean": "501\n"})
+        self.controller.tick()
+        self.assertEqual(self.batch_of(501), later["id"])
+        self.assertEqual(self.controller.status()["counters"]["late_insertions"], 1)
+        self.controller.release_task(task.task_id, task.claim_token, "prepared_clean")
+        self.controller.tick()
+        self.assertEqual(self.controller._head()["id"], first["id"])
+        self.assertEqual(self.row(later)["sealed"], 1, "sealed once its preparation can start")
+        self.approve(502, {"P502.lean": "502\n"})
+        self.controller.tick()
+        self.assertNotIn(self.batch_of(502), (first["id"], later["id"]))
+
+    def test_late_pr_sharing_a_file_with_the_batch_ahead_goes_to_the_following_batch(self):
+        first, later, _ = self.headless()
+        self.approve(501, {"P201.lean": "other\n"})
+        self.controller.tick()
+        self.assertNotIn(self.batch_of(501), (first["id"], later["id"]))
+        entries = self.controller.store.rows("journal", {"kind": "probe-late-overlap"})
+        self.assertEqual([entry["batch_id"] for entry in entries], [later["id"]])
+        # Its commit also brings `A.lean`, which landed after this batch's base; that is no overlap.
+        self.assertIn('"paths":["P201.lean"]', entries[0]["detail"])
+        self.assertEqual(self.controller.status()["counters"]["late_insertions_refused"], 1)
+        self.approve(502, {"P502.lean": "502\n"})
+        self.controller.tick()
+        self.assertEqual(self.batch_of(502), later["id"], "a refusal does not close the batch")
+
+    def test_late_probe_is_retried_when_the_batch_ahead_moves_meanwhile(self):
+        _, later, _ = self.headless()
+        self.approve(501, {"P501.lean": "501\n"})
+        row = self.controller.input_for(PROJECT, 501)
+        held = self.controller._successor_held_open(self.row(later))
+        self.assertIsNotNone(held)
+        moved = (held[0], self.repo.main_sha())
+        with self.controller._lock, patch.object(self.controller, "_successor_held_open", side_effect=[held, moved]):
+            self.assertFalse(self.controller._probe(row, self.row(later), self.clock()))
+        self.assertEqual(self.controller.input_for(PROJECT, 501)["last_probe"], "batch-moved")
+
     def test_handoff_does_not_skip_a_small_oldest_unsealed_batch(self):
         first = self.first()
         small = self.later((301, 302))

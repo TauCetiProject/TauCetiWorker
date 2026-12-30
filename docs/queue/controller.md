@@ -161,6 +161,15 @@ I/O, below):
    preparation can delay head promotion but cannot stop replenishing the two sealed batches.
    Head creation
    itself never waits for the successor threshold.
+   With `late_successor_insertion_enabled` (default false) the batch behind a sealed next batch is not
+   sealed at the threshold while there is no head, that is between a landing and the end of the next
+   batch's preparation: its own preparation needs the next batch as the head, so sealing it earlier
+   only turns PRs away. It is sealed, by the same rule, once the next batch is the head. Until then a
+   PR is inserted only if it changes no file in which the batch's base differs from the next batch (its
+   pre-rebased chain when usable) or from `main`, unless to the content that is already there, so it adds
+   no textual conflict to the batch's pre-rebase.
+   Otherwise it goes to the following batch (journal `probe-late-overlap`). Counters: `late_insertions`,
+   `late_insertions_refused`.
 5. Head reconciliation, in the plan's order: a head under a worker's task claim is left alone;
    a head not based on the canonical commit is claimed and, when its pre-rebase (below) was made on
    exactly that commit, based there from the pre-rebased chain without a replay; otherwise replayed (`chain.replay`), a clean

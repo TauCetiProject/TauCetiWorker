@@ -308,6 +308,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # seals its batch's membership (`_replay_pre_rebase`), so insertions while it runs cannot force a
     # second resolution. Off: the batch behind waits for that work and takes insertions, as before.
     "pre_rebase_handoff_enabled": True,
+    # After a landing no head is left until the next batch's preparation ends. While that lasts, keep
+    # the batch behind it open instead of sealing it at `sealed_successor_min_members`: its own
+    # preparation cannot start before the next batch is the head (`_successor_held_open`). A PR
+    # inserted meanwhile must change no file in which the batch's base and the next batch differ, so
+    # its replay onto that batch adds no textual conflict. Off: sealed at the threshold, as before.
+    "late_successor_insertion_enabled": False,
     # A claimed `rebase_conflict` task onto `main` of the next batch younger than this is superseded
     # when its pre-rebase onto the head's tip can start (`_take_over_rebase`); an unclaimed one always
     # is. An older claim runs to the end. 0: only an unclaimed one is taken over.
@@ -5483,6 +5489,9 @@ class Controller:
         is still reserved (no event withdrew it meanwhile) and the batch has neither moved nor been
         claimed by a `prepare` task, else the input goes back to waiting.
 
+        A batch only `_successor_held_open` keeps open also refuses a PR that changes a file in which its
+        base and the batch ahead differ; the PR goes on to the next open batch, as after a conflict.
+
         A worker's claim on the batch's `pre_rebase` task does not stop insertion: the task covers the
         members it was created with, and members appended since are replayed onto its result.
         """
@@ -5510,6 +5519,8 @@ class Controller:
         scan_unavailable: str | None = None
         scope_supported = True
         held: str | None = None
+        held_open = self._successor_held_open(batch)
+        ahead_paths: list[str] = []
         grants = self._batch_grants(batch, row)
         canonical = self._canonical
         inherited: set[tuple[str, str]] = set()
@@ -5527,6 +5538,8 @@ class Controller:
                 if result.status == chain.CLEAN and callable(check):
                     held = check(row["number"], row["head_sha"])
                     held = held if isinstance(held, str) else None  # a reason, or nothing to hold
+                if result.status == chain.CLEAN and held_open is not None:
+                    ahead_paths = self._paths_shared_with_ahead(batch, held_open, result.commits[0].sha)
         except chain.ChainError as error:
             failure = error
         finally:
@@ -5587,9 +5600,11 @@ class Controller:
             or current["state"] != BATCH_OPEN
             or current["sealed"]
             or prepared
+            or self._successor_held_open(current) != held_open
         ):
-            # The batch moved while the probe ran without the lock (an adoption, a removal), or a
-            # `prepare` task claimed it: the input waits for the next pass.
+            # The batch moved while the probe ran without the lock (an adoption, a removal), a
+            # `prepare` task claimed it, or the batch ahead that `ahead_paths` was read from moved: the
+            # input waits for the next pass.
             with self.store.transaction():
                 self.store.update(
                     "inputs", {"id": row["id"]}, state=INPUT_WAITING, batch_id=None, last_probe="batch-moved"
@@ -5682,6 +5697,27 @@ class Controller:
                 )
                 self._release_claim(claim, "source-ci-scope", now)
                 self.store.journal(now, "probe-source-ci-scope", batch["id"], number=row["number"], reason=reason)
+            return False
+        if ahead_paths:
+            # A late PR for a batch that would be sealed by now: it shares a file with the batch ahead,
+            # so it could conflict there and cost a second resolution. The next open batch takes it.
+            with self.store.transaction():
+                open_ids = {str(b["id"]) for b in self._open_batches()}
+                conflicts = {k: v for k, v in loads(row["probe_conflicts"], {}).items() if k in open_ids}
+                conflicts[str(batch["id"])] = batch["base"]
+                self.store.update(
+                    "inputs",
+                    {"id": row["id"]},
+                    state=INPUT_WAITING,
+                    batch_id=None,
+                    last_probe="late-overlap",
+                    last_probe_tip=batch["tip"],
+                    last_probe_base=batch["base"],
+                    probe_conflicts=dumps(conflicts),
+                )
+                self._release_claim(claim, "late-overlap", now)
+                self._count("late_insertions_refused")
+                self.store.journal(now, "probe-late-overlap", batch["id"], number=row["number"], paths=ahead_paths[:8])
             return False
         if scan_unavailable is not None:
             self.store.journal(
@@ -5824,6 +5860,8 @@ class Controller:
                 self._release_claim(claim, "admission-pending", now)
                 return False
             position = len(self._members(batch["id"]))
+            if held_open is not None:
+                self._count("late_insertions")
             self.store.insert(
                 "members",
                 batch_id=batch["id"],
@@ -7800,6 +7838,8 @@ class Controller:
         The existing sealed flag fixes membership independently of `state`: a successor remains
         `open` for the background task protocol until promotion to `head`. An active background
         owner keeps its task and can adopt normally; insertions may never enter the sealed batch.
+        With `late_successor_insertion_enabled` the batch behind a sealed next batch waits, unsealed,
+        until that batch is the head (`_successor_held_open`).
         """
         minimum = int(self.setting("sealed_successor_min_members"))
         if minimum == 0 or self._state("inference_hold") or self._external_head_blocks_sealing():
@@ -7819,6 +7859,9 @@ class Controller:
                 for c in self._active_claims(batch["id"])
             ):
                 return
+            if self._successor_held_open(batch) is not None:
+                self._note_reason(f"open batch {batch['id']} takes late PRs until the batch ahead is the head")
+                return
             with self.store.transaction():
                 self.store.update("batches", {"id": batch["id"]}, sealed=1, sealed_at=now)
                 self._count("successors_sealed")
@@ -7832,6 +7875,41 @@ class Controller:
                     sealed_after=sealed + 1,
                 )
             sealed += 1
+
+    def _successor_held_open(self, batch: dict[str, Any]) -> tuple[int, str] | None:
+        """`(id, tip)` of the sealed batch ahead when only `late_successor_insertion_enabled` keeps
+        `batch` unsealed, else None. The tip is that of its pre-rebased chain when it has a usable one.
+
+        That is the time between a landing and the end of the next batch's preparation: there is no
+        head, the next batch is sealed, and the batch behind it has reached the sealing threshold.
+        Sealing it then only turns PRs away, since its preparation needs the next batch as the head."""
+        minimum = int(self.setting("sealed_successor_min_members"))
+        if not self.setting("late_successor_insertion_enabled") or minimum == 0 or self._head() is not None:
+            return None
+        staging = self._staging_batches()
+        if len(staging) < 2 or staging[1]["id"] != batch["id"]:
+            return None
+        ahead = staging[0]
+        if not ahead["sealed"] or staging[1]["sealed"] or len(self._members(batch["id"])) < minimum:
+            return None
+        usable = ahead["pre_rebase_state"] in PRE_REBASE_USABLE and ahead["pre_rebase_tip"]
+        return ahead["id"], ahead["pre_rebase_tip"] if usable else ahead["tip"]
+
+    def _paths_shared_with_ahead(self, batch: dict[str, Any], ahead: tuple[int, str], commit: str) -> list[str]:
+        """The files `commit` changes that the batch ahead, or `main`, also changed since `batch`'s base,
+        to other content. A PR made on a newer `main` than that base brings what landed in between into
+        its commit; content the target already has cannot conflict there, so it does not count."""
+
+        def differing(old: str, new: str) -> set[str]:
+            names = chain.git(self.clone, "diff", "--name-only", "--no-renames", "-z", old, new)
+            return {name for name in names.split("\0") if name}
+
+        changed = chain.commit_paths(self.clone, [commit])[commit]
+        shared: set[str] = set()
+        for target in dict.fromkeys((ahead[1], self._canonical)):
+            if target and (both := changed & differing(batch["base"], target)):
+                shared |= both & differing(commit, target)
+        return sorted(shared)
 
     # --- head reconciliation -----------------------------------------------------------------------
 
