@@ -67,8 +67,9 @@ ensure_repo() {
     fi
 }
 
-# Name the scratch repo explicitly, including in shells with safe.bareRepository=explicit.
-g() { git --git-dir="$GITDIR" "$@"; }
+# Name the scratch repo explicitly, including in shells with safe.bareRepository=explicit. Git still
+# runs inside it, so a relative remote (an insteadOf rewrite) is resolved from there.
+g() { git -C "$GITDIR" --git-dir=. "$@"; }
 
 empty_tree() { g hash-object -t tree -w /dev/null; }
 

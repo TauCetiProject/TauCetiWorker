@@ -252,6 +252,51 @@ def list_claims_with_explicit_bare_repository():
         assert claim("list", "nothing").stdout == ""
 
 
+def relative_remote_is_resolved_from_the_scratch_repository():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        remote = root / "claims" / "remote.git"
+        caller = root / "elsewhere" / "work"
+        caller.mkdir(parents=True)
+        # What `../remote.git` would name from the caller's directory.
+        wrong = root / "elsewhere" / "remote.git"
+        for path in (remote, wrong):
+            subprocess.run(["git", "init", "-q", "--bare", path], check=True)
+        env = {
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_CONFIG_COUNT": "3",
+            "GIT_CONFIG_KEY_0": "url.../remote.git.insteadOf",
+            "GIT_CONFIG_VALUE_0": "https://github.com/fixture/claims",
+            "GIT_CONFIG_KEY_1": "protocol.file.allow",
+            "GIT_CONFIG_VALUE_1": "always",
+            "GIT_CONFIG_KEY_2": "safe.bareRepository",
+            "GIT_CONFIG_VALUE_2": "explicit",
+            "CLAIM_REPO": "fixture/claims",
+            "CLAIM_GITDIR": str(root / "claims" / "scratch.git"),
+            "TAUCETI_WORKER_ID": "fixture-worker",
+        }
+        env.pop("TAUCETI_SOURCE_BINDING", None)
+
+        def refs(path):
+            command = ["git", "--git-dir", path, "for-each-ref", "--format=%(refname)"]
+            return subprocess.run(command, check=True, capture_output=True, text=True).stdout.split()
+
+        for verb, expected in (("acquire", ["refs/tauceti-claims/author/fixture/one"]), ("release", [])):
+            result = subprocess.run(
+                [REPO / "scripts/claim.sh", verb, "author/fixture/one"],
+                env=env,
+                cwd=caller,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            assert result.returncode == 0, (verb, result.returncode, result.stderr)
+            assert refs(remote) == expected, (verb, refs(remote))
+            assert refs(wrong) == [], (verb, refs(wrong))
+
+
 def simultaneous_claim_creates_select_one_worker():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -743,6 +788,10 @@ fails = sum(
             unreadable_namespace_is_an_error_not_an_absent_claim,
         ),
         ("list works with safe.bareRepository=explicit", list_claims_with_explicit_bare_repository),
+        (
+            "a relative remote is resolved from the scratch repository",
+            relative_remote_is_resolved_from_the_scratch_repository,
+        ),
         ("simultaneous claim creation has one winner and one collision", simultaneous_claim_creates_select_one_worker),
         ("heartbeat child inherits the selected repository", heartbeat_child_uses_selected_repo),
         ("git-safe-push scopes its lease check to the selected repository", safe_push_scopes_claim_repo),
