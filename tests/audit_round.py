@@ -1017,6 +1017,32 @@ class Round(unittest.TestCase):
         self.assertEqual(self.titles(), ["Assess Num.1.1 at 1234567", "Assess Alg.1.2 at 1234567"])
         self.assertEqual(git("log", "--format=%s", "origin/main..HEAD", cwd=clone), "Assess Alg.1.2 at 1234567")
 
+    def test_an_area_with_an_unpublished_assessment_does_not_starve_the_queue(self):
+        # Ten due sections of Alg come before Num.1.1; the candidate limit is ten.
+        self.second_area()
+        for n in range(1, 9):
+            body = marker_body(f"Alg.2.{n}")
+            self.source.merged_rows.append({"number": 30 + n, "state": "MERGED", "baseRefName": "main", "body": body})
+        self.roadmap.fail = "push failed"
+        with self.assertRaises(Die):
+            self.run_round(["GOOD"])
+        self.roadmap.fail, Claim.lapse = "", "audit-area/Alg"
+        with patch.object(ar, "log") as log:
+            rc, _ = self.run_round(["GOOD"])
+        self.assertEqual((rc, self.titles()), (0, ["Assess Num.1.1 at 1234567"]))
+        lines = [str(c.args[0]) for c in log.call_args_list]
+        self.assertIn("audit: the unpublished assessment of Alg waits: its lease or its audit slot lapsed", lines)
+        self.assertTrue(any(line.startswith("audit: 11 section(s) due, 1 auditable now") for line in lines), lines)
+        (skips,) = [line for line in lines if line.startswith("audit: skipped")]
+        self.assertTrue(skips.startswith("audit: skipped 10: Alg."), skips)
+        self.assertIn("(this worker's last audit of Alg is not published yet)", skips)
+        # The reservation refuses the area too.
+        cfg = self.worker.cfg
+        self.assertEqual(
+            ar._reserve(cfg, self.roadmap, ar.clone_dir(cfg), "auditor", ["Alg"]),
+            (None, ["this worker's last audit of Alg is not published yet"]),
+        )
+
     def land_another(self, answers=("GOOD",)):
         """Another worker audits an entry, and its pull request merges."""
         me, self.worker = self.worker, self.another_worker()

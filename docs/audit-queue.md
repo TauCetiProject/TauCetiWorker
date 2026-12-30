@@ -332,8 +332,8 @@ gates.
      account share it, whichever forge they work on). Every section of a roadmap at one revision publishes on the
      same branch, so the lease is the roadmap's, not the section's, and is
      held until publication ends;
-   - another worker of the account has an assessment of its roadmap that is not
-     published yet (see Unpublished assessments);
+   - this worker, or another of the account, has an assessment of its roadmap
+     that is not published yet (see Unpublished assessments);
    - a round gave up on it within the last day (an hour when a marker it cites
      could not be read or is not on the documented history), at the same
      fingerprint and evidence;

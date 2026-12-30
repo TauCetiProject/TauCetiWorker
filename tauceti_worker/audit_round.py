@@ -271,14 +271,16 @@ def _clock(at: float) -> str:
 class Context:
     """What `skip_reason` judges an entry by. `credits` maps a credit record's commit to its pair and
     record; `open_areas` maps a roadmap area to the open assessment pull requests for it, from any
-    account (`GitHubRoadmap.open_assessments`); `undocumented` holds the marker refs and credits that
-    are newer than the documented library (`undocumented_evidence`); `landed` and `unanswered` are
+    account (`GitHubRoadmap.open_assessments`); `unpublished` holds the areas this worker has an
+    unpublished assessment for; `undocumented` holds the marker refs and credits that are newer than
+    the documented library (`undocumented_evidence`); `landed` and `unanswered` are
     `section_landings` and `unanswered_assessments`, and `positions` places library commits."""
 
     login: str
     credits: dict = field(default_factory=dict)
     area_of: dict = field(default_factory=dict)
     open_areas: dict = field(default_factory=dict)
+    unpublished: set = field(default_factory=set)
     given_up: dict = field(default_factory=dict)
     undocumented: dict = field(default_factory=dict)
     landed: dict = field(default_factory=dict)
@@ -316,6 +318,8 @@ def skip_reason(entry: dict, ctx: Context, now: float) -> str | None:
     area = ctx.area_of.get(entry["key"])
     if area in ctx.open_areas:
         return f"an assessment pull request for {area} is open (#{ctx.open_areas[area][0]['number']})"
+    if area in ctx.unpublished:
+        return f"this worker's last audit of {area} is not published yet"
     held = ctx.given_up.get(entry["key"])
     if (
         isinstance(held, dict)
@@ -1071,6 +1075,7 @@ def _round(w, opts, roadmap) -> int | None:
         credits=credit_index(ledger),
         area_of={s.key: s.area for s in chosen},
         open_areas=opened,
+        unpublished={path.stem for path in _pending_dir(w.cfg).glob("*.json")},
         given_up=given_up(w.cfg),
         undocumented=undocumented,
         landed=section_landings(asked, inputs.landings, inputs.base, inputs.revisions, undocumented, documented),
