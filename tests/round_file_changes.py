@@ -29,6 +29,7 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -118,6 +119,28 @@ class Rounds:
         git(repo, "add", "-A")
         git(repo, "commit", "-qm", "change " + " ".join(files))
 
+    def play(self, repo, steps):
+        for step in steps:
+            if isinstance(step, dict):
+                for name, content in step.items():
+                    (repo / name).parent.mkdir(parents=True, exist_ok=True)
+                    if isinstance(content, Path):
+                        (repo / name).symlink_to(content)
+                    else:
+                        (repo / name).write_text(content)
+            elif callable(step):
+                step()
+            else:
+                git(repo, *(step if isinstance(step, tuple) else step.split()))
+
+    def conflict(self, start, on_pr, on_main, resolve):
+        """A rebase round on a new PR 7 that `resolve`s its conflict with main; both begin from `start`."""
+        commit = ["add -A", "commit -qm work"]
+        self.play(self.origin, [start, *commit, "checkout -qB pr-7", *on_pr, *commit])
+        self.play(self.origin, ["checkout -qf main", *on_main, {"others.txt": self.head(7)}, *commit])
+        merge = ["fetch -q origin", "merge -q --no-edit origin/main"]
+        return self.round("rebase", [*merge, *resolve, "add -A", "commit -qm merge"], pr=7)
+
     def main_gains(self, files):
         self.commit(self.origin, files)
 
@@ -151,14 +174,7 @@ class Rounds:
             return git(cwd, "checkout", "-q", "--force", "-B", f"local-{argv[3]}", "FETCH_HEAD")
 
         def agent(checkout, *_args, **_kwargs):
-            for step in steps:
-                if isinstance(step, dict):
-                    for name, text in step.items():
-                        (checkout / name).write_text(text)
-                elif callable(step):
-                    step()
-                else:
-                    git(checkout, *step.split())
+            self.play(checkout, steps)
             return 0
 
         def fetch_ref(_repo, dest):
@@ -199,11 +215,14 @@ class Rounds:
                 half = "committed" if "committed this round" in line else "uncommitted"
                 halves[half] = []
             elif half and line.startswith("    "):
-                halves[half].append(line.split("|")[0].split()[-1])
+                name = line.split("|")[0].strip()
+                halves[half].append(name if half == "committed" else name.split()[-1])
             else:
                 half = None
         committed = halves["committed"]
-        return committed and sorted(committed[:-1]), halves["uncommitted"]  # without git's summary line
+        if committed and re.match(r"\d+ files? changed", committed[-1]):
+            committed.pop()  # git's summary line
+        return committed and sorted(committed), halves["uncommitted"]
 
 
 def dispatched_rounds(root: Path, worktrees: str):
@@ -267,6 +286,102 @@ def dispatched_rounds(root: Path, worktrees: str):
         ["shared.txt"],
     )
     expect("a clean rebase onto main", rounds.round("rebase", ["rebase -q origin/main"], pr=8), None)
+
+    # Conflicts of structure leave no markers in git's merged tree, or a file under a made-up name there.
+    text = "".join(f"{n}\n" for n in range(20))
+    dropped = ["rm -q --cached --ignore-unmatch link link~HEAD link~origin_main", "clean -fdq"]
+    child = [("rm", "-q", "d f.txt"), {"d f.txt/child.txt": "c\n"}]
+    for name, start, on_pr, on_main, resolve, expected in (
+        (
+            "a file main deleted, kept, with another edit",
+            {"gone.txt": text},
+            [{"gone.txt": text + "pr\n"}],
+            ["rm -q gone.txt"],
+            [{"mine.txt": "m\n"}],
+            ["gone.txt", "mine.txt"],
+        ),
+        (
+            "a file main deleted, deleted",
+            {"gone2.txt": text},
+            [{"gone2.txt": text + "pr\n"}],
+            ["rm -q gone2.txt"],
+            ["rm -q gone2.txt"],
+            ["gone2.txt"],
+        ),
+        (
+            "a file main made a directory, dropped",
+            {"d f.txt": text},
+            [{"d f.txt": text + "pr\n"}],
+            child,
+            [("rm", "-q", "d f.txt~HEAD")],
+            ["d f.txt"],
+        ),
+        (
+            "a file main made a directory, kept",
+            {"df.txt": text},
+            [{"df.txt": text + "pr\n"}],
+            ["rm -q df.txt", {"df.txt/child.txt": "c\n"}],
+            ["rm -qrf df.txt", "add -A", "mv df.txt~HEAD df.txt"],
+            ["df.txt", "df.txt/child.txt"],
+        ),
+        (
+            "a renamed file main deleted",
+            {"old.txt": text},
+            [("mv", "old.txt", "new name.txt")],
+            ["rm -q old.txt"],
+            [],
+            ["new name.txt"],
+        ),
+        (
+            "a file renamed on both sides",
+            {"r.txt": text},
+            ["mv r.txt r-pr.txt"],
+            ["mv r.txt r-main.txt"],
+            ["rm -q r-main.txt"],
+            ["r-main.txt", "r-pr.txt"],
+        ),
+        (
+            "a file added on both sides",
+            {},
+            [{"both~added.txt": "pr\n"}],
+            [{"both~added.txt": "main\n"}],
+            [{"both~added.txt": "both\n"}],
+            ["both~added.txt"],
+        ),
+        (
+            "a file added with two modes",
+            {},
+            [{"mode.txt": text}, "add -A", "update-index --chmod=+x mode.txt", "commit -qm mode", "reset -q --hard"],
+            [{"mode.txt": text}],
+            [],
+            ["mode.txt"],
+        ),
+        (
+            "a link main added as a file",
+            {},
+            [{"link": Path("others.txt")}],
+            [{"link": "main\n"}],
+            [*dropped, {"link": "both\n"}],
+            ["link"],
+        ),
+        (
+            "a file main added to a directory the PR renamed, moved along",
+            {"was/a.txt": text},
+            ["mv was now"],
+            [{"was/b.txt": "b\n"}],
+            [],
+            ["now/b.txt"],
+        ),
+        (
+            "the same, put back",
+            {"was2/a.txt": text},
+            ["mv was2 now2"],
+            [{"was2/b.txt": "b\n"}],
+            ["add -A", {"was2/b.txt": "b\n"}, "rm -qf now2/b.txt"],
+            ["was2/b.txt"],
+        ),
+    ):
+        expect("a conflict over " + name, rounds.conflict(start, on_pr, on_main, resolve), expected)
 
 
 def main():

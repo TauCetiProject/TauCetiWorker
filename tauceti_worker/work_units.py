@@ -1362,35 +1362,55 @@ def log_round_file_changes(cfg: Config, pre_head: str | None) -> None:
 
     `pre_head` is HEAD once the round had prepared its checkout, or None when it never did, and then
     nothing is said about commits. When the round merged a newer main or rebased onto one, HEAD is
-    compared with git's own merge of `pre_head` and that main, so main's files are not listed but a
-    conflict the round resolved is.
+    compared with git's own merge of `pre_head` and that main, so main's files are not listed. When that
+    merge has conflicts its tree cannot be compared line by line: a file one side deleted is in it
+    without markers, and one displaced by a directory is under a made-up name. The files are then
+    listed without line counts, every conflicted one included, however the round resolved it.
 
     Best effort throughout: this is a log line. Any git failure is silently nothing rather than an
     error on a round that may well have succeeded."""
 
     def git(*args, ok=(0,)) -> str:
         try:
-            p = subprocess.run(["git", "-C", str(cfg.checkout), *args], capture_output=True, text=True, timeout=60)
+            p = subprocess.run(
+                ["git", "-C", str(cfg.checkout), *args],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=60,
+            )
         except (OSError, subprocess.SubprocessError):
             return ""
         return p.stdout if p.returncode in ok else ""
 
+    def names(*args) -> set[str]:
+        return set(git(*args).split("\0")) - {""}
+
     trunk = "refs/remotes/origin/" + os.environ.get("TAUCETI_BASE_BRANCH", "main")
-    base = pre_head
+    base, conflicts = pre_head, []
     main = git("merge-base", "HEAD", trunk).strip() if pre_head else ""
     if main and main == git("rev-parse", "HEAD").strip():
         base = None  # HEAD is a commit of main: nothing of the round's is on it
     elif main and git("merge-base", pre_head, main).strip() != main:
-        # Exit 1 is a merge with conflicts; its tree, the first line, holds the conflict markers.
-        merged = git("merge-tree", "--write-tree", "--no-messages", pre_head, main, ok=(0, 1))
-        base = merged.partition("\n")[0]
-    committed = git("diff", "--stat", base, "HEAD") if base else ""
+        # Exit 1 is a merge with conflicts: the paths in conflict follow the merged tree.
+        merged = git("merge-tree", "--write-tree", "--name-only", "-z", "--no-messages", pre_head, main, ok=(0, 1))
+        base, *conflicts = merged.rstrip("\0").split("\0")
+    if conflicts:
+        real = set().union(*(names("ls-tree", "-r", "-z", "--name-only", rev) for rev in (pre_head, main, "HEAD")))
+        # git's made-up name for a displaced file is its own name, "~" and the side it came from.
+        made_up = re.compile(rf"~({re.escape(pre_head)}|{main})(_\d+)?$")
+        found = {
+            path if path in real else made_up.sub("", path): " | conflict" if path in conflicts else ""
+            for path in sorted(names("diff", "--name-only", "--no-renames", "-z", base, "HEAD")) + conflicts
+        }
+        lines = [path + note for path, note in sorted(found.items()) if path in real]
+        count = len(lines)
+    else:
+        lines = [ln for ln in git("diff", "--stat", base, "HEAD").splitlines() if ln.strip()] if base else []
+        count = len(lines) - 1  # the last line is git's summary
     dirty = [ln for ln in git("status", "--porcelain").splitlines() if ln.strip()]
-    if not committed.strip() and not dirty:
-        return
-    if committed.strip():
-        lines = [ln for ln in committed.splitlines() if ln.strip()]
-        log(f"  files committed this round ({len(lines) - 1} changed):")
+    if lines:
+        log(f"  files committed this round ({count} changed):")
         for ln in lines[:_MAX_CHANGED_FILES]:
             log(f"    {ln.strip()}")
         if len(lines) > _MAX_CHANGED_FILES:
