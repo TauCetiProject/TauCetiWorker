@@ -157,6 +157,22 @@ class Counters:
     An operator resets a shared counter by deleting its file or changing its number, perhaps while an
     attempt charged to it is in progress. The first charge after that begins a new generation of the
     budget, and a charge is refunded to, or completed in, only the generation it was made in.
+
+    The shared files keep these rules. Whoever writes one holds the directory's lock from its first read
+    to its last write.
+    - A counter holds the attempts charged in its current generation and not refunded: in progress, ended,
+      or abandoned by a worker that was stopped. `charge` adds an attempt to all of its counters, within
+      their limits, or to none. Only the process that charged an attempt hands it back.
+    - `done-<counter>` holds the attempts of that generation whose stage ended with the attempt still
+      charged. Only `settle` adds to it, and never an attempt that was not made: a charge that failed, or
+      one that was to be handed back. After a reset it may hold more until the next charge, so no more
+      attempts count as completed than the counter holds.
+    - `rebase-progress-<PR>.json` names the rebase budget the pull request has now. It moves only to a
+      head that turned green later, and no pull request is closed on the attempts of another budget. An
+      attempt is charged to the budget its survey found, even if that is renewed before the charge.
+    A failure or a stopped worker can leave a counter too high or a completed count too low, not the
+    reverse. That can keep a pull request open and without repairs until someone resets the counter; it
+    cannot close one, nor allow more attempts than the budget.
     """
 
     def __init__(self, cfg: Config):
@@ -173,6 +189,8 @@ class Counters:
             self.shared = self._shared_root.joinpath("github", *TAUCETI.casefold().split("/"))
         self._seen: dict[str, int] = {}
         self._added: dict[str, dict[str, int]] = {}
+        # Shared counters still charged for an attempt this process's current stage did not make.
+        self._unmade: set[str] = set()
 
     def _store(self, name: str) -> Path:
         shared = self.shared is not None and SHARED_ATTEMPT_RE.fullmatch(name.removeprefix(COMPLETED_PREFIX))
@@ -232,24 +250,49 @@ class Counters:
             self._atomic_write(name, str(value))
             return value
         with self._locked():
-            stored, generation = self._load(name)
-            stored = self._apply(name, stored, generation, value - self._seen.get(name, stored))
+            loaded = self._load(name)
+            stored = self._apply({name: loaded}, value - self._seen.get(name, loaded[0]))[name]
         self._seen[name] = value
         return stored
 
-    def _apply(self, name: str, stored: int, generation: str, change: int) -> int:
-        added = self._added.setdefault(name, {})
-        if change < 0:
-            change = -min(-change, stored, added.get(generation, 0))
-        if change > 0:
-            self._drop_stale_completions(name, stored, generation)
-            generation = generation or secrets.token_hex(8)
-        if change:
-            stored += change
-            self._atomic_write(name, f"{stored} {stored}-{generation}")
+    def _apply(self, loaded: dict[str, tuple[int, str]], change: int) -> dict[str, int]:
+        """Change the counters just `loaded` under the lock, all of them or none: if a file operation
+        fails, or a signal unwinds it, those already replaced are put back. Returns their numbers."""
+        changed = {}
+        for name, (stored, generation) in loaded.items():
+            step = change if change > 0 else -min(-change, stored, self._added.get(name, {}).get(generation, 0))
+            if step > 0:
+                self._drop_stale_completions(name, stored, generation)
+            if step:
+                changed[name] = (stored + step, generation or secrets.token_hex(8), step)
+        replaced: list[str] = []
+        try:
+            self._replace_files({name: self._stamped(*new[:2]) for name, new in changed.items()}, replaced)
+        except BaseException:
+            replaced[:] = [name for name in replaced if not self._put_back(name, *loaded[name])]
+            raise
+        finally:
             # Only a published change is this process's: `settle` counts what it added as attempts made.
-            added[generation] = added.get(generation, 0) + change
-        return stored
+            for name in replaced:
+                _count, generation, step = changed[name]
+                added = self._added.setdefault(name, {})
+                added[generation] = added.get(generation, 0) + step
+        return {name: changed[name][0] if name in changed else loaded[name][0] for name in loaded}
+
+    @staticmethod
+    def _stamped(count: int, generation: str) -> str:
+        return f"{count} {count}-{generation}" if generation else str(count)
+
+    def _put_back(self, name: str, stored: int, generation: str) -> bool:
+        """Return a counter to what `_load` found in it; False if its changed file could not be replaced."""
+        replaced: list[str] = []
+        with contextlib.suppress(OSError):
+            if stored or generation:
+                self._replace_files({name: self._stamped(stored, generation)}, replaced)
+            else:
+                (self._store(name) / name).unlink(missing_ok=True)
+                replaced.append(name)
+        return bool(replaced)
 
     def _charged_since(self, charges: dict[str, int], name: str, generation: str) -> int:
         """This process's net charge to `name` in `generation` since `checkpoint` saved `charges`."""
@@ -273,41 +316,68 @@ class Counters:
 
     def checkpoint(self, names) -> SavedCounters:
         """Each counter's value and this process's net charges to it, for `restore` and `settle`."""
+        self._unmade.difference_update(names)
         return {name: (self.read(name), dict(self._added.get(name, {}))) for name in names}
+
+    def refund_failed(self, name: str, error: Exception) -> None:
+        """Let the caller of a refund to `name` that raised `error` go on with the decline or pause it was
+        refunding for. The attempt is not completed: `settle` hands it back or leaves it charged. A
+        worker's own counter that cannot be written still raises."""
+        if isinstance(error, OSError) and not self.shares(name):
+            raise error
+        self._unmade.add(name)
+        log(f"  {self._failure(name, error)}; nothing is refunded to it")
+
+    @staticmethod
+    def _failure(name: str, error: Exception) -> str:
+        if isinstance(error, OSError):
+            return f"shared attempt counter {name} cannot be written ({error.strerror or error})"
+        return str(error)
 
     def restore(self, saved: SavedCounters) -> None:
         """Hand back what this process charged since `checkpoint`; a private counter returns to at most
         its checkpoint value, and a shared one keeps whatever peers charged or refunded meanwhile. One
-        that was reset since the charge has nothing to hand back. One that cannot be read stays charged:
-        the caller is unwinding a pause that must still be raised."""
+        that was reset since the charge has nothing to hand back."""
         for name, (value, charges) in saved.items():
             try:
                 if self._store(name) is self.state:
                     self.write(name, min(value, self.read(name)))
                     continue
                 with self._locked():
-                    stored, generation = self._load(name)
-                    change = min(0, -self._charged_since(charges, name, generation))
-                    stored = self._apply(name, stored, generation, change)
-                self._seen[name] = stored
-            except AttemptsUnavailable as error:
-                log(f"  {error}; nothing is refunded to it")
+                    loaded = self._load(name)
+                    change = min(0, -self._charged_since(charges, name, loaded[1]))
+                    self._seen.update(self._apply({name: loaded}, change))
+            except (AttemptsUnavailable, OSError) as error:
+                self.refund_failed(name, error)
 
     def settle(self, saved: SavedCounters) -> None:
         """Record what this process still has charged since `checkpoint` as completed attempts. One
-        charged before the counter was reset is no attempt of the budget that is there now."""
+        charged before the counter was reset is no attempt of the budget that is there now. One that was
+        not made, but could not be handed back, is handed back now or stays charged, never completed."""
         for name, (_value, charges) in saved.items():
             if self._store(name) is self.state:
                 continue
             if not any(self._charged_since(charges, name, generation) > 0 for generation in self._added.get(name, {})):
                 continue
             done = COMPLETED_PREFIX + name
+            unmade = name in self._unmade
             try:
                 with self._locked():
-                    if (finished := self._charged_since(charges, name, self._load(name)[1])) > 0:
-                        self._atomic_write(done, str(self._read(done) + finished))
-            except AttemptsUnavailable as error:
-                log(f"  {error}; the finished attempt is not recorded")
+                    loaded = self._load(name)
+                    if (attempts := self._charged_since(charges, name, loaded[1])) <= 0:
+                        continue
+                    if unmade:
+                        self._seen.update(self._apply({name: loaded}, -attempts))
+                    else:
+                        self._atomic_write(done, str(self._read(done) + attempts))
+                if unmade:
+                    log(f"  {name}: the attempt that was not made is refunded now")
+            except (AttemptsUnavailable, OSError) as error:
+                # The stage's own result stands.
+                kept = (
+                    "the attempt that was not made stays charged" if unmade else "the finished attempt is not recorded"
+                )
+                log(f"  {self._failure(name, error)}; {kept}")
 
     def completed(self, name: str, *, charged: bool = False, rebase_pr: int | None = None) -> int:
         """`completions` of one counter. A count that cannot be read is 0: it closes no pull request
@@ -360,31 +430,41 @@ class Counters:
             directory.chmod(mode)
 
     def _atomic_write(self, name: str, text: str) -> None:
-        store = self._store(name)
+        self._replace_files({name: text}, [])
+
+    def _replace_files(self, texts: dict[str, str], replaced: list[str]) -> None:
+        """Replace files of one store, adding the name of each to `replaced` once it is. All are written
+        out before the first is replaced, so a full disk stops them together."""
+        if not texts:
+            return
+        store = self._store(next(iter(texts)))
         if store is self.shared:
             self._make_shared()
         else:
             store.mkdir(parents=True, exist_ok=True)
-        temporary = None
+        temporary: dict[str, Path] = {}
         try:
-            with tempfile.NamedTemporaryFile(mode="w", dir=store, prefix=f".{name}-", delete=False) as target:
-                temporary = Path(target.name)
-                target.write(text)
-                target.flush()
-                os.fsync(target.fileno())
-            if store is self.shared:
-                # Peers of another user must read the file; the directory's mode says who they are.
-                os.chmod(temporary, store.stat().st_mode & 0o666)
-            os.replace(temporary, store / name)
+            for name, text in texts.items():
+                with tempfile.NamedTemporaryFile(mode="w", dir=store, prefix=f".{name}-", delete=False) as target:
+                    temporary[name] = Path(target.name)
+                    target.write(text)
+                    target.flush()
+                    os.fsync(target.fileno())
+                if store is self.shared:
+                    # Peers of another user must read the file; the directory's mode says who they are.
+                    os.chmod(temporary[name], store.stat().st_mode & 0o666)
+            for name, written in temporary.items():
+                os.replace(written, store / name)
+                replaced.append(name)
             directory = os.open(store, os.O_RDONLY)
             try:
                 os.fsync(directory)
             finally:
                 os.close(directory)
         finally:
-            if temporary is not None:
+            for written in temporary.values():
                 try:
-                    temporary.unlink(missing_ok=True)
+                    written.unlink(missing_ok=True)
                 except OSError:
                     pass
 
@@ -393,16 +473,21 @@ class Counters:
 
     def charge(self, limits: dict[str, int | None]) -> bool:
         """Count one attempt on every counter in `limits`. In the shared directory the counters are
-        checked against their limits and charged under one lock, and none is charged when one is spent
-        or cannot be read (AttemptsUnavailable)."""
+        checked against their limits and charged under one lock, and none is charged when one is spent,
+        cannot be read (AttemptsUnavailable) or cannot be written (OSError)."""
         shared = {name: limit for name, limit in limits.items() if self._store(name) is not self.state}
         if shared:
-            with self._locked():
-                loaded = {name: self._load(name) for name in shared}
-                if any(limit is not None and loaded[name][0] >= limit for name, limit in shared.items()):
-                    return False
-                for name in shared:
-                    self._seen[name] = self._apply(name, *loaded[name], 1)
+            try:
+                with self._locked():
+                    loaded = {name: self._load(name) for name in shared}
+                    if any(limit is not None and loaded[name][0] >= limit for name, limit in shared.items()):
+                        return False
+                    self._seen.update(self._apply(loaded, 1))
+            except BaseException:
+                # The attempt will not be made. `settle` must not complete it on a counter that is still
+                # charged because it could not be put back.
+                self._unmade.update(shared)
+                raise
         for name in limits:
             if name not in shared:
                 self.incr(name)

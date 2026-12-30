@@ -2809,13 +2809,13 @@ def _sync_review_outbox(w: Worker, pr: int) -> int:
 
 
 def _refund(w, charged: tuple[str, ...]) -> None:
-    """Hand back one attempt on each counter. One that cannot be read stays charged, and the caller goes
-    on with the decline or pause it is refunding for."""
+    """Hand back one attempt on each counter. One that cannot be read, or a shared one that cannot be
+    written, stays charged, and the caller goes on with the decline or pause it is refunding for."""
     for key in charged:
         try:
             w.counters.write(key, max(0, w.counters.read(key) - 1))
-        except AttemptsUnavailable as error:
-            log(f"  {error}; nothing is refunded to it")
+        except (AttemptsUnavailable, OSError) as error:
+            w.counters.refund_failed(key, error)
 
 
 def _refund_infra_failure(w, c, label: str, charged: tuple[str, ...]) -> None:
@@ -3645,11 +3645,15 @@ def do_rebase(w, sv, c, opts, bubble) -> int | None:
     key = c.rebase_budget_key
     if not key:
         raise Die("rebase candidate has no selected retry budget; survey it again")
-    if getattr(c, "foreign_repair_base", "") and (
-        w.counters.read(key) >= 1 or w.counters.foreign_repair_launched(c.pr)
-    ):
-        return None
-    if not _charge(w, c, "rebase", {key: 1 if getattr(c, "foreign_repair_base", "") else MAX_REBASE_ATTEMPTS}):
+    foreign = bool(getattr(c, "foreign_repair_base", ""))
+    if foreign:
+        try:
+            if w.counters.read(key) >= 1 or w.counters.foreign_repair_launched(c.pr):
+                return None
+        except AttemptsUnavailable as error:
+            log(f"  rebase #{c.pr}: {error}; skipping")
+            return None
+    if not _charge(w, c, "rebase", {key: 1 if foreign else MAX_REBASE_ATTEMPTS}):
         return None
     return _do_fixlike(w, sv, c, opts, bubble, prompt_file="rebase.md", label="rebase", charged=(key,))
 

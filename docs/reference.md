@@ -433,12 +433,17 @@ shares a budget with pull request N on GitHub. Subdirectories take the top direc
 
 Set it in the environment the workers start from, or in each worker's `env` table. A charge
 or refund takes an exclusive `flock` on the directory, which must be on a local filesystem,
-and one synced write. A stage checks its budgets and charges its attempt under one lock, so a
-candidate surveyed before another worker spent the last attempt is skipped at dispatch. A
-refund hands back only what the refunding process charged, so it leaves a peer's concurrent
-attempt counted. A worker closes its spent pull request only on attempts whose stage has ended,
-counted under the same lock; one whose worker was stopped or died mid-stage stays charged but never
-counts as ended, so that head is not closed automatically.
+and synced writes. A stage checks its budgets and charges its attempt under one lock, to all of its
+counters or to none, so a candidate surveyed before another worker spent the last attempt is skipped
+at dispatch. A refund hands back only what the refunding process charged, so it leaves a peer's
+concurrent attempt counted. A worker closes its spent pull request only on attempts whose stage has
+ended, counted under the same lock; one whose worker was stopped or died mid-stage stays charged but
+never counts as ended, so that head is not closed automatically.
+
+If a file cannot be written, an attempt that could not be charged is not made, and its round ends with
+the error. A refund is tried again when the stage ends; if that fails too, the attempt stays charged
+but does not count as ended. So a full or failing disk can use up a budget early, which a reset
+(below) puts right, but it does not close a pull request.
 
 A counter file holds the number of attempts charged and, after it, a stamp that repeats the number and
 names the budget's generation. Only a missing file counts as zero. While a file exists but cannot be
@@ -455,6 +460,9 @@ a worker writing the same counter at that moment does not undo it:
 ```
 flock /srv/tauceti/attempts rm /srv/tauceti/attempts/ci-pr-1234
 ```
+
+Without the lock the change may be undone, and the budget goes on as before. A worker that has already
+made its last check of a spent budget still closes the pull request, whose branch is kept.
 
 The count of ended attempts beside it (`done-*`) needs no change. No more of the attempts that ended
 before the reset still count than the number written, and none after a deletion, so those neither close

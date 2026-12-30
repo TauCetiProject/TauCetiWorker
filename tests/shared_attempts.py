@@ -500,6 +500,231 @@ class SharedAttemptsTests(unittest.TestCase):
         first.write(FIX, max(0, first.read(FIX) - 1))
         self.assertEqual(second.read(FIX), survey_mod.MAX_FIX_ATTEMPTS - 2)
 
+    def test_a_charge_that_fails_part_way_charges_nothing(self):
+        names = per_head, per_pr = "ci-7-" + HEAD[:12], "ci-pr-7"
+        limits = (survey_mod.MAX_CI_ATTEMPTS, survey_mod.MAX_CI_PR_ATTEMPTS)
+        candidate = survey_mod.Candidate(7, HEAD, "build failed at head", attempts=limits[0], budget=limits[0])
+        spent = survey_mod.Survey(worker_id="test")
+        spent.kind("fix-ci").suppressed.append(candidate)
+        sv = SimpleNamespace(open_prs=[])
+        full = OSError(errno.ENOSPC, "no space left on device")
+        for unreplaced, error in ((per_pr, full), (per_head, full), (per_pr, SystemExit(143))):
+            with self.subTest(unreplaced=unreplaced, error=type(error).__name__):
+                first, second = self.counters("first"), self.counters("second")
+                repair = Mock(return_value=0)
+
+                def stage(counters, repair=repair):
+                    worker = SimpleNamespace(counters=counters, cfg=None)
+                    with (
+                        patch.object(work_units, "_do_fixlike", repair),
+                        patch.dict(os.environ, {"TAUCETI_GITHUB_SHARED_DIR": str(self.root / "github")}),
+                    ):
+                        return work_units._run_github_stage(
+                            "fix-ci", work_units.do_fix_ci, worker, sv, candidate, None, False
+                        )
+
+                for _ in range(limits[0] - 1):
+                    self.attempt(first, *names)
+                real_replace, failed = os.replace, []
+
+                def replace_once(source, target, *, name=unreplaced, error=error, failed=failed, real=real_replace):
+                    if Path(target) == self.shared / name and not failed:
+                        failed.append(name)
+                        raise error
+                    return real(source, target)
+
+                with patch.object(survey_mod.os, "replace", replace_once), self.assertRaises(type(error)):
+                    stage(first)
+                self.assertEqual(failed, [unreplaced])
+                repair.assert_not_called()
+
+                # A peer sees two attempts, both completed, records no spent budget and makes the third.
+                self.assertEqual([second.read(name) for name in names], [2, 2])
+                self.assertEqual(second.completions(names), dict.fromkeys(names, 2))
+                self.assertEqual(work_units._spent_attempts("fix-ci", SimpleNamespace(counters=second), candidate), ())
+                self.assertEqual(self.record_spent_budgets(second, spent, "fix-ci"), [])
+                self.assertEqual(stage(second), 0)
+                repair.assert_called_once()
+                self.assertEqual(second.completions(names), dict.fromkeys(names, 3))
+                self.assertEqual(
+                    self.record_spent_budgets(second, spent, "fix-ci"),
+                    ["3/3 attempts used at this head, 3/5 on the PR"],
+                )
+            for path in (*self.shared.iterdir(), *(self.root / "incidents").glob("*.json")):
+                path.unlink()
+
+    @contextlib.contextmanager
+    def failing_file_operations(self, at=0, error=None, *, times=1):
+        """Raise `error` instead of `times` file operations in the shared directory from the `at`-th on.
+        Yields the operations tried. Nothing is synced to the disk."""
+        tried, synced = [], set()
+        shared, temporary_file = self.shared, tempfile.NamedTemporaryFile
+        opened, replace_file, synchronize, unlink, read_text = (
+            os.open,
+            os.replace,
+            os.fsync,
+            Path.unlink,
+            Path.read_text,
+        )
+
+        def attempted(operation, path):
+            tried.append(f"{operation} {Path(path).name}")
+            if at <= len(tried) < at + times and error is not None:
+                raise error
+
+        def open_directory(path, *args, **kwargs):
+            if path != shared:
+                return opened(path, *args, **kwargs)
+            attempted("open", path)
+            descriptor = opened(path, *args, **kwargs)
+            synced.add(descriptor)
+            return descriptor
+
+        def named(*args, dir=None, **kwargs):
+            if dir != shared:
+                return temporary_file(*args, dir=dir, **kwargs)
+            attempted("create", kwargs["prefix"])
+            target = temporary_file(*args, dir=dir, **kwargs)
+            synced.add(target.fileno())
+            return target
+
+        def fsync(descriptor):
+            if descriptor not in synced:
+                return synchronize(descriptor)
+            synced.discard(descriptor)
+            attempted("sync", str(descriptor))
+
+        def replace_shared(source, target, **kwargs):
+            if Path(target).parent == shared:
+                attempted("replace", target)
+            return replace_file(source, target, **kwargs)
+
+        def unlink_shared(path, *args, **kwargs):
+            if path.parent == shared:
+                attempted("unlink", path)
+            return unlink(path, *args, **kwargs)
+
+        def read_shared(path, *args, **kwargs):
+            if path.parent == shared:
+                attempted("read", path)
+            return read_text(path, *args, **kwargs)
+
+        with (
+            patch.object(os, "open", open_directory),
+            patch.object(os, "fsync", fsync),
+            patch.object(os, "replace", replace_shared),
+            patch.object(tempfile, "NamedTemporaryFile", named),
+            patch.object(Path, "unlink", unlink_shared),
+            patch.object(Path, "read_text", read_shared),
+        ):
+            yield tried
+
+    def test_no_failed_file_operation_completes_an_attempt_that_was_not_made(self):
+        names = ("ci-7-" + HEAD[:12], "ci-pr-7")
+        candidate = SimpleNamespace(pr=7, head=HEAD, foreign_repair_base="")
+        sv = SimpleNamespace(open_prs=[])
+        self.shared.mkdir()
+        operations = {}
+        environment = patch.dict(os.environ, {"TAUCETI_GITHUB_SHARED_DIR": str(self.root / "github")})
+        for patched in (environment, patch.object(survey_mod, "log"), patch.object(work_units, "log")):
+            patched.start()
+            self.addCleanup(patched.stop)
+
+        def run(outcome, before, at, error, times):
+            """One fix-ci stage with a failure. Returns the worker's counters, whether its charge went
+            through, and how many file operations it tried."""
+            for path in self.shared.iterdir():
+                path.unlink()
+            for name in names:
+                (self.shared / (survey_mod.COMPLETED_PREFIX + name)).write_text("2")
+                if before:
+                    (self.shared / name).write_text("2 2-0123456789abcdef")
+            charged = []
+
+            def repair(worker, *_args, charged_to=names, **_kwargs):
+                charged.append(True)
+                if outcome == "refunded":
+                    work_units._refund(worker, charged_to)
+                    return None
+                if outcome == "paused":
+                    raise GitHubUnavailable("paused")
+                return 0
+
+            worker = SimpleNamespace(counters=self.counters("first"), cfg=None)
+            result = None
+            with (
+                patch.object(work_units, "_do_fixlike", repair),
+                self.failing_file_operations(at, error, times=times) as tried,
+            ):
+                try:
+                    result = work_units._run_github_stage(
+                        "fix-ci", work_units.do_fix_ci, worker, sv, candidate, None, False
+                    )
+                except GitHubUnavailable:
+                    result = "paused"
+                except (OSError, SystemExit) as raised:
+                    self.assertIs(raised, error)
+                    result = error
+            if charged and isinstance(error, OSError):
+                # The counters' trouble does not replace the outcome of the stage.
+                self.assertEqual(result, {"made": 0, "refunded": None, "paused": "paused"}[outcome])
+            return worker.counters, bool(charged), len(tried)
+
+        # "a while" is long enough for the undoing of a charge to fail as well.
+        failures = {"once": 1, "a while": 5, "for good": sys.maxsize, "a signal": 1}
+        for before in (2, 0):  # two completed attempts; or as many before a reset, which leaves `done-*`
+            for outcome in ("made", "refunded", "paused"):
+                for failure, times in failures.items():
+                    at = 0
+                    while True:
+                        at += 1
+                        error = SystemExit(143) if failure == "a signal" else OSError(errno.EIO, "input/output error")
+                        first, charged, tried = run(outcome, before, at, error, times)
+                        if tried < at:
+                            break
+                        made = int(charged and outcome == "made")
+                        peer = self.counters("second")
+                        counted = {name: (peer.read(name), peer.completed(name)) for name in names}
+                        with self.subTest(before=before, outcome=outcome, failure=failure, at=at):
+                            for count, completed in counted.values():
+                                self.assertLessEqual(completed, before + made)
+                                self.assertIn(count, (before + made, before + 1))
+                                # Nothing stays charged for an attempt that was not made if this can be undone.
+                                if failure == "once" or failure == "a signal" and not charged:
+                                    self.assertEqual(count, before + made)
+                                if failure == "once" and not made:
+                                    self.assertEqual(completed, before)
+                            # The process's next attempt counts as any other.
+                            with self.failing_file_operations():
+                                self.attempt(first, *names)
+                            for name, (count, completed) in counted.items():
+                                self.assertEqual((peer.read(name), peer.completed(name)), (count + 1, completed + 1))
+                    operations[before, outcome, failure] = at - 1
+        self.assertGreater(min(operations.values()), 20, operations)
+
+    def test_an_unreadable_counter_declines_an_explicit_fork_repair(self):
+        candidate = SimpleNamespace(pr=7, head=HEAD, foreign_repair_base="b" * 40, rebase_budget_key="rebase-pr-7")
+        sv = SimpleNamespace(open_prs=[])
+        for shared in (True, False):
+            counters = self.counters("shared" if shared else "private", shared=shared)
+            worker = SimpleNamespace(counters=counters, cfg=SimpleNamespace(state=self.root / "state"))
+            with (
+                self.subTest(shared=shared),
+                patch.object(work_units, "_do_fixlike", return_value=0) as launched,
+                patch.dict(os.environ, {"TAUCETI_GITHUB_SHARED_DIR": str(self.root / "github")}),
+            ):
+                # The stage's two checkpoints read the counter; the stage itself cannot.
+                with self.unreadable("rebase-pr-7", after=2):
+                    self.assertIsNone(
+                        work_units._run_github_stage("rebase", work_units.do_rebase, worker, sv, candidate, None, False)
+                    )
+                launched.assert_not_called()
+                self.assertEqual(counters.read("rebase-pr-7"), 0)
+                # It gets one attempt.
+                self.assertEqual(work_units.do_rebase(worker, sv, candidate, None, False), 0)
+                self.assertIsNone(work_units.do_rebase(worker, sv, candidate, None, False))
+                launched.assert_called_once()
+
     def test_a_peer_finishing_an_attempt_under_the_claim_makes_this_the_last(self):
         first, second = self.counters("first"), self.counters("second")
         candidate = SimpleNamespace(pr=7, head=HEAD, foreign_repair_base="")
