@@ -270,7 +270,7 @@ def _clock(at: float) -> str:
 @dataclass
 class Context:
     """What `skip_reason` judges an entry by. `credits` maps a credit record's commit to its pair and
-    record; `open_areas` maps a roadmap area to an open assessment pull request for it, from any
+    record; `open_areas` maps a roadmap area to the open assessment pull requests for it, from any
     account (`GitHubRoadmap.open_assessments`); `undocumented` holds the marker refs and credits that
     are newer than the documented library (`undocumented_evidence`); `landed` and `unanswered` are
     `section_landings` and `unanswered_assessments`, and `positions` places library commits."""
@@ -315,7 +315,7 @@ def skip_reason(entry: dict, ctx: Context, now: float) -> str | None:
             return f"marker {e['ref']} landed after the documented library"
     area = ctx.area_of.get(entry["key"])
     if area in ctx.open_areas:
-        return f"an assessment pull request for {area} is open (#{ctx.open_areas[area]['number']})"
+        return f"an assessment pull request for {area} is open (#{ctx.open_areas[area][0]['number']})"
     held = ctx.given_up.get(entry["key"])
     if (
         isinstance(held, dict)
@@ -832,8 +832,8 @@ class GitHubRoadmap:
         with _on_github():
             return _github_me()
 
-    def open_assessments(self) -> dict[str, dict]:
-        """`{area: {number, author, created, commit}}` for the open pull requests from a head branch
+    def open_assessments(self) -> dict[str, list[dict]]:
+        """`{area: [{number, author, created, commit}]}` for the open pull requests from a head branch
         `assess/*/<Area>`, whoever opened them and from whichever fork: one listing of the
         repository's open pull requests."""
         from .github import _parse_iso8601
@@ -847,8 +847,8 @@ class GitHubRoadmap:
                 author = (row.get("author") or {}).get("login") or ""
                 created = _parse_iso8601(row.get("createdAt"))
                 commit = row.get("headRefOid")
-                out.setdefault(
-                    m.group(1), {"number": row["number"], "author": author, "created": created, "commit": commit}
+                out.setdefault(m.group(1), []).append(
+                    {"number": row["number"], "author": author, "created": created, "commit": commit}
                 )
         return out
 
@@ -909,7 +909,7 @@ class GitHubRoadmap:
         url = f"{self.base_url}/{target}"
         ref = f"refs/heads/{branch}"
         if area in (found := self.open_assessments()):
-            raise Contended(f"an assessment pull request for {area} is open (#{found[area]['number']})")
+            raise Contended(f"an assessment pull request for {area} is open (#{found[area][0]['number']})")
         expected = self._remote_oid(url, ref)
         # A branch left by a closed pull request is replaced; one that moved since it was read is
         # another writer's, and an empty expectation makes the push create-only.
@@ -1003,7 +1003,8 @@ def spent_elsewhere(opened: dict, clone: Path, login: str, now: float) -> int:
     held = set(_git(clone, "for-each-ref", "--format=%(objectname)", "refs/heads/assess/").stdout.split())
     return sum(
         same_account(row["author"], login) and (row["created"] or now) > now - aq.DAY_S and row["commit"] not in held
-        for row in opened.values()
+        for rows in opened.values()
+        for row in rows
     )
 
 
@@ -1209,7 +1210,11 @@ def _reserve(cfg, roadmap, clone: Path, login: str, areas: list[str], resuming: 
     have a slot for. The account's budget lease is held from the count until the slot is taken, so two
     workers cannot both take the last one. An audit moves from its slot to a pull request to the
     roadmap's main and is read in that order: one that moves meanwhile is seen twice, not missed.
-    `resuming` is the unpublished assessment being published, which is not counted against itself."""
+    `resuming` is the unpublished assessment being published, which is not counted against itself.
+    An area whose assessments changed on the roadmap's main since the clone was refreshed is refused:
+    the round's queue was built without them."""
+    from .credits import same_account
+
     with _on_github():
         budget = _claim()
     for wait in (*BUDGET_WAITS, 0):
@@ -1233,10 +1238,11 @@ def _reserve(cfg, roadmap, clone: Path, login: str, areas: list[str], resuming: 
         ]
         now = time.time()
         left = aq.audits_remaining(limit, recorded, login, now) - spent_elsewhere(opened, clone, login, now)
-        # A slot is taken only while its area has no open assessment, so one whose area has one is that
-        # pull request's; and the slot of this worker's own unpublished assessment is its local branch's.
-        waiting = {_read_json(path).get("owner") for path in _pending_dir(cfg).glob("*.json")}
-        under_way = [a for a, by in slots.items() if a not in opened and (by is None or by not in waiting)]
+        # A slot is taken only while its area has no open assessment, so one whose area has one of this
+        # account's is that pull request's; another account's says nothing of the slot. And the slot of this worker's own unpublished assessment is its local branch's.
+        pending = {path.stem: _read_json(path).get("owner") for path in _pending_dir(cfg).glob("*.json")}
+        ours = {a for a, rows in opened.items() if any(same_account(row["author"], login) for row in rows)}
+        under_way = [a for a, by in slots.items() if a not in ours and (by is None or by not in pending.values())]
         if left <= len(under_way):
             raise NoProgress(
                 f"audit: no audits left today ({limit} a day for {login}"
@@ -1248,7 +1254,13 @@ def _reserve(cfg, roadmap, clone: Path, login: str, areas: list[str], resuming: 
                 refused.append(f"its roadmap {area!r} cannot be leased")
                 continue
             if area in opened and resuming is None:  # publishing finds it too, and drops the assessment
-                refused.append(f"an assessment pull request for {area} is open (#{opened[area]['number']})")
+                refused.append(f"an assessment pull request for {area} is open (#{opened[area][0]['number']})")
+                continue
+            if area in pending and resuming is None:
+                refused.append(f"this worker's last audit of {area} is not published yet")
+                continue
+            if resuming is None and _assessed_since(clone, "HEAD", area):
+                refused.append(f"an assessment of {area} landed since this round began")
                 continue
             claim = _Reservation(login, area, saved.get("owner"))
             if why := claim.take():
@@ -1303,15 +1315,29 @@ def _git(clone: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(clone), *args], capture_output=True, text=True)
 
 
+def _assessed_since(clone: Path, base: str, area: str) -> bool:
+    """Whether the assessments of `area` on the roadmap's main, as last fetched, differ from those at `base`."""
+    paths = [f"{directory}/{area}/ASSESSMENTS.md" for directory in ("TauCetiRoadmap", "Completed")]
+    return _git(clone, "diff", "--quiet", base, f"origin/{ROADMAP_BASE}", "--", *paths).returncode != 0
+
+
 def _publish(cfg, roadmap, clone: Path, saved: dict, login: str, claim) -> str:
     """Publish the committed assessment `saved` describes, keeping it in `pending` until that has
     succeeded or another writer has the area, so a failed push or pull request costs no second model
-    run; `claim`'s audit slot is kept as long. Nothing is pushed before that slot is extended. The
-    branch is checked out and the caller holds `claim`."""
-    kept = _pending_dir(cfg) / f"{_BRANCH.fullmatch(saved['branch']).group(2)}.json"
+    run; `claim`'s audit slot is kept as long. Nothing is pushed before that slot is extended, nor when
+    another assessment of the area landed since the branch was made. The branch is checked out and the
+    caller holds `claim`."""
+    area = _BRANCH.fullmatch(saved["branch"]).group(2)
+    kept = _pending_dir(cfg) / f"{area}.json"
     _write_json(kept, {**saved, "owner": claim.owner})
     try:
         claim.park()
+        with _on_github():
+            fetched = _git(clone, "fetch", "-q", "origin")
+        if fetched.returncode:
+            raise Die(f"audit: refreshing the roadmap clone {clone} failed")
+        if _assessed_since(clone, f"{saved['commit']}^", area):
+            raise Contended(f"another assessment of {area} landed since")
         url = roadmap.publish(clone, saved["branch"], saved["title"], saved["body"], login)
     except Contended:
         kept.unlink(missing_ok=True)
@@ -1376,6 +1402,10 @@ def resume(w, roadmap, clone: Path, login: str, now: float) -> bool:
                 raise Die(f"audit: checking out {saved['branch']} failed")
             if not _held(claim):
                 log(f"audit: the unpublished assessment of {area} waits: its lease or its audit slot lapsed")
+                claim.parked = True  # what is left of its slot stays its own
+                # The round goes on to audit an entry, whose branch starts from what is checked out.
+                if _git(clone, "checkout", "-q", "-f", ROADMAP_BASE).returncode:
+                    raise Die(f"audit: checking out {ROADMAP_BASE} failed")
                 continue
             url = _publish(w.cfg, roadmap, clone, saved, login, claim)
             log(f"audit: {saved['title']}: published from an earlier round → {url}")

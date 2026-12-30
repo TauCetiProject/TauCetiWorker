@@ -186,7 +186,8 @@ and while holding it counts, in this order:
 
 An audit moves from its slot to a pull request to `main`, so one that moves
 during the count is seen twice rather than missed. A slot in a roadmap with an
-open assessment is that pull request's audit and is counted once. If an audit is
+open assessment of the account's own is that pull request's audit and is counted
+once; another account's pull request says nothing of the slot. If an audit is
 left, the round takes the slot for the roadmap it is about to audit and then
 gives the budget lease back, so of two workers after the last audit one gets it
 and the other ends its round before any model run. The slot is renewed with the
@@ -324,6 +325,8 @@ gates.
      once (`gh pr list`, at most 1000; a longer listing fails the round). The
      survey's eligibility check reads local state only and does not see these;
      the round does;
+   - an assessment of its roadmap landed after the round began, so the queue was
+     built without it;
    - another worker holds its roadmap's lease (`audit-area/<Area>`, through
      the progress round's claim repository on GitHub, so workers of every
      account share it, whichever forge they work on). Every section of a roadmap at one revision publishes on the
@@ -371,13 +374,13 @@ gates.
     on `assess/<R7>/<Area>`, pushes the branch (to the roadmap repository when
     the account may push there, else to its fork, found by ancestry and made
     when there is none) and opens the pull request.
-    Just before pushing it renews both leases, lists the open
-    assessment pull requests again and reads the branch; the push is
+    Just before pushing it renews both leases, fetches the roadmap's `main`,
+    lists the open assessment pull requests again and reads the branch; the push is
     conditional on that reading (`--force-with-lease`, create-only when the
     branch is absent), so a branch left by a closed pull request is replaced
     but one another publisher wrote meanwhile is not. A lapsed lease, an open
-    assessment pull request for the roadmap or a branch that moved ends the
-    round: the local branch is removed, so nothing is published and no audit
+    assessment pull request for the roadmap, one that landed since the branch
+    was made or a branch that moved ends the round: the local branch is removed, so nothing is published and no audit
     is spent, and the entry is not given up.
 
 One entry per round, one pull request per entry. Batching entries of one
