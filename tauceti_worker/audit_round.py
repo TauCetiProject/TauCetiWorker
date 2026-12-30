@@ -469,7 +469,7 @@ def _write_json(path: Path, value: dict) -> None:
     os.replace(temporary, path)
 
 
-_MARKER_FIELDS = ("focus", "id", "fp", "fp_rule", "roadmap_sha", "partial")
+_MARKER_FIELDS = ("focus", "id", "fp", "fp_rule", "ctx", "roadmap_sha", "partial")
 _VIEW_FIELDS = ["number", "state", "baseRefName", "title", "body", "url", "author", "mergedAt", "mergeCommit"]
 
 
@@ -1057,7 +1057,10 @@ def _round(w, opts, roadmap) -> int | None:
         statements, validity = round_statements(w.cfg)
         if statements is not None:
             inputs.validity = (aq.StatementsValidity(statements),)
-        due = aq.entries(chosen, inputs)
+        unread: list[str] = []
+        due = aq.entries(chosen, inputs, unread)
+        if unread:
+            log(f"audit: {aq.unconverted_note(unread)}")
         foreign = aq.left_out(chosen, inputs.landings)
     except aq.AuditQueueError as error:
         raise Die(f"audit: {error}") from None
