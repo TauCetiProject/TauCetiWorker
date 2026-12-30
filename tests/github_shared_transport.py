@@ -26,6 +26,9 @@ from tauceti_worker import github_transport as tr
 for kind in ("code", "commits", "issues", "prs", "repos"):
     assert tr.proxy_readonly(["search", kind, "query", "--json", "url"])
 assert not tr.proxy_readonly(["search", "unknown", "query"])
+assert tr.proxy_readonly(["run", "watch", "7", "--repo", "org/repo", "--interval", "25", "--exit-status"])
+for action in ("rerun", "cancel", "delete", "download"):
+    assert not tr.proxy_readonly(["run", action, "7", "--repo", "org/repo"]), action
 from tauceti_worker.github import GitHub, github_budget
 from tauceti_worker.review_state import ReviewState
 
