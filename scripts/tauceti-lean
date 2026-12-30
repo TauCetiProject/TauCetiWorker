@@ -30,6 +30,20 @@ CPU_LIMIT_PERCENT = 90
 # keeps the worst file's margin. Only a slice near its limit waits: a memory.high far above use never
 # delays a compiler.
 LIMIT_HEADROOM_BYTES = 2 * 1024**3
+# Files whose compiler needs so much memory that two of them do not fit side by side on a host at the
+# memory floor (16 and 32 GiB), where both pass the start-time check while they are still small. Each
+# measured alone: docs/evidence/lean-peak-rss-2026-12-29.json. Path suffixes; a file that is not listed
+# here is compiled as before.
+HUGE_FILES = (
+    "/TauCeti/GroupTheory/SpecificGroups/CFSG/BasicProperties/Tits/Order.lean",
+    "/TauCeti/GroupTheory/SpecificGroups/Sporadic/Rudvalis/Order.lean",
+    "/TauCeti/GroupTheory/SpecificGroups/Sporadic/Conway/Two/Order.lean",
+    "/TauCeti/GroupTheory/SpecificGroups/Sporadic/Fischer/TwentyTwo/Order/Graph.lean",
+)
+# A huge file that has waited this long for its turn starts anyway: a stopped holder, or a process that
+# inherited its lock, delays the others but never blocks them. About twice the listed files' compile
+# times added up.
+HUGE_WAIT_SECONDS = 1200
 MARKER = ".tauceti-lean.json"
 # A boosted TauCeti repair build (TauCetiWorker's tauceti_queue/repair_lean_budget.py): Lake's pool is
 # wider than today's per-build cap, and the worker can narrow it while it runs. Each Lean holds one of
@@ -314,6 +328,41 @@ def take_slot():
         time.sleep(random.uniform(0.2, 1.0))
 
 
+def huge_turn(lean, args):
+    """On a host at the memory floor, let the files of HUGE_FILES compile one after another.
+
+    The lock is an exclusive flock on the real compiler binary, kept across exec: Lean holds it until
+    it exits, however it ends. Every sandbox that runs this compiler sees the same file, read-only
+    binds and separate cache directories included, and nothing is created. Hosts with room for two
+    worst files, every other source file, probes and server sessions never wait here, and any error
+    with the lock starts the compiler as before."""
+    try:
+        if "--server" in args or "--worker" in args:
+            return None
+        if not any(arg.endswith(".lean") and os.path.abspath(arg).endswith(HUGE_FILES) for arg in args):
+            return None
+        if memory_limit(memory()[0]) > MEMORY_FLOOR_PERCENT:
+            return None
+        descriptor = os.open(lean, os.O_RDONLY | os.O_CLOEXEC)
+    except (OSError, ValueError):
+        return None
+    deadline = time.monotonic() + HUGE_WAIT_SECONDS
+    while True:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic() < deadline:
+                pause(random.uniform(1, 5), "ram")
+                continue
+        except OSError:
+            pass
+        else:
+            os.set_inheritable(descriptor, True)
+            return descriptor
+        os.close(descriptor)
+        return None
+
+
 def process_threads():
     """The per-process thread count of a boosted build's Lean, else LEAN_NUM_THREADS as it is."""
     threads = os.environ.get(PROCESS_THREADS_VARIABLE, "")
@@ -486,6 +535,7 @@ def main(args=None):
         # Lake probes these during discovery. Keep them fast and stdout pristine.
         if args not in (["--githash"], ["--version"], ["-v"], ["--help"], ["-h"], ["--print-libdir"]):
             _TRACE = None if "--server" in args else Trace()
+            huge_turn(lean, args)
             take_slot()
             process_threads()
             wait_for_capacity()

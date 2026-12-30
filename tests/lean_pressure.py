@@ -8,6 +8,7 @@ import contextlib
 import importlib.machinery
 import importlib.util
 import io
+import itertools
 import json
 import os
 import subprocess
@@ -381,6 +382,96 @@ class LeanPressure(unittest.TestCase):
                 self.assertEqual(gate.compiler_arguments(args), args)
         with patch.dict(os.environ, TAUCETI_LEAN_SERIAL_ELAB="0"):
             self.assertEqual(gate.compiler_arguments(["Main.lean"]), ["Main.lean"])
+
+    HUGE = "/checkout/TauCeti/GroupTheory/SpecificGroups/Sporadic/Rudvalis/Order.lean"
+    FLOOR_HOST = (16 * 1024**3, 15 * 1024**3)
+
+    def test_huge_files_take_turns_on_a_floor_host_before_the_pressure_sample(self):
+        exclusive = gate.fcntl.LOCK_EX | gate.fcntl.LOCK_NB
+        with tempfile.TemporaryDirectory() as directory, patch.object(gate, "memory", return_value=self.FLOOR_HOST):
+            lean = Path(directory) / "lean"
+            lean.write_bytes(b"compiler")
+            with patch.object(gate.time, "sleep", side_effect=AssertionError("a free turn waited")):
+                first = gate.huge_turn(lean, ["--setup", "setup.json", self.HUGE, "-o", "Order.olean"])
+            self.assertTrue(os.get_inheritable(first), "Lean keeps the lock across exec")
+            # The holder ends during the next file's first wait: a compiler that exits or is killed.
+            taken, huge_turn = [], gate.huge_turn
+
+            def turn(*args):
+                taken.append(huge_turn(*args))
+
+            def sample():
+                probe = os.open(lean, os.O_RDONLY)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        gate.fcntl.flock(probe, exclusive)
+                finally:
+                    os.close(probe)
+
+            relative = "TauCeti/GroupTheory/SpecificGroups/Sporadic/Conway/Two/Order.lean"
+            with (
+                patch.object(gate, "real_lean", return_value=lean),
+                patch.object(gate, "huge_turn", side_effect=turn),
+                patch.object(gate, "wait_for_capacity", side_effect=sample) as wait,
+                patch.object(gate.random, "uniform", return_value=2.5),
+                patch.object(gate.time, "sleep", side_effect=lambda seconds: os.close(first)) as sleep,
+                patch.object(gate.os, "execv", side_effect=SystemExit(23)) as execute,
+                self.assertRaises(SystemExit),
+            ):
+                gate.main([relative, "--json"])
+            sleep.assert_called_once_with(2.5)
+            wait.assert_called_once()
+            execute.assert_called_with(str(lean), [str(lean), relative, "--json"])
+            self.assertTrue(os.get_inheritable(taken[0]))
+            os.close(taken[0])
+            self.assertEqual(lean.read_bytes(), b"compiler")
+
+    def test_other_files_big_hosts_and_lock_errors_never_wait_for_a_turn(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lean = Path(directory) / "lean"
+            lean.write_bytes(b"compiler")
+            holder = os.open(lean, os.O_RDONLY)
+            gate.fcntl.flock(holder, gate.fcntl.LOCK_EX)
+            try:
+                with patch.object(gate.time, "sleep", side_effect=AssertionError("waited for a turn")):
+                    with patch.object(gate, "memory", return_value=self.FLOOR_HOST):
+                        for args in (
+                            ["TauCeti/GroupTheory/SpecificGroups/Sporadic/Rudvalis/Basic.lean"],
+                            ["--server", self.HUGE],
+                            ["--worker", self.HUGE],
+                            ["--version"],
+                            ["-o", self.HUGE.replace(".lean", ".olean")],
+                        ):
+                            self.assertIsNone(gate.huge_turn(lean, args), args)
+                        self.assertIsNone(gate.huge_turn(Path(directory) / "missing", [self.HUGE]))
+                    with patch.object(gate, "memory", return_value=(64 * 1024**3, 60 * 1024**3)):
+                        self.assertIsNone(gate.huge_turn(lean, [self.HUGE]), "room for two worst files")
+                    with patch.object(gate, "memory", side_effect=OSError("no /proc/meminfo")):
+                        self.assertIsNone(gate.huge_turn(lean, [self.HUGE]))
+                    with (
+                        patch.object(gate, "memory", return_value=self.FLOOR_HOST),
+                        patch.object(gate.fcntl, "flock", side_effect=OSError("locks are not supported here")),
+                    ):
+                        self.assertIsNone(gate.huge_turn(lean, [self.HUGE]))
+            finally:
+                os.close(holder)
+
+    def test_a_stopped_holder_delays_a_huge_file_but_never_blocks_it(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(gate, "memory", return_value=self.FLOOR_HOST):
+            lean = Path(directory) / "lean"
+            lean.write_bytes(b"compiler")
+            holder = os.open(lean, os.O_RDONLY)
+            gate.fcntl.flock(holder, gate.fcntl.LOCK_EX)
+            try:
+                clock = itertools.count(0, gate.HUGE_WAIT_SECONDS * 0.6)
+                with (
+                    patch.object(gate.time, "monotonic", side_effect=lambda: next(clock)),
+                    patch.object(gate.time, "sleep") as sleep,
+                ):
+                    self.assertIsNone(gate.huge_turn(lean, [self.HUGE]))
+                sleep.assert_called_once()
+            finally:
+                os.close(holder)
 
     def test_missing_telemetry_does_not_start_lean(self):
         with (
