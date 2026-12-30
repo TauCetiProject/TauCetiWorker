@@ -202,8 +202,9 @@ class ForgejoWorkerSource(ForgejoReadSource):
 
     def closed_prs_after(self, cursor, *, before):
         """`GitHub.closed_prs_after` on this source, from the issue index, whose rows name no base branch.
-        The cursor is a time and, for a second that fills a page, the page within it. Raises
-        SourceUnavailable when the page cannot be read."""
+        The cursor is a time and, for a second that fills a page, the page within it. The index's `since`
+        includes that second, so its rows come up again in every later read. Raises SourceUnavailable
+        when the page cannot be read."""
         import urllib.parse
 
         from tauceti_tools.forge import PAGE_SIZE
@@ -228,6 +229,7 @@ class ForgejoWorkerSource(ForgejoReadSource):
                     "body": r.get("body") or "",
                     "url": self.repository.pull_url(r["number"]),
                     "state": "MERGED" if (r.get("pull_request") or {}).get("merged") is True else "CLOSED",
+                    "updatedAt": r["updated_at"],
                 }
                 for r in batch
             ]

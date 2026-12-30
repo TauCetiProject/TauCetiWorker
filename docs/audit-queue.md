@@ -270,7 +270,10 @@ gates.
    Those reads share one budget of 40 `pr_view` reads a source and round with the merge
    commit and time of merged rows whose marker names a section of the queued
    goals: the reads asked longest ago first and, on a
-   tie, a rebuild first and a landing found in the history last. Landing commits found are reused by later rounds
+   tie, a rebuild first. The landings found in the history are apart from that
+   order: they get the reads the others leave, and half the budget if the
+   others leave less, so neither a long backlog of them nor the other reads
+   can take all of it. Landing commits found are reused by later rounds
    without asking again, since a landing does not move, so each round spends
    its reads on unresolved rows and every cited or queued landing is resolved
    in time. Reads the budget has left re-read kept rows the listing no longer
@@ -415,7 +418,10 @@ and 24 rounds for the first pass, and a page or two a round afterwards.
   landing is, a queue closure by the queue's proof, so an older copy never
   replaces what a listing showed. One whose proof fails or cannot be read stays
   noted and is asked for once a day, or sooner when it is updated; it does not
-  end the round.
+  end the round. `updated` holds the update time each was noted at, since a row
+  that comes up again is not always an update: the rows of the last 10 minutes
+  do every round, and so do those of the last second read on Forgejo, whose
+  `since` includes it.
 - A marker is noted when its id is a section of the queued goals or has the form
   of a section key (`Area.1.2`), so a goal added later finds its older landings
   without a second pass. An older id of any other form is found only if it is a

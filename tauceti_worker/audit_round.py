@@ -43,7 +43,7 @@ from .config import Die, NoProgress, SourceUnavailable, audit_goals, audits_enab
 from .constants import AUDIT_ATTEMPT_KEY, AUDIT_ERROR_KEY, CLAIM_TTL_S, ROADMAP
 
 QUEUE_LIMIT = 10
-MAX_ENRICHED = 40  # pr_view reads per round: cited rebuilds, landing commits, stale kept rows
+MAX_ENRICHED = 40  # pr_view reads per round, of which older landings may claim half: see `landings`
 HISTORY_PAGES = 20  # pages of closed pull requests a round reads of each source for older landings
 HISTORY_SETTLE_S = 600  # rows updated this recently are read again next round
 REREAD_S = aq.DAY_S  # a kept landing the listing no longer shows is read again at most this often
@@ -522,7 +522,9 @@ def _read_history(source, saved: dict, keys: set) -> bool:
     of each landing whose marker names a section: one of `keys`, or any id in the form of a section
     key, so that a goal added later needs no second pass. A kept landing is noted when its kept
     markers lack one of them, as after a marker corrected out of the listing. A row here is no
-    evidence: `landings` reads the pull request itself before it keeps it."""
+    evidence: `landings` reads the pull request itself before it keeps it. `saved["updated"]` holds
+    the update time each was noted at: the rows at the cursor come up again every round, and only
+    an update since then lets one be asked for before its day is over."""
     from tauceti_tools.forge import ForgeError
 
     from .github import GitHubError
@@ -545,10 +547,11 @@ def _read_history(source, saved: dict, keys: set) -> bool:
             named = sorted({k for k, _ in _markers(row["body"]) if k in keys or _SECTION_KEY.fullmatch(k[1])})
             if not named or row.get("baseRefName", content_base()) != content_base():
                 continue
-            k = f"{name}#{row['number']}"
-            if not _keeps(saved["kept"].get(k), named):
-                saved["found"][k], changed = [list(pair) for pair in named], True
-                saved["tried"].pop(k, None)  # updated since it was last asked for
+            k, note = f"{name}#{row['number']}", ([list(pair) for pair in named], row.get("updatedAt"))
+            if _keeps(saved["kept"].get(k), named) or (saved["found"].get(k), saved["updated"].get(k)) == note:
+                continue
+            (saved["found"][k], saved["updated"][k]), changed = note, True
+            saved["tried"].pop(k, None)  # updated since it was last asked for
         saved["history"][name] = cursor
     if pages > 1:
         log(f"audit: {name}: read {pages} page(s) of older pull requests" + ("; more next round" if more else ""))
@@ -574,14 +577,16 @@ def landings(source, sections, memory: Path | None = None, cited=()) -> list[dic
 
     `memory` is `{"kept": {"<source>#<number>": row}, "resolved": {...: {revision, merged_at?,
     queue?}}, "tried": {...: time}, "seen": {...: time}, "history": {"<source>": cursor}, "found":
-    {"<source>#<number>": [[focus, id]]}}`. Reads by `pr_view` share one budget of
-    MAX_ENRICHED a round, the least recently asked first and on a tie in this order: rebuilding
-    each pull request of `cited` that is neither listed nor kept, the merge commit and
-    time of a merged row whose marker names one of `sections`, and a landing `found` for one of
-    `sections` that is not kept, or not with every section it was found for. The body read then
-    decides, whatever the history said. Reads left over re-read kept rows the
-    listing no longer shows, cited or naming one of `sections`, neither observed nor asked for
-    REREAD_S, the least recently observed or asked first. A listed row replaces a kept one for the round; a kept row is dropped
+    {"<source>#<number>": [[focus, id]]}, "updated": {...: time}}`. Reads by `pr_view` share one
+    budget of MAX_ENRICHED a round, the least recently asked first and on a tie in this order:
+    rebuilding each pull request of `cited` that is neither listed nor kept, and the merge commit
+    and time of a merged row whose marker names one of `sections`. Reads left over re-read kept
+    rows the listing no longer shows, cited or naming one of `sections`, neither observed nor asked
+    for REREAD_S, the least recently observed or asked first. The landings `found` for one of
+    `sections` that are not kept, or not with every section they were found for, get the reads all
+    these leave, and half the budget if they leave less, so that neither a backlog of older landings
+    nor the other reads can take all of it. The body read then decides, whatever the history said.
+    A listed row replaces a kept one for the round; a kept row is dropped
     once its pull request is seen open again, and kept when a later queue proof fails, which cannot
     be told from a failed read. Every row names the repository the source reads (`source`); of
     `cited` (marker refs) the source reads only those that name its own pull requests."""
@@ -595,9 +600,9 @@ def landings(source, sections, memory: Path | None = None, cited=()) -> list[dic
         raise SourceUnavailable("open pull requests are unavailable")
     rows = [*rows, *source.merged_prs(f"{MERGED_SEARCH} base:{content_base()} sort:updated-desc", limit=MERGED_LIMIT)]
     saved = _read_json(memory)
-    names = ("kept", "resolved", "tried", "seen", "history", "found")
+    names = ("kept", "resolved", "tried", "seen", "history", "found", "updated")
     saved = {name: saved.get(name) if isinstance(saved.get(name), dict) else {} for name in names}
-    kept, resolved, tried, seen, found = (saved[name] for name in names if name != "history")
+    kept, resolved, tried, seen, found, updated = (saved[name] for name in names if name != "history")
     keys = {(s.area, s.key) for s in sections}
     if memory is not None and _read_history(source, saved, keys):
         _write_json(memory, saved)  # before the reads below, whose failure ends the round
@@ -669,6 +674,7 @@ def landings(source, sections, memory: Path | None = None, cited=()) -> list[dic
     present = {f["number"] for f in facts} | set(held)
     for k in [k for k, named in found.items() if _keeps(kept.get(k), named)]:
         found.pop(k)
+        updated.pop(k, None)
         changed = True
 
     wanted = []
@@ -693,9 +699,8 @@ def landings(source, sections, memory: Path | None = None, cited=()) -> list[dic
 
     older = {int(k[len(prefix) :]) for k, named in found.items() if k.startswith(prefix) and _names(named, keys)}
     waiting = [(2, {"number": n}) for n in older - listed - missing]
-    wanted += [item for item in waiting if now - asked(item)[0] >= REREAD_S]  # an unproven one: once a day
-    reads = sorted(wanted, key=asked)[:MAX_ENRICHED]
-    reading = {f["number"] for _, f in reads}
+    waiting = [item for item in waiting if now - asked(item)[0] >= REREAD_S]  # an unproven one: once a day
+    asking = {f["number"] for _, f in wanted}
 
     def stale(n):
         # A failed read moves `tried` and not `seen`: by the later of the two, a row read this round
@@ -707,11 +712,16 @@ def landings(source, sections, memory: Path | None = None, cited=()) -> list[dic
         n
         for n, k in held.items()
         if n not in listed
-        and n not in reading
+        and n not in asking
         and now - stale(n) >= REREAD_S
         and (n in cited or any(m in keys for m, _ in _markers(_kept_fact(kept[k])["body"])))
     }
-    reads += [(0, {"number": n}) for n in sorted(due, key=lambda n: (stale(n), n))[: MAX_ENRICHED - len(reads)]]
+    reads = sorted(wanted, key=asked) + [(0, {"number": n}) for n in sorted(due, key=lambda n: (stale(n), n))]
+    # In one order, each landing new in the history would go before every read that failed once.
+    share = min(len(waiting), max(MAX_ENRICHED // 2, MAX_ENRICHED - len(reads)))
+    reads = reads[: MAX_ENRICHED - share]
+    reading = {f["number"] for _, f in reads}  # a kept row can be due both ways
+    reads += [item for item in sorted(waiting, key=asked) if item[1]["number"] not in reading][:share]
     for rank, fact in reads:
         view = source.pr_view(fact["number"], _VIEW_FIELDS if rank != 1 else ["mergedAt", "mergeCommit"]) or {}
         tried[key(fact)], changed = now, True
@@ -730,6 +740,7 @@ def landings(source, sections, memory: Path | None = None, cited=()) -> list[dic
             observe(fact, view)
             if fact["verified"] or fact["state"] != "CLOSED" or not any(True for _ in _markers(fact["body"])):
                 found.pop(key(fact), None)  # kept as read, open or without a marker: an update brings it back
+                updated.pop(key(fact), None)
             row = kept.get(key(fact))
             if isinstance(row, dict) and row.get("markers"):
                 fact = rebuilt(key(fact), row)

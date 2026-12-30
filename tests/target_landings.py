@@ -359,6 +359,9 @@ class NativeAdapter(unittest.TestCase):
         self.assertEqual(cursors, [at(2), f"{at(2)} 2", f"{at(2)} 3", at(2)])
         self.assertEqual({n for n, _ in seen}, set(range(1, 141)) - {2})
         self.assertIn((1, "CLOSED"), seen)
+        # The last second comes up again, with the same times: no update.
+        found, _, _ = source.closed_prs_after(cursor, before=before)
+        self.assertEqual({(d["number"], d["updatedAt"]) for d in found}, {(n, at(2)) for n in range(10, 60)})
         source.api.request.side_effect = ForgeError("down", status=502)
         with self.assertRaises(SourceUnavailable):
             source.closed_prs_after(cursor, before=before)

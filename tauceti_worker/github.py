@@ -1440,7 +1440,8 @@ class GitHub:
 
     def closed_prs_after(self, cursor: str | None, *, before: float) -> tuple[list[dict], str | None, bool]:
         """One page of the closed pull requests, least recently updated first, after `cursor` (None: the
-        first): the rows `merged_prs` would give, the cursor for the next page, and whether to read on.
+        first): the rows `merged_prs` would give, each with its `updatedAt`, the cursor for the next page,
+        and whether to read on.
         The cursor stops at the last row updated before `before`, since an update can become visible
         after a later one. Raises GitHubError when the page cannot be read."""
         owner, _, name = self.repo.partition("/")
