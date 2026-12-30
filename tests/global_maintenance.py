@@ -5,6 +5,7 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 # isort: split
 import contextlib
 import importlib
+import json
 import os
 import sys
 import tempfile
@@ -17,6 +18,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tauceti_worker.config import ClaimCollision, GitHubUnavailable, NoProgress
 from tauceti_worker.github_state import SurveyRows
+from tauceti_worker.review_runtime import ReviewRuntime
 from tauceti_worker.review_state import ReviewState
 from tauceti_worker.survey import PRInfo
 from tauceti_worker.work_units import RoundOpts, run_round
@@ -1624,6 +1626,9 @@ class GlobalMaintenance(unittest.TestCase):
             self.assertEqual([c.pr for c in result.reviewable.actionable] == [10], offered)
 
     def review_survey(self, rows):
+        return [(c.pr, c.contest, c.contest_reply_id) for c in self.review_candidates(rows)]
+
+    def review_candidates(self, rows):
         survey = importlib.import_module("tauceti_worker.survey")
         with patch("tauceti_worker.github_state.read_survey", return_value=(True, rows)):
             result = survey.survey(
@@ -1635,7 +1640,7 @@ class GlobalMaintenance(unittest.TestCase):
                 selected_roadmap="auto",
                 cached_only=True,
             )
-        return [(c.pr, c.contest, c.contest_reply_id) for c in result.reviewable.actionable]
+        return result.reviewable.actionable
 
     def test_contest_reply_is_found_before_the_unchanged_skips(self):
         # An unchanged record says only that the head needs no review. A contest reply on that head,
@@ -1694,14 +1699,24 @@ class GlobalMaintenance(unittest.TestCase):
                         self.assertEqual(self.review_survey([r]), expected)
 
     def waiting_author(
-        self, *, issue=True, head=HEAD, through=899, state="blocking_request", reply=900, label="awaiting-author"
+        self,
+        *,
+        issue=True,
+        head=HEAD,
+        through=899,
+        state="blocking_request",
+        reply=900,
+        label="awaiting-author",
+        also=None,
     ):
         """An awaiting-author PR whose review comments are not all mirrored, with a contest reply found."""
         contest = {"id": reply, "rubric": "reuse", "created_at": "2027-01-15T07:50:00Z"} if reply else None
         r = row(10, "Other", contest=contest)
-        r["pr"]["labels"].append({"name": label})
+        r["pr"]["labels"] += [{"name": name} for name in (label, also) if name]
         r["review"].update(issue_complete=issue, review_complete=False, meta_author="reviewer")
-        r["review"]["meta"].update(head_sha=head, replies_through=through, states={"reuse": state})
+        r["review"]["meta"].update(
+            head_sha=head, replies_through=through, states={"reuse": state}, submitted_by="reviewer"
+        )
         return r
 
     def test_an_unanswered_contest_is_offered_while_review_comments_are_incomplete(self):
@@ -1718,6 +1733,7 @@ class GlobalMaintenance(unittest.TestCase):
             ("review not completed at this head", self.waiting_author(state="error"), []),
             ("incomplete comment history", self.waiting_author(issue=False), []),
             ("already approved", self.waiting_author(label="ready-to-merge"), []),
+            ("both labels", self.waiting_author(also="ready-to-merge"), offered),
         ):
             with self.subTest(name):
                 self.assertEqual(self.review_survey([r]), expected)
@@ -1745,49 +1761,96 @@ class GlobalMaintenance(unittest.TestCase):
                 with self.subTest(key=key, count=count):
                     self.assertEqual(self.review_survey([self.waiting_author()]), expected)
 
-    def test_a_contest_found_in_partial_history_passes_dispatch_and_cannot_repeat(self):
-        from tauceti_worker.survey import UNCHANGED_REVIEW_TTL, Candidate, Counters, Survey
+    @contextlib.contextmanager
+    def partial_contest(self):
+        """The real survey, dispatch check and review round for `waiting_author`, around a stub engine.
 
-        def board(through):
-            meta = '{"head_sha": "%s", "states": {"reuse": "blocking_request"}, "replies_through": %d}' % (
-                HEAD,
-                through,
-            )
-            return [{"id": "1", "body": f"<!--tauceti-scoreboard--> <!--tauceti-meta:v1 {meta}-->"}]
+        `state` holds the mirrored scoreboard's `replies_through` and GitHub's review comments."""
+        from tauceti_worker import activity
+        from tauceti_worker import github_transport as transport
+        from tauceti_worker.github import GitHub
+        from tauceti_worker.survey import Counters
 
-        threads = [
-            {"id": 800, "body": "<!--tauceti-rubric:reuse-->"},
-            {"id": 900, "in_reply_to_id": 800, "body": "This is wrong.", "created_at": "2027-01-15T07:50:00Z"},
-        ]
-        self.w.gh.pr_view = lambda *a: dict(headRefOid=HEAD, isDraft=False, state="OPEN", labels=[])
-        self.w.gh.fresh_claim_age = lambda *_: None
-        self.w.counters = Counters(self.w.cfg)
-        now = 1_800_000_000
-        contest = Candidate(10, HEAD, contest="reuse", contest_reply_id=900)
+        thread = {"id": 800, "node_id": "a", "body": "<!--tauceti-rubric:reuse-->"}
+        reply = {"id": 900, "node_id": "b", "in_reply_to_id": 800, "body": "No.", "created_at": "2027-01-15T07:50:00Z"}
+        state = SimpleNamespace(through=899, comments=[thread, reply], engine_runs=0)
 
-        def dispatched(through, comments):
-            # The selected PR's own reads: its complete review comments, and its scoreboard again.
-            self.w.gh.issue_comments = lambda pr: board(through)
-            self.w.gh.review_comments = lambda pr: comments
-            return work._still_actionable("review", self.w, Survey("test"), contest)
+        def mirror(repo, operation, **args):
+            # As github_state.read: a direct context bypasses it, and incomplete comments are unavailable.
+            if transport.direct_reads() or operation != "issue_comments":
+                return False, None
+            meta = {"head_sha": HEAD, "states": {"reuse": "blocking_request"}, "replies_through": state.through}
+            return True, [{"id": "1", "body": f"<!--tauceti-scoreboard--> <!--tauceti-meta:v1 {json.dumps(meta)}-->"}]
 
+        def engine(command, log, *args, **kwargs):
+            state.engine_runs += 1
+            result = log.parent / "review-results" / (log.stem + ".json")
+            result.write_text(json.dumps({"head_sha": HEAD, "changed": False}))
+            return 0
+
+        gh = GitHub("org/repo")
+        gh.pr_view = lambda *a: dict(headRefOid=HEAD, isDraft=False, state="OPEN", labels=[])
+        gh._issue_comments = lambda pr: self.fail("the mirrored issue comments are complete")
+        gh._review_comments = lambda pr: state.comments
+        gh.fresh_claim_age = lambda *_: None
+        gh.add_reaction = gh.remove_reaction = lambda *_: True
+        self.w.gh, self.w.counters = gh, Counters(self.w.cfg)
+        self.w.rs = ReviewState(self.w.cfg, gh)
+        self.w.cfg.logdir = self.w.cfg.state
         with (
             tempfile.TemporaryDirectory() as shared,
             patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=shared),
-            patch("time.time", return_value=now) as clock,
+            patch("time.time", return_value=1_800_000_000) as clock,
+            patch("tauceti_worker.github_state.read", side_effect=mirror),
+            patch("tauceti_worker.review_runtime.resolve", return_value=ReviewRuntime(Path(shared), "fixture")),
+            patch.object(work, "run_to_logfile", side_effect=engine),
+            patch.object(work, "me", return_value="tester"),
+            patch.object(activity, "emit"),
         ):
-            self.assertEqual(self.review_survey([self.waiting_author()]), [(10, "reuse", 900)])
-            self.assertTrue(dispatched(899, threads))
-            self.assertFalse(dispatched(899, threads[:1]), "the reply was deleted")
-            newer = {**threads[1], "id": 901}
-            self.assertFalse(dispatched(899, [*threads, newer]), "a newer reply replaced it")
-            # If the mirrored scoreboard is stale, the engine reads the live one and reports the head
-            # unchanged. That record, not the stale watermark, then decides for this partial history.
-            work._note_published(self.w, 10, HEAD, now)
-            clock.return_value = now + UNCHANGED_REVIEW_TTL - 60
-            self.assertEqual(self.review_survey([self.waiting_author()]), [])
-            clock.return_value = now + UNCHANGED_REVIEW_TTL + 60
-            self.assertEqual(self.review_survey([self.waiting_author()]), [(10, "reuse", 900)])
+            state.clock = clock
+            yield state
+
+    def test_a_contest_found_in_partial_history_is_checked_at_dispatch(self):
+        from tauceti_worker.survey import Survey
+
+        with self.partial_contest() as state:
+            (contest,) = self.review_candidates([self.waiting_author()])
+            self.assertEqual((contest.contest, contest.contest_reply_id), ("reuse", 900))
+            # An ordinary contest: `partial_history` would skip the checks below.
+            self.assertFalse(contest.partial_history)
+            self.assertEqual(contest.preferred_reviewer, "reviewer")
+            thread, reply = state.comments
+            for name, comments, expected in (
+                ("unanswered", [thread, reply], True),
+                ("deleted", [thread], False),
+                ("replaced by a newer reply", [thread, reply, {**reply, "id": 901}], False),
+            ):
+                state.comments = comments
+                with self.subTest(name):
+                    self.assertEqual(work._still_actionable("review", self.w, Survey("test"), contest), expected)
+
+    def test_a_stale_scoreboard_cannot_repeat_a_contest_found_in_partial_history(self):
+        # GitHub's scoreboard already answers the reply; the survey saw an older one. Dispatch reads the
+        # mirror too. While that is still stale, the engine finds the verdict published; once it has
+        # caught up, dispatch does. Either way the real code records it and the reply is not offered again.
+        from tauceti_worker.survey import UNCHANGED_REVIEW_TTL, Survey
+
+        for name, at_dispatch, engine_runs in (("mirror still stale", 899, 1), ("mirror caught up", 900, 0)):
+            with self.subTest(name), self.partial_contest() as state:
+                (contest,) = self.review_candidates([self.waiting_author()])
+                state.through = at_dispatch
+                if work._still_actionable("review", self.w, Survey("test"), contest):
+                    self.assertIsNone(work.do_review(self.w, None, contest, self.opts, False))
+                self.assertEqual(state.engine_runs, engine_runs)
+                self.assertEqual(self.w.counters.read("review-contest-10"), 0)
+                started = state.clock.return_value
+                state.clock.return_value = started + UNCHANGED_REVIEW_TTL - 60
+                self.assertEqual(self.review_survey([self.waiting_author()]), [])
+                # A peer on the host has only the shared record.
+                (self.w.cfg.state / "review-unchanged-10.json").unlink()
+                self.assertEqual(self.review_survey([self.waiting_author()]), [])
+                state.clock.return_value = started + UNCHANGED_REVIEW_TTL + 60
+                self.assertEqual(self.review_survey([self.waiting_author()]), [(10, "reuse", 900)])
 
     def test_disabled_maintenance_remains_disabled(self):
         self.opts.only = ["roadmap"]

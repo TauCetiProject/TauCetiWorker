@@ -1477,7 +1477,7 @@ def classify_survey(
             elif "awaiting-author" in p.labels:
                 # Its writer waits while an author contest is unanswered, so offer a known one here.
                 # Missing review comments cannot make a reply that was found less real, but only a
-                # complete comment history says which scoreboard is newest and what it answered.
+                # complete issue-comment history says which scoreboard is newest and what it answered.
                 covered = facts.get(p.number, {})
                 reply = covered.get("contest") if covered.get("issue_complete") else None
                 if reply and rs.ledger_clean_head(p.number) == p.head_oid:
