@@ -225,6 +225,25 @@ class Deadlines(unittest.TestCase):
 
 
 class HTTPRequests(unittest.TestCase):
+    def test_tunnel_preserves_shorter_timeouts_and_closes_on_expiry(self):
+        for left in (None, 5, 0, -1):
+            with self.subTest(left=left):
+                conn = http.client.HTTPSConnection("proxy.invalid")
+                conn.set_tunnel("forgejo.invalid")
+                client, proxy = socket.socketpair()
+                with client, proxy, patch.object(net_connect, "remaining", return_value=left):
+                    conn.sock = client
+                    client.settimeout(1)
+                    proxy.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                    if left is None or left > 0:
+                        conn._tunnel()
+                        self.assertEqual(client.gettimeout(), 1)
+                    else:
+                        with self.assertRaises(TimeoutError):
+                            conn._tunnel()
+                        self.assertIsNone(conn.sock)
+                        self.assertEqual(client.fileno(), -1)
+
     def test_urllib_requests_fall_through_a_blackholed_address(self):
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):

@@ -7,7 +7,7 @@ area name, so one command points a worker at the whole goal:
 
 ```bash
 uv tool install git+https://github.com/TauCetiProject/TauCetiWorker
-tauceti work --loop --full-quality --roadmap-only GRH
+tauceti work --loop --roadmap-only GRH
 ```
 
 `TAUCETI_ROADMAP_ONLY=GRH` and `roadmap_only = "GRH"` in `workers.toml` do the
@@ -117,8 +117,8 @@ configured name.
 ## Examples
 
 ```bash
-# Author and maintain everything GRH needs, with the full quality pass:
-tauceti work --loop --full-quality --roadmap-only GRH
+# Author and maintain everything GRH needs (with the full quality pass, the default):
+tauceti work --loop --roadmap-only GRH
 # Leave one member to other workers:
 tauceti work --loop --roadmap-only GRH --roadmap-skip AnalyticNumberTheoryPartI
 # Only tend GRH's open pull requests; no area is drawn:

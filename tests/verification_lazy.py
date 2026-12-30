@@ -238,6 +238,159 @@ class Graph(Fixture):
         self.assertEqual(result["phases"]["build"]["lazy"]["mode"], "full")
         self.assertEqual(self.calls(), ["build --iofail AXIOMS="])
 
+    def test_deleting_an_unimported_leaf_module_fetches_and_builds_nothing(self):
+        self.library(A=[], B=["TauCeti.A"], Leaf=[])
+        fixtures.git(self.root, "rm", "-q", "TauCeti/Leaf.lean")
+        result = self.verify(stage="build", lazy_build=True)
+        self.assertEqual(result["status"], "success", result.get("error"))
+        summary = result["phases"]["build"]["lazy"]
+        self.assertEqual(
+            (summary["mode"], summary["changed"], summary["deleted"], summary["importers"], summary["targets"]),
+            ("lazy", 0, 1, 0, 0),
+        )
+        self.assertFalse((self.root / ".lake/calls").exists())
+
+    def test_deleting_a_module_builds_its_surviving_transitive_importers(self):
+        self.library(A=[], B=["TauCeti.A"], C=["TauCeti.B"], Z=[])
+        fixtures.git(self.root, "rm", "-q", "TauCeti/A.lean")
+        fixtures.git(self.root, "commit", "-qm", "delete A")
+        result = self.verify(stage="build", lazy_build=True)
+        self.assertEqual(result["status"], "success", result.get("error"))
+        summary = result["phases"]["build"]["lazy"]
+        self.assertEqual(
+            (summary["mode"], summary["changed"], summary["deleted"], summary["importers"]),
+            ("lazy", 0, 1, 2),
+        )
+        self.assertEqual(self.calls()[-1], "build --iofail +TauCeti.B +TauCeti.C AXIOMS=")
+
+    def test_working_tree_deletion_builds_importers_while_sparse_checkout_stays_full(self):
+        self.library(A=[], B=["TauCeti.A"], Z=[])
+        (self.root / "TauCeti/A.lean").unlink()
+        result = self.verify(stage="build", lazy_build=True)
+        self.assertEqual(result["status"], "success", result.get("error"))
+        self.assertEqual(result["phases"]["build"]["lazy"]["mode"], "lazy")
+        self.assertEqual(self.calls()[-1], "build --iofail +TauCeti.B AXIOMS=")
+
+        fixtures.git(self.root, "update-index", "--skip-worktree", "TauCeti/Z.lean")
+        (self.root / "TauCeti/Z.lean").unlink()
+        sparse = self.verify(stage="build", lazy_build=True, reuse=False)
+        self.assertEqual(sparse["status"], "success", sparse.get("error"))
+        self.assertEqual(sparse["phases"]["build"]["lazy"]["mode"], "full")
+        self.assertIn("tracked sources missing", sparse["phases"]["build"]["lazy"]["reason"])
+
+    def test_assume_unchanged_hidden_deletion_keeps_the_whole_library_build(self):
+        self.library(A=[], B=["TauCeti.A"], C=[], Z=[])
+        fixtures.git(self.root, "update-index", "--assume-unchanged", "TauCeti/A.lean")
+        (self.root / "TauCeti/A.lean").unlink()
+
+        alone = self.verify(stage="build", lazy_build=True)
+        self.assertEqual(alone["status"], "success", alone.get("error"))
+        self.assertEqual(alone["phases"]["build"]["lazy"]["mode"], "full")
+        self.assertIn("tracked sources missing", alone["phases"]["build"]["lazy"]["reason"])
+        self.assertEqual(self.calls()[-1], "build --iofail AXIOMS=")
+
+        self.edit("Z")
+        with_edit = self.verify(stage="build", lazy_build=True, reuse=False)
+        self.assertEqual(with_edit["status"], "success", with_edit.get("error"))
+        self.assertEqual(with_edit["phases"]["build"]["lazy"]["mode"], "full")
+        self.assertIn("tracked sources missing", with_edit["phases"]["build"]["lazy"]["reason"])
+        self.assertEqual(self.calls()[-1], "build --iofail AXIOMS=")
+
+        # Even when another module is genuinely deleted (so `deleted` is non-empty), the hidden
+        # deletion is not in the deletion seeds and must still trigger a full build.
+        (self.root / "TauCeti/C.lean").unlink()
+        with_other_delete = self.verify(stage="build", lazy_build=True, reuse=False)
+        self.assertEqual(with_other_delete["status"], "success", with_other_delete.get("error"))
+        self.assertEqual(with_other_delete["phases"]["build"]["lazy"]["mode"], "full")
+        self.assertIn("tracked sources missing", with_other_delete["phases"]["build"]["lazy"]["reason"])
+        self.assertEqual(self.calls()[-1], "build --iofail AXIOMS=")
+
+    def test_renaming_a_module_builds_the_new_name_and_importers_of_either_name(self):
+        self.library(A=[], B=["TauCeti.A"], C=["TauCeti.B"], Z=[])
+        fixtures.git(self.root, "mv", "TauCeti/A.lean", "TauCeti/A2.lean")
+        # Before updating B, B still imports TauCeti.A and must be built so Lake catches the dangling import.
+        dangling = self.verify(stage="build", lazy_build=True)
+        self.assertEqual(dangling["status"], "success", dangling.get("error"))
+        summary = dangling["phases"]["build"]["lazy"]
+        self.assertEqual(
+            (summary["mode"], summary["changed"], summary["deleted"], summary["importers"]),
+            ("lazy", 1, 1, 2),
+        )
+        self.assertEqual(self.calls()[-1], "build --iofail +TauCeti.A2 +TauCeti.B +TauCeti.C AXIOMS=")
+
+        # Once B is updated to import TauCeti.A2, both names are still covered without building unrelated Z.
+        fixtures.write(self.root, "TauCeti/B.lean", "module\n\nimport TauCeti.A2\n\ntheorem t : True := trivial\n")
+        fixtures.git(self.root, "add", ".")
+        fixtures.git(self.root, "commit", "-qm", "rename A to A2")
+        clean = self.verify(stage="build", lazy_build=True)
+        self.assertEqual(clean["status"], "success", clean.get("error"))
+        summary = clean["phases"]["build"]["lazy"]
+        self.assertEqual(
+            (summary["mode"], summary["changed"], summary["deleted"], summary["importers"]),
+            ("lazy", 2, 1, 1),
+        )
+        self.assertEqual(self.calls()[-1], "build --iofail +TauCeti.A2 +TauCeti.B +TauCeti.C AXIOMS=")
+
+    def test_root_module_importing_a_deleted_module_is_built(self):
+        self.library(A=[], B=["TauCeti"], Z=[])
+        fixtures.write(self.root, "TauCeti.lean", "module\n\npublic import TauCeti.A\n")
+        fixtures.git(self.root, "add", ".")
+        fixtures.git(self.root, "commit", "-qm", "root")
+        self.base = fixtures.git(self.root, "rev-parse", "HEAD")
+        fixtures.git(self.root, "update-ref", "refs/remotes/origin/main", self.base)
+        os.environ["TAUCETI_VERIFY_BASE"] = self.base
+        fixtures.git(self.root, "rm", "-q", "TauCeti/A.lean")
+        result = self.verify(stage="build", lazy_build=True)
+        self.assertEqual(result["status"], "success", result.get("error"))
+        self.assertEqual(result["phases"]["build"]["lazy"]["mode"], "lazy")
+        self.assertEqual(self.calls()[-1], "build --iofail +TauCeti +TauCeti.B AXIOMS=")
+
+    def test_deletion_with_other_full_scope_reasons_keeps_the_whole_library_build(self):
+        self.library(A=[], Z=[])
+        # "TauCeti/A.lean" sorts before "lean-toolchain" and "scripts/Extra.lean", so scope["reason"]
+        # starts with "deleted module:"; the other change must still keep the whole-library build.
+        fixtures.git(self.root, "rm", "-q", "TauCeti/A.lean")
+
+        broad = self.verify(stage="build", lazy_build=True, policy="full-lint")
+        self.assertEqual(broad["phases"]["build"]["lazy"]["mode"], "full")
+        self.assertEqual(self.calls()[-1], "build --iofail AXIOMS=")
+
+        fixtures.write(self.root, "lean-toolchain", "another toolchain\n")
+        with_pin = self.verify(stage="build", lazy_build=True, reuse=False)
+        self.assertEqual(with_pin["phases"]["build"]["lazy"]["mode"], "full")
+        self.assertEqual(self.calls()[-1], "build --iofail AXIOMS=")
+        fixtures.git(self.root, "checkout", "-q", "--", "lean-toolchain")
+
+        fixtures.write(self.root, "scripts/Extra.lean", "def x := 1\n")
+        with_script = self.verify(stage="build", lazy_build=True, reuse=False)
+        self.assertEqual(with_script["phases"]["build"]["lazy"]["mode"], "full")
+        self.assertEqual(self.calls()[-1], "build --iofail AXIOMS=")
+        (self.root / "scripts/Extra.lean").unlink()
+
+        (self.root / "TauCeti/A.lean").mkdir()
+        with_dir = lazy.plan(self.root, verification.scope(self.root, self.base, "ordinary"))
+        self.assertEqual(with_dir.mode, "full")
+        (self.root / "TauCeti/A.lean").rmdir()
+
+        (self.root / "TauCeti/A.lean").symlink_to("Missing.lean")
+        with_broken_link = lazy.plan(self.root, verification.scope(self.root, self.base, "ordinary"))
+        self.assertEqual(with_broken_link.mode, "full")
+        (self.root / "TauCeti/A.lean").unlink()
+
+        fixtures.git(self.root, "checkout", "-q", "HEAD", "--", "TauCeti/A.lean")
+        fixtures.git(self.root, "rm", "-q", "TauCeti.lean")
+        root_deleted = self.verify(stage="build", lazy_build=True, reuse=False)
+        self.assertEqual(root_deleted["status"], "success", root_deleted.get("error"))
+        self.assertEqual(root_deleted["phases"]["build"]["lazy"]["mode"], "full")
+        self.assertEqual(self.calls()[-1], "build --iofail AXIOMS=")
+
+        # Older TauCetiTools scopes without broad_reasons/deleted_modules fall back safely to full.
+        legacy = lazy.plan(
+            self.root,
+            dict(mode="full", reason="deleted module: TauCeti/A.lean", modules=[], merge_base=self.base),
+        )
+        self.assertEqual(legacy.mode, "full")
+
 
 class Fetch(Fixture):
     def setUp(self):
@@ -407,6 +560,33 @@ class AllStages(Fixture):
         self.assertEqual(result["phases"]["build"]["lazy"]["targets"], 0)
         self.assertEqual(Path(self.audits[0][self.audits[0].index("--modules") + 1]).read_text(), "")
         self.assertEqual(self.audits[0][-1], "--scoped")
+
+    def test_rename_and_leaf_deletion_scope_the_audit_to_surviving_changed_modules(self):
+        fixtures.git(self.root, "checkout", "-q", "--", "TauCeti/A.lean")
+        fixtures.git(self.root, "mv", "TauCeti/A.lean", "TauCeti/A2.lean")
+        fixtures.write(self.root, "TauCeti/B.lean", "module\n\nimport TauCeti.A2\n\ntheorem t : True := trivial\n")
+        os.environ["FIXTURE_NO_TOOLS"] = "1"
+        with patch.object(verification, "module_system_scopes", return_value=True):
+            renamed = self.verify(stage="all", lazy_build=True)
+        self.assertEqual(renamed["status"], "success", renamed.get("error"))
+        self.assertEqual(renamed["phases"]["build"]["lazy"]["mode"], "lazy")
+        self.assertFalse(self.olean("Z"))
+        self.assertEqual(self.audits[0][-1], "--scoped")
+        self.assertEqual(
+            Path(self.audits[0][self.audits[0].index("--modules") + 1]).read_text(),
+            "TauCeti.A2\nTauCeti.B\n",
+        )
+
+        # Reset and test a pure leaf deletion: empty audit list, zero build targets.
+        fixtures.git(self.root, "reset", "--hard", "-q", "HEAD")
+        fixtures.git(self.root, "rm", "-q", "TauCeti/Z.lean")
+        with patch.object(verification, "module_system_scopes", return_value=True):
+            deleted = self.verify(stage="all", lazy_build=True)
+        self.assertEqual(deleted["status"], "success", deleted.get("error"))
+        self.assertEqual(deleted["phases"]["build"]["lazy"]["mode"], "lazy")
+        self.assertEqual(deleted["phases"]["build"]["lazy"]["targets"], 0)
+        self.assertEqual(self.audits[1][-1], "--scoped")
+        self.assertEqual(Path(self.audits[1][self.audits[1].index("--modules") + 1]).read_text(), "")
 
     def test_tools_that_cannot_scope_the_audit_keep_the_whole_library_build(self):
         with patch.object(verification, "module_system_scopes", return_value=False):

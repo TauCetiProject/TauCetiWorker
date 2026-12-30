@@ -30,8 +30,10 @@ The memory threshold is
 This reserves strictly more than twice the measured worst file's RSS, with a
 60% floor on smaller machines. Where the floor applies, twice-file headroom
 cannot be guaranteed. The fixed RSS constant is recorded with its measurement
-date in the helper; [measurement evidence](evidence/lean-peak-rss-2026-11-03.json)
+date in the helper; [measurement evidence](evidence/lean-peak-rss-2026-12-29.json)
 identifies the source revision, toolchain, command, coverage, and worst module.
+That measurement covers only the largest known files; the last one of every
+file is [2026-11-03](evidence/lean-peak-rss-2026-11-03.json).
 The helper does not continuously recalibrate this value.
 
 Lake uses `LEAN` to discover a prefix, then executes `<prefix>/bin/lean`.

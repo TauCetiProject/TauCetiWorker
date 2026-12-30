@@ -173,7 +173,7 @@ A round does exactly one unit of work: the first of these that applies.
 
 | Step | What it does |
 |------|--------------|
-| **Rebase** | Reconcile one of our conflicting PRs or an authenticated current-head integration repair request, including missing sources or renamed APIs after main moves. Integrate one main snapshot and validate source repair before safe push. Genuine conflict retries renew after verified progress; handoffs retain their per-PR cap. Hold labels pause recovery. |
+| **Rebase** | Reconcile one of our conflicting PRs or an authenticated current-head integration repair request, including missing sources or renamed APIs after main moves. Integrate one main snapshot and validate source repair before safe push. A conflict round on one of our own PRs whose head also has review findings that Fix would repair settles those findings in the same push. Genuine conflict retries renew after verified progress; handoffs retain their per-PR cap. Hold labels pause recovery. |
 | **Bump** | Adapt a red `bump-mathlib/` PR (the review bot opens those to move the Mathlib dependency forward) so `TauCeti/` builds against the new Mathlib. The worker never opens a bump itself. |
 | **Lint repair** | Fix `TauCeti/` on a red `lint-repair/` PR. PR builds lint only the modules a change touches, so TauCeti's daily full lint opens one of these when main carries environment-lint violations elsewhere (for example, a new simp lemma that takes an older one out of simp normal form). The worker never opens one itself. |
 | **Progress** | When the global eight-hour cadence is due and a roadmap has at least 25 new PRs, update its generated `STATUS.md` and `PROGRESS.md` through TauCetiProgress. A worker can choose a [per-roadmap strategy](docs/reference.md#progress-report-strategy) instead. |
@@ -515,7 +515,7 @@ Roadmap rounds steer toward one area, a subdirectory of the
 
   ```bash
   uv tool install git+https://github.com/TauCetiProject/TauCetiWorker
-  tauceti work --loop --full-quality --roadmap-only GRH
+  tauceti work --loop --roadmap-only GRH
   ```
 - `--roadmap-skip <area>[,<area>...]` excludes areas from both the random pick
   and the all-areas case. `--roadmap-only` wins on overlap; from an umbrella the
@@ -960,4 +960,4 @@ Use `tauceti work --self-tested` (or `self_tested = true` in a worker definition
 
 An agent whose workspace `gh` refuses `gh pr edit --body` but allows comments (some contributor sandboxes do) is told not to ask a maintainer to edit the description. For a `quality-pass` finding it posts the whole `Quality pass:` block in its reply on the finding's thread, which the rubric accepts as the author's report (TauCetiReview `runner/quality_pass_comments.py`). Forgejo rounds get no such instruction, since Forgejo lets a PR's poster edit its body.
 
-Agents run three of the PR template's quality-pass checks by default, Q1, Q2 and Q5, and begin each other line `declined — not run`. Use `tauceti work --full-quality` (or `full_quality = true` in a worker definition) to have them run all five.
+Agents run all five of the PR template's quality-pass checks by default. Use `tauceti work --not-full-quality` (or `full_quality = false` in a worker definition, or `TAUCETI_FULL_QUALITY=0`) to have them run only Q1, Q2 and Q5, the duplicate and proof-length checks, and begin each other line `declined — not run`. `--full-quality` and `full_quality = true` are still accepted: they ask for all five explicitly, and so override an inherited `TAUCETI_FULL_QUALITY=0`.

@@ -48,7 +48,9 @@ configuration has Forgejo enabled, the collector reads that Forgejo repository's
 list. A PR belongs to this host when its branch ends in one of this host's worker
 IDs (`roadmap/<slug>-fleet-<machine8>-<n>`). The first pass reads every PR, which
 backfills earlier Forgejo work; later passes, at most every five minutes, read only
-PRs updated since the previous complete pass. A Forgejo PR lands when it merges or
+PRs updated since the previous complete pass. A pass that runs out of time or fails
+resumes where it stopped, and a PR whose details cannot be read is retried with
+growing delays, up to a day, without holding up the others. A Forgejo PR lands when it merges or
 when the queue closes it under the `[Merged by Bors] - ` title. Forgejo PRs and
 their contributions are keyed by the forge-qualified repository
 (`forgejo:https://git.taucetiproject.org/taucetiproject/tauceti`), so their numbers

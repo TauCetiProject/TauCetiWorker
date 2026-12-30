@@ -24,7 +24,15 @@ from tauceti_tools.roadmap_labels import label_key
 
 from . import incidents, peer_claims
 from .bump_push import service as bump_push_service
-from .config import Config, log, progress_skip, progress_strategy, roadmap_only, roadmap_skip
+from .config import (
+    Config,
+    log,
+    own_branches,
+    progress_skip,
+    progress_strategy,
+    roadmap_only,
+    roadmap_skip,
+)
 from .config import max_open_prs as configured_max_open_prs
 from .constants import (
     AUTO_STAGES,
@@ -654,8 +662,8 @@ def _file_review_candidate(sv, counters, p, c) -> None:
         reason = f"review errored {c.attempts} times without completing a review"
         sv.review_capped.append(p.number)
         # The fleet's own PRs close at the cap (a model-free unit, dispatch -> _close_review_capped_pr);
-        # anyone else's just get no more review rounds from this host.
-        if owns_pr(sv, p) and counters.read(review_cap_close_key(p.number)) <= time.time():
+        # anyone else's, or one outside TAUCETI_OWN_BRANCHES, just get no more review rounds from this host.
+        if owns_pr(sv, p) and own_branch(p) and counters.read(review_cap_close_key(p.number)) <= time.time():
             sv.reviewable.actionable.append(replace(c, reason=reason, close_at_review_cap=True))
             return
     else:
@@ -890,6 +898,7 @@ class Survey:
     bump: WorkKind = field(default_factory=lambda: WorkKind("bump"))  # broken bump-mathlib PRs
     lint_repair: WorkKind = field(default_factory=lambda: WorkKind("lint-repair"))  # full-lint repair PRs
     progress: WorkKind = field(default_factory=lambda: WorkKind("progress"))  # a roadmap report is due
+    audit: WorkKind = field(default_factory=lambda: WorkKind("audit"))  # a section audit may run
     overlap_scan: WorkKind = field(default_factory=lambda: WorkKind("overlap-scan"))
     overlap_fix: WorkKind = field(default_factory=lambda: WorkKind("overlap-fix"))
     me_login: str = ""
@@ -975,6 +984,7 @@ class Survey:
             "bump": self.bump,
             "lint-repair": self.lint_repair,
             "progress": self.progress,
+            "audit": self.audit,
             "overlap-scan": self.overlap_scan,
             "overlap-fix": self.overlap_fix,
         }[name]
@@ -1464,7 +1474,7 @@ def survey(
         from .source_survey import inventory_survey, worker_survey
 
         consumer = worker_survey if getattr(gh, "worker_capable", False) is True else inventory_survey
-        runtime = {"rs": rs, "counters": counters} if consumer is worker_survey else {}
+        runtime = {"rs": rs, "counters": counters, "progress": progress} if consumer is worker_survey else {}
         return consumer(
             cfg,
             gh,
@@ -1531,14 +1541,27 @@ def survey(
         sv.errors.append(str(e))
         return sv
     prs = [PRInfo.from_json(d) for d in raw]
+    own = own_branches()
     if count_all_roadmaps:
-        counts = getattr(compact, "author_counts", None)
-        all_prs = prs if not available else ([] if counts is not None else [PRInfo.from_json(d) for d in gh.open_prs()])
+        # The compact survey's per-author totals carry no branch names, so a branch scope counts
+        # from the open-PR listing.
+        totals = getattr(compact, "author_counts", None)
+        counts = None if own else totals
+        all_prs = prs if not available else []
+        if available and counts is None:
+            try:
+                all_prs = [PRInfo.from_json(d) for d in gh.open_prs()]
+            except GitHubError as e:
+                if not own:
+                    raise
+                # The login's unscoped total bounds the scoped count; with neither, author nothing.
+                counts = {me(): totals.get(me(), 0) if totals is not None else sv.max_open_prs}
+                log(f"Open-PR listing unavailable; bounding the branch-scoped authoring count ({e})")
         sv._automatic_open_count = (
             counts.get(me(), 0)
             if counts is not None
             else roadmap_open_count(
-                [p for p in all_prs if not p.is_draft and p.author == me()], "auto", sv.roadmap_skip
+                [p for p in all_prs if not p.is_draft and p.author == me() and own_branch(p)], "auto", sv.roadmap_skip
             )
         )
     if deep:
@@ -1578,6 +1601,12 @@ def survey(
             }
         )
     return sv
+
+
+def own_branch(pr: PRInfo) -> bool:
+    """Whether `TAUCETI_OWN_BRANCHES` leaves this PR's head branch to this worker's maintenance."""
+    own = own_branches()
+    return own is None or own.search(pr.head_ref) is not None
 
 
 def classify_survey(
@@ -1623,11 +1652,12 @@ def classify_survey(
     ]
     me_login = sv.me_login or me()
     sv.me_login = me_login
-    mine = [p for p in nondraft if sv.authored(p)]
+    maintained = [p for p in nondraft if own_branch(p)]
+    mine = [p for p in maintained if sv.authored(p)]
     # Tend our own PRs, plus bot PRs hosted on canonical when this identity can push there. Only query
     # that permission while such a bot PR is open; an unknown result skips optional bot work this round.
     bot_on_canonical = bool(enabled & {"rebase", "fix", "fix-ci", "bump", "lint-repair"}) and any(
-        p.author_is_bot and p.head_owner == TAUCETI_OWNER for p in nondraft
+        p.author_is_bot and p.head_owner == TAUCETI_OWNER for p in maintained
     )
     tend_bot = supports_external_repair and bot_on_canonical and can_push(TAUCETI) is True
     # Without push access, automatic bumps can still be tended when the queue service pushes their
@@ -1635,7 +1665,7 @@ def classify_survey(
     tend_bumps = tend_bot or (supports_external_repair and bot_on_canonical and bool(bump_push_service()))
     tended = [
         p
-        for p in nondraft
+        for p in maintained
         if (
             sv.owns(p)
             or (tend_bot and p.author_is_bot and p.head_owner == TAUCETI_OWNER)
@@ -2121,6 +2151,11 @@ def classify_survey(
         due, reason = progress_due(cfg, counters)
         c = Candidate(0, "", reason or "progress report")
         (sv.progress.actionable if due else sv.progress.suppressed).append(c)
+    if deep and "audit" in enabled:
+        from .audit_round import audit_due
+
+        due, reason = audit_due(cfg, counters)
+        (sv.audit.actionable if due else sv.audit.suppressed).append(Candidate(0, "", reason))
 
     if deep and enabled & {"overlap-scan", "overlap-fix"}:
         _report_progress(progress, "checking overlaps")
@@ -2197,6 +2232,7 @@ LANDING_TIERS = {
     "rebase": 1,
     "lint-repair": 2,
     "progress": 2,
+    "audit": 2,
     "fix-ci": 2,
     "fix": 2,
     "review": 3,
