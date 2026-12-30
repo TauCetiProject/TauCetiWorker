@@ -2373,6 +2373,8 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         observation("unconfirmed")
         log(f"  {stage} #{c.pr}: outcome unconfirmed; continuing normal scheduling")
     if rc == 0 and stage in PROGRESS_GUARDED and progress is False:
+        if stage == "roadmap" and (assignment := getattr(c, "target_assignment", None)) is not None:
+            _cool_down_target(w.cfg.state, *assignment)
         tgt = f" #{c.pr}" if c.pr else ""
         reason = (
             f"{stage}{tgt}: the agent finished but nothing landed on GitHub (no push, new PR, or "
@@ -4895,6 +4897,37 @@ def random_roadmap_area(w, *, focus=None, fallback=True) -> str | None:
 
 MAX_TARGET_TRIES = 8  # per round; each one is a search and a push to the claim repository
 TARGET_SCAN = "target-scan.json"  # in the worker's state directory: where the next round's tries start
+TARGET_COOLDOWN_S = 30 * 60
+
+
+def _target_cooldown_file(state: Path, path: Path) -> Path:
+    key = hashlib.sha256(os.fsencode(path)).hexdigest()[:16]
+    return state / f"target-cooldown-{key}.json"
+
+
+def _target_cooldowns(record: Path, now: float) -> dict[str, float]:
+    try:
+        until = json.loads(record.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(until, dict):
+        return {}
+    return {
+        key: value
+        for key, value in until.items()
+        if isinstance(value, (int, float)) and now < value <= now + TARGET_COOLDOWN_S
+    }
+
+
+def _cool_down_target(state: Path, path: Path, name: str) -> None:
+    record = _target_cooldown_file(state, path)
+    now = time.time()
+    until = _target_cooldowns(record, now)
+    until[name] = now + TARGET_COOLDOWN_S
+    try:
+        atomic_json(record, until)
+    except OSError as error:
+        log(f"target list: cannot record cooldown for {name} ({error})")
 
 
 def _scan_start(state: Path, path: Path) -> tuple[str, str] | None:
@@ -5102,6 +5135,10 @@ def assign_target(
         elsewhere = inventory_keys(getattr(w, "cross_source_targets", None) or ())
         live = overlay_live(live, elsewhere, set())
         offered = candidates(live, only, skip, within)
+        cooling = _target_cooldowns(_target_cooldown_file(w.cfg.state, path), time.time())
+        offered = [item for item in offered if f"{item.area}/{item.slug}" not in cooling]
+        if not offered:
+            raise TargetsPassedOver(f"roadmap: targets of {path.name} are cooling down after no-progress rounds")
         resume = _scan_start(w.cfg.state, path)
         start = next((i for i, it in enumerate(offered) if (it.area, it.slug) == resume), 0)
         order = offered[start:] + offered[:start]
@@ -5294,6 +5331,7 @@ def authoring_claim_lease() -> int:
 
 
 def do_roadmap(w, sv, c, opts, bubble) -> int:
+    c.target_assignment = None
     os.environ["TAUCETI_VERIFY_POLICY"] = "ordinary"
     only = c.reason or "any"
     skip = roadmap_skip()
@@ -5351,6 +5389,7 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
                 only = goal_fallback_area(w, goal_name, listed, only, skip, within)
         if item is not None:
             only = item.area
+            c.target_assignment = (targets_path, f"{only}/{item.slug}")
             report_runtime(target=f"new PR (target: {only}/{item.slug})", roadmap_target=f"{only}/{item.slug}")
     if open_work or (goal_name is None and targets_path is None):
         if umbrella is not None:
