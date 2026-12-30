@@ -77,7 +77,11 @@ CALL_SITES = {
     "rebase-findings.md": dict(PR=123),
     "bump.md": dict(FIXLIKE, SCOPE_POLICY="bump"),
     "lint-repair.md": dict(FIXLIKE, SCOPE_POLICY="lint-repair"),
-    "local-verification.md": dict(SCOPE_POLICY="ordinary", LOCAL_CHECKS="/bin/tauceti-local-checks"),
+    "local-verification.md": dict(
+        SCOPE_POLICY="ordinary",
+        CODEX_WAIT="Wait on the session.",
+        LOCAL_CHECKS="/bin/tauceti-local-checks",
+    ),
     "roadmap.md": dict(
         ONLY="CFSGStatement",
         SKIP="none",

@@ -47,6 +47,8 @@ check(
         'model_reasoning_summary="detailed"',
         "-c",
         "show_raw_agent_reasoning=false",
+        "-c",
+        "background_terminal_max_timeout=14400000",
         "--sandbox",
         "danger-full-access",
         "--skip-git-repo-check",
@@ -500,7 +502,8 @@ check(
     tc.agent_inner_cmd("codex"),
     "env OPENAI_API_KEY= ANTHROPIC_API_KEY= codex exec --json --model gpt-6.2-sol "
     "-c 'model_reasoning_effort=\"high\"' -c 'model_reasoning_summary=\"detailed\"' "
-    "-c show_raw_agent_reasoning=false --sandbox danger-full-access --skip-git-repo-check "
+    "-c show_raw_agent_reasoning=false -c background_terminal_max_timeout=14400000 "
+    "--sandbox danger-full-access --skip-git-repo-check "
     '"$(cat /opt/round/prompt.txt)"',
 )
 check(

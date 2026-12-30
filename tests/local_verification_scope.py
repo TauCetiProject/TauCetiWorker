@@ -316,6 +316,10 @@ def main():
         with patch.dict(os.environ, TAUCETI_VERIFY_HELPER=helper, TAUCETI_SELF_TESTED="1"):
             text = tc.agents.local_verification("ordinary")
             check(
+                f"Codex helper={helper}: long-poll the existing session",
+                '`write_stdin` with `chars=""` and `yield_time_ms=14400000`' in text,
+            )
+            check(
                 f"self-tested helper={helper}: label the PR after verification",
                 "Apply the `self-tested` label to the PR" in text
                 and "gh-safe-pr-create" in text

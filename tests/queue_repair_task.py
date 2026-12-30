@@ -3277,6 +3277,8 @@ class Providers(Fixture):
                 'model_reasoning_summary="detailed"',
                 "-c",
                 "show_raw_agent_reasoning=false",
+                "-c",
+                "background_terminal_max_timeout=14400000",
                 "--sandbox",
                 "danger-full-access",
                 "--skip-git-repo-check",
