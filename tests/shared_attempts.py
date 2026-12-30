@@ -6,6 +6,7 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 # isort: split
 import contextlib
 import errno
+import fcntl
 import importlib
 import os
 import stat
@@ -733,6 +734,238 @@ class SharedAttemptsTests(unittest.TestCase):
                     spend(worker)
                     (self.shared / name).unlink()
 
+    def attempt(self, counters, *names):
+        """One attempt charged to `names` that ran to its end."""
+        saved = counters.checkpoint(names)
+        self.assertTrue(counters.charge(dict.fromkeys(names)))
+        counters.settle(saved)
+
+    @contextlib.contextmanager
+    def peer_acts_after_the_read_of(self, name, action):
+        """Run a peer's `action` right after the next read of the file `name`: at once if the directory's
+        lock is free then, else when the block ends, since the peer would have waited for the lock."""
+        real, reads, acted = Path.read_text, [], []
+
+        def act():
+            acted.append(True)
+            action()
+
+        def read_text(path, *args, **kwargs):
+            text = real(path, *args, **kwargs)
+            if path.name == name and not reads:
+                reads.append(path)
+                directory = os.open(path.parent, os.O_RDONLY)
+                try:
+                    fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    free = True
+                except BlockingIOError:
+                    free = False
+                finally:
+                    os.close(directory)
+                if free:
+                    act()
+            return text
+
+        with patch.object(Path, "read_text", read_text):
+            yield
+        self.assertTrue(reads, name)
+        if not acted:
+            act()
+
+    def test_a_charge_between_the_reads_of_a_reset_budget_does_not_make_it_spent(self):
+        for stage, name in (("fix", FIX), ("rebase", "rebase-pr-7")):
+            done = survey_mod.COMPLETED_PREFIX + name
+            for read in (done, name):
+                with self.subTest(stage=stage, read=read):
+                    first, second = self.counters("first"), self.counters("second")
+                    closer = SimpleNamespace(counters=self.counters("closer"))
+                    candidate = SimpleNamespace(pr=7, head=HEAD, rebase_budget_key="rebase-pr-7")
+                    for _ in range(3):
+                        self.attempt(first, name)
+                    self.assertTrue(work_units._budget_spent(stage, closer, candidate))
+                    # An operator gives one attempt back, and a peer starts it: two have completed.
+                    (self.shared / name).write_text("2")
+                    with self.peer_acts_after_the_read_of(read, lambda second=second, name=name: second.incr(name)):
+                        self.assertFalse(work_units._budget_spent(stage, closer, candidate))
+                    self.assertFalse(work_units._budget_spent(stage, closer, candidate))
+                    self.assertEqual([self.number(self.shared / file) for file in (name, done)], ["3", "2"])
+                    for file in (name, done):
+                        (self.shared / file).unlink()
+
+        # Nor do the first charges of a new budget make the attempt in progress at its reset the last.
+        first, second = self.counters("first"), self.counters("second")
+        for _ in range(2):
+            self.attempt(first, FIX)
+        self.assertTrue(first.charge({FIX: 3}))
+        self.assertEqual(survey_mod.completed_attempts(first, FIX, charged=True), 2)
+        (self.shared / FIX).unlink()
+        with self.peer_acts_after_the_read_of(
+            survey_mod.COMPLETED_PREFIX + FIX, lambda: [second.incr(FIX) for _ in range(3)]
+        ):
+            self.assertEqual(survey_mod.completed_attempts(first, FIX, charged=True), 0)
+        self.assertEqual(survey_mod.completed_attempts(first, FIX, charged=True), 0)
+
+    def test_the_last_check_before_a_closure_reads_one_moment_of_the_budget(self):
+        first, second = self.counters("first"), self.counters("second")
+        for _ in range(survey_mod.MAX_FIX_ATTEMPTS):
+            self.attempt(first, FIX)
+        pr = SimpleNamespace(
+            number=7, author="me", automatic_bump=False, head_ref="feature", head_owner="me", head_repo="TauCeti"
+        )
+        sv = SimpleNamespace(open_prs=[pr], me_login="me")
+        live = {"state": "OPEN", "headRefOid": HEAD, "author": {"login": "me"}, "labels": [], "isDraft": False}
+        candidate = survey_mod.Candidate(7, HEAD, final_resolution=True)
+
+        def close(during_the_fresh_reads):
+            """`_close_spent_pr`, and whether it closed the PR."""
+            views = [live, {"state": "CLOSED"}]
+
+            def pr_view(*_args):
+                if len(views) == 2:
+                    during_the_fresh_reads()
+                return views.pop(0)
+
+            worker = SimpleNamespace(
+                counters=self.counters("closer"),
+                claims=Mock(begin_branch_work=Mock(return_value=True), held=("branch/7", "claims"), lost=None),
+                gh=SimpleNamespace(pr_view=pr_view, repo="TauCetiProject/TauCeti"),
+                rs=Mock(),
+            )
+            with (
+                patch.object(work_units, "_still_actionable", return_value=True),
+                patch.object(work_units, "report_runtime"),
+                patch.object(work_units, "gh_run") as run,
+            ):
+                rc = work_units._close_spent_pr(worker, sv, candidate)
+            return rc, run.called
+
+        with contextlib.ExitStack() as stack:
+
+            def reset_and_repair():
+                (self.shared / FIX).write_text("2")
+                done = survey_mod.COMPLETED_PREFIX + FIX
+                stack.enter_context(self.peer_acts_after_the_read_of(done, repair))
+
+            def repair():
+                self.assertTrue(second.charge({FIX: survey_mod.MAX_FIX_ATTEMPTS}))
+
+            self.assertEqual(close(reset_and_repair), (None, False))
+        # The third repair ends without a push: now three attempts have completed.
+        second.settle({FIX: (0, {})})
+        self.assertEqual(close(lambda: None), (0, True))
+
+    def test_a_rebase_budget_renewed_while_it_is_checked_closes_nothing(self):
+        first, second = self.counters("first"), self.counters("second")
+        first.observe_rebase_progress(replace(healthy(), build_status_at=100), handoff=False)
+        key = first.rebase_budget_key(7)
+        for _ in range(survey_mod.MAX_REBASE_ATTEMPTS - 1):
+            self.attempt(first, key)
+        last = first.checkpoint((key,))
+        self.assertTrue(first.charge({key: survey_mod.MAX_REBASE_ATTEMPTS}))
+        closer = SimpleNamespace(counters=self.counters("closer"))
+        candidate = SimpleNamespace(pr=7, head=HEAD, rebase_budget_key=key)
+
+        def renewed():
+            # The last attempt's push turns green, a peer records it, and only then does the attempt end.
+            second.observe_rebase_progress(replace(healthy(), head_oid="b" * 40, build_status_at=200), handoff=False)
+            first.settle(last)
+
+        with self.peer_acts_after_the_read_of("rebase-progress-7.json", renewed):
+            self.assertFalse(work_units._budget_spent("rebase", closer, candidate))
+        self.assertFalse(work_units._budget_spent("rebase", closer, candidate))
+        self.assertEqual(survey_mod.completed_attempts(closer.counters, key), survey_mod.MAX_REBASE_ATTEMPTS)
+
+    def test_a_completed_count_a_charge_could_not_read_does_not_outlive_a_reset(self):
+        first, second, fresh = (self.counters(name) for name in ("first", "second", "fresh"))
+        done = self.shared / (survey_mod.COMPLETED_PREFIX + FIX)
+        for _ in range(3):
+            self.attempt(first, FIX)
+        (self.shared / FIX).write_text("2")
+        saved = second.checkpoint((FIX,))
+        with self.unreadable(done.name):
+            self.assertTrue(second.charge({FIX: 3}))
+        # Readable again, the three attempts from before the reset would close the PR on the running repair.
+        self.assertLess(survey_mod.completed_attempts(fresh, FIX), 3)
+        second.settle(saved)
+        self.assertLess(survey_mod.completed_attempts(fresh, FIX), 3)
+
+    def record_spent_budgets(self, counters, sv, stage):
+        """The attempts that `budget-spent` records of PR 7 name after a round that surveyed `sv`."""
+        with patch.dict(os.environ, {"TAUCETI_INCIDENTS_DIR": str(self.root / "incidents")}):
+            worker = SimpleNamespace(gh=None, counters=counters)
+            work_units.note_spent_budgets(worker, sv, SimpleNamespace(dry_run=False, prs=()))
+            records = incidents.find(incidents.BUDGET_SPENT, incidents.subject(stage, 7, None))
+        return [record["detail"].split("; ")[-1] for record in records]
+
+    def test_a_budget_is_recorded_as_spent_only_on_completed_attempts(self):
+        per_head, per_pr = "ci-7-" + HEAD[:12], "ci-pr-7"
+        for stage, names, limit, used in (
+            ("fix", (FIX,), survey_mod.MAX_FIX_ATTEMPTS, "3/3 attempts used"),
+            ("rebase", ("rebase-pr-7",), survey_mod.MAX_REBASE_ATTEMPTS, "3/3 attempts used"),
+            (
+                "fix-ci",
+                (per_head, per_pr),
+                survey_mod.MAX_CI_ATTEMPTS,
+                "3/3 attempts used at this head, 3/5 on the PR",
+            ),
+            ("fix-ci", (per_pr,), survey_mod.MAX_CI_PR_ATTEMPTS, "0/3 attempts used at this head, 5/5 on the PR"),
+        ):
+            with self.subTest(stage=stage, counters=names):
+                first, second, surveyor = (self.counters(worker) for worker in ("first", "second", "surveyor"))
+                name, done = names[0], survey_mod.COMPLETED_PREFIX + names[0]
+                candidate = survey_mod.Candidate(
+                    7, HEAD, "suppressed", attempts=limit, budget=3, rebase_budget_key="rebase-pr-7"
+                )
+                # What a survey that found the last attempt charged goes on to record.
+                sv = survey_mod.Survey(worker_id="test")
+                sv.kind(stage).suppressed.append(candidate)
+
+                def recorded(surveyor=surveyor, sv=sv, stage=stage):
+                    return self.record_spent_budgets(surveyor, sv, stage)
+
+                def repair(second=second, name=name):
+                    second.incr(name)
+
+                for _ in range(limit - 1):
+                    self.attempt(first, *names)
+                # A peer's last attempt is in progress, then handed back.
+                self.assertTrue(second.charge(dict.fromkeys(names, limit)))
+                self.assertEqual(recorded(), [])
+                work_units._refund(SimpleNamespace(counters=second), names)
+                self.assertEqual(recorded(), [])
+                # The last attempt completes, an operator gives one back, and a peer starts it.
+                self.attempt(second, *names)
+                (self.shared / name).write_text(str(limit - 1))
+                with self.peer_acts_after_the_read_of(done, repair):
+                    self.assertEqual(recorded(), [])
+                self.assertEqual(recorded(), [])
+                second.settle({name: (0, {})})
+                self.assertEqual(recorded(), [used])
+            for path in (*self.shared.iterdir(), *(self.root / "incidents").glob("*.json")):
+                path.unlink()
+
+    def test_a_rebase_budget_renewed_after_the_survey_is_not_recorded_as_spent(self):
+        first, surveyor = self.counters("first"), self.counters("surveyor")
+        for _ in range(survey_mod.MAX_REBASE_ATTEMPTS):
+            self.attempt(first, "rebase-pr-7")
+        bot = {"author": "app/bot", "author_is_bot": True, "head_owner": survey_mod.TAUCETI_OWNER}
+        pr = replace(healthy(), build_success=False, **bot)
+
+        def survey(pr):
+            sv = survey_mod.Survey(worker_id="test", me_login="me", open_prs=[pr])
+            gh = SimpleNamespace(rebase_requested=lambda *_args: True)
+            with patch.object(survey_mod, "can_push", return_value=True):
+                survey_mod.classify_survey(None, gh, None, surveyor, sv, enabled={"rebase"}, pending=set())
+            self.assertEqual([c.pr for c in sv.rebaseable.suppressed], [7])
+            return sv
+
+        conflicting = survey(replace(pr, mergeable="CONFLICTING"))
+        first.observe_rebase_progress(replace(healthy(), head_oid="b" * 40, build_status_at=100), handoff=False)
+        self.assertEqual(self.record_spent_budgets(surveyor, conflicting, "rebase"), [])
+        # A requested integration repair keeps the per-PR budget, which no checkpoint renews.
+        requested = survey(replace(pr, labels=("needs-rebase",)))
+        self.assertEqual(self.record_spent_budgets(surveyor, requested, "rebase"), ["3/3 attempts used"])
+
     def test_an_attempt_in_progress_at_a_reset_stays_out_of_the_new_budget(self):
         candidate = SimpleNamespace(pr=7, head=HEAD)
         counter, done = self.shared / FIX, self.shared / (survey_mod.COMPLETED_PREFIX + FIX)
@@ -972,7 +1205,7 @@ class SharedAttemptsTests(unittest.TestCase):
         counters = self.counters("first")
         for number in (7, 8):
             for _ in range(survey_mod.MAX_CI_PR_ATTEMPTS):
-                counters.incr(f"ci-pr-{number}")
+                self.attempt(counters, f"ci-pr-{number}")
         red = [replace(healthy(number), build_success=False, build_failed=True) for number in (7, 8)]
         sv = survey_mod.Survey(worker_id="test", me_login="me", open_prs=red)
         survey_mod.classify_survey(None, None, None, counters, sv, enabled={"fix-ci"}, pending=set())

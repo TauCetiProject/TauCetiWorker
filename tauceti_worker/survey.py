@@ -122,12 +122,13 @@ def settle_counters(counters, saved: SavedCounters) -> None:
         settle(saved)
 
 
-def completed_attempts(counters, name: str, *, charged: bool = False) -> int:
+def completed_attempts(counters, name: str, *, charged: bool = False, rebase_pr: int | None = None) -> int:
     """Attempts on `name` whose stage has finished: a peer's attempt still in progress may yet be refunded.
-    `charged`: the calling stage has charged its own attempt to `name`, which is left out."""
+    `charged`: the calling stage has charged its own attempt to `name`, which is left out. `rebase_pr`:
+    the pull request whose rebase budget `name` was; none count once a checkpoint has renewed that budget."""
     completed = getattr(counters, "completed", None)
     if completed:
-        return completed(name, charged=charged)
+        return completed(name, charged=charged, rebase_pr=rebase_pr)
     return max(0, counters.read(name) - charged)
 
 
@@ -241,7 +242,7 @@ class Counters:
         if change < 0:
             change = -min(-change, stored, added.get(generation, 0))
         if change > 0:
-            self._drop_stale_completions(name, stored)
+            self._drop_stale_completions(name, stored, generation)
             generation = generation or secrets.token_hex(8)
         if change:
             stored += change
@@ -254,19 +255,21 @@ class Counters:
         """This process's net charge to `name` in `generation` since `checkpoint` saved `charges`."""
         return self._added.get(name, {}).get(generation, 0) - charges.get(generation, 0)
 
-    def _drop_stale_completions(self, name: str, stored: int) -> None:
+    def _drop_stale_completions(self, name: str, stored: int, generation: str) -> None:
         """Lower `name`'s completed count to the `stored` attempts charged to it. More than that were
         completed only before someone reset the counter, by deleting its file or lowering its number,
         and would count as attempts of the new budget once enough new ones are charged."""
         done = COMPLETED_PREFIX + name
-        if not stored:
-            (self._store(done) / done).unlink(missing_ok=True)
-            return
-        try:
-            if self._read(done) > stored:
-                self._atomic_write(done, str(stored))
-        except AttemptsUnavailable:
-            pass  # `completed` takes it for 0, and `settle` leaves it alone
+        if stored:
+            try:
+                if self._read(done) > stored:
+                    self._atomic_write(done, str(stored))
+                return
+            except AttemptsUnavailable:
+                if generation:
+                    return  # not reset, so not stale: `completed` takes it for 0, and `settle` leaves it alone
+                # It may hold too many, and be readable again once new attempts are charged.
+        (self._store(done) / done).unlink(missing_ok=True)
 
     def checkpoint(self, names) -> SavedCounters:
         """Each counter's value and this process's net charges to it, for `restore` and `settle`."""
@@ -306,19 +309,42 @@ class Counters:
             except AttemptsUnavailable as error:
                 log(f"  {error}; the finished attempt is not recorded")
 
-    def completed(self, name: str, *, charged: bool = False) -> int:
-        """In the shared directory, the attempts whose stage has settled; otherwise the counter itself,
-        less the caller's own unfinished attempt when it has `charged` one. A shared counter that was
-        reset leaves its `done-` count behind until the next charge, so no more attempts are completed
-        than the counter holds. A count that cannot be read is 0: it closes no pull request and makes
-        no attempt the last."""
+    def completed(self, name: str, *, charged: bool = False, rebase_pr: int | None = None) -> int:
+        """`completions` of one counter. A count that cannot be read is 0: it closes no pull request
+        and makes no attempt the last."""
         try:
-            if self._store(name) is self.state:
-                return max(0, self.read(name) - charged)
-            done = self._read(COMPLETED_PREFIX + name)
-            return max(0, min(done, self._read(name) - charged))
+            return self.completions((name,), charged=charged, rebase_pr=rebase_pr)[name]
         except AttemptsUnavailable:
             return 0
+
+    def completions(self, names, *, charged: bool = False, rebase_pr: int | None = None) -> dict[str, int]:
+        """In the shared directory, the attempts on each counter whose stage has settled; otherwise the
+        counter itself, less the caller's own unfinished attempt when it has `charged` one. A shared
+        counter that was reset leaves its `done-` count behind until the next charge, so no more attempts
+        are completed than the counter holds. With `rebase_pr`, none are unless `names` holds the rebase
+        budget that pull request has now.
+
+        Everything is read under one lock. Read one by one, a `done-` count from before a reset and a
+        charge made after it could add up to a spent budget that never was; so could a rebase budget's
+        key, once a checkpoint has renewed it, and an attempt that ended after that."""
+        shared = any(self._store(name) is not self.state for name in names)
+        try:
+            with self._locked() if shared else contextlib.nullcontext():
+                if rebase_pr is not None and self.rebase_budget_key(rebase_pr) not in names:
+                    return dict.fromkeys(names, 0)
+                return {name: self._completed(name, charged) for name in names}
+        except OSError as error:
+            raise AttemptsUnavailable(f"shared attempt directory is unavailable ({error.strerror})") from None
+
+    def _completed(self, name: str, charged: bool) -> int:
+        count = self._read(name) - charged
+        if self._store(name) is not self.state:
+            count = min(count, self._read(COMPLETED_PREFIX + name))
+        return max(0, count)
+
+    def shares(self, name: str) -> bool:
+        """Whether other workers charge and refund `name` too."""
+        return self._store(name) is not self.state
 
     def _make_shared(self) -> None:
         self._shared_root.mkdir(parents=True, exist_ok=True)
@@ -719,6 +745,7 @@ class Candidate:
     ready_at: int | None = None  # when this exact review unit became actionable
     preferred_reviewer: str = ""  # latest scoreboard publisher; gets a short first refusal
     rebase_budget_key: str = ""  # immutable budget chosen by this survey, including its verified progress epoch
+    rebase_handoff: bool = False  # a requested integration repair: its per-PR budget is never renewed
     budget_unread: bool = False  # attempts set to the cap only because the stored count could not be read
     foreign_repair_base: str = ""  # explicit one-PR operator scope; never adds the fork to other stages
     import_repair: bool = False  # keep ordinary CI on every publication from the import-only route
@@ -1626,7 +1653,7 @@ def classify_survey(
                 if pending_handoff
                 else "authenticated request for integration repair"
             )
-        c = Candidate(p.number, p.head_oid, reason)
+        c = Candidate(p.number, p.head_oid, reason, rebase_handoff=bool(handoff))
         if foreign:
             c.foreign_repair_base = integration
             c.reason = "explicitly scoped foreign-fork integration repair"

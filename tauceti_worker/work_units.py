@@ -171,7 +171,6 @@ from .survey import (
     Candidate,
     Counters,
     PRInfo,
-    RebaseBudgetUnavailable,
     Survey,
     age_spread,
     bump_prs,
@@ -1404,7 +1403,8 @@ def log_round_file_changes(cfg: Config, pre_head: str | None) -> None:
 def note_spent_budgets(w: Worker, sv: Survey, opts: RoundOpts) -> None:
     """Leave a `budget-spent` record for each repair candidate the survey suppressed with its
     attempts used up, within the round's `--pr` scope and not under `--dry-run`. A candidate whose
-    attempt count could not be read, by the survey or here, is not recorded."""
+    attempt count could not be read, by the survey or here, is not recorded, nor is one whose shared
+    budget is not spent in completed attempts."""
     if incidents.directory() is None or opts.dry_run:
         return
     targets = frozenset(getattr(opts, "prs", ()) or ())
@@ -1414,17 +1414,42 @@ def note_spent_budgets(w: Worker, sv: Survey, opts: RoundOpts) -> None:
                 continue
             repository, repository_id = _incident_source(w, c)
             if (not targets or c.pr in targets) and not incidents.declined(stage, c.pr, c.head, repository):
-                detail = f"{c.reason}; {c.attempts}/{c.budget} attempts used"
+                try:
+                    used = _spent_attempts(stage, w, c)
+                except AttemptsUnavailable as error:
+                    log(f"  {stage} #{c.pr}: {error}; not recording a spent budget")
+                    continue
+                if not used:
+                    continue
+                detail = f"{c.reason}; {used[0]}/{c.budget} attempts used"
                 if stage == "fix-ci":
-                    try:
-                        per_pr = w.counters.read(f"ci-pr-{c.pr}")
-                    except AttemptsUnavailable as error:
-                        log(f"  {stage} #{c.pr}: {error}; not recording a spent budget")
-                        continue
-                    detail += f" at this head, {per_pr}/{MAX_CI_PR_ATTEMPTS} on the PR"
+                    detail += f" at this head, {used[1]}/{MAX_CI_PR_ATTEMPTS} on the PR"
                 incidents.note_budget_spent(
                     stage, c.pr, c.head, detail, repository=repository, repository_id=repository_id
                 )
+
+
+def _spent_attempts(stage: str, w: Worker, c: Candidate) -> tuple[int, ...]:
+    """The attempts used at `c`'s head and, for fix-ci, on its PR; empty when no budget of `c` is spent.
+
+    The survey's counts are enough for a worker's own budget. Shared counters may have moved since: a peer
+    refunded an attempt or recorded a checkpoint that renews the rebase budget, or an operator reset it. An
+    attempt still in progress may be refunded yet. So they are counted again, in completed attempts and all
+    at one moment."""
+    head = c.head[:12]
+    names = {
+        "rebase": (c.rebase_budget_key,),
+        "fix": (f"fix-{c.pr}-{head}",),
+        "fix-ci": (f"ci-{c.pr}-{head}", f"ci-pr-{c.pr}"),
+    }[stage]
+    shares = getattr(w.counters, "shares", None)
+    if not shares or not shares(names[0]):
+        return (c.attempts, *(w.counters.read(name) for name in names[1:]))
+    renewable = stage == "rebase" and not c.rebase_handoff
+    completed = w.counters.completions(names, rebase_pr=c.pr if renewable else None)
+    used = tuple(completed[name] for name in names)
+    limits = (c.budget, MAX_CI_PR_ATTEMPTS)
+    return used if any(count >= limit for count, limit in zip(used, limits, strict=False)) else ()
 
 
 def _incident_source(w, c) -> tuple:
@@ -3365,17 +3390,11 @@ def _budget_spent(stage, w, c) -> bool:
     shared counters may yet be refunded, so it never closes a PR."""
     if stage == "fix":
         return completed_attempts(w.counters, f"fix-{c.pr}-{c.head[:12]}") >= MAX_FIX_ATTEMPTS
-    key_for = getattr(w.counters, "rebase_budget_key", None)
-    try:
-        # A verified progress checkpoint since the survey starts a new budget under a new key.
-        key = key_for(c.pr) if key_for else f"rebase-pr-{c.pr}"
-        return (
-            bool(c.rebase_budget_key)
-            and key == c.rebase_budget_key
-            and completed_attempts(w.counters, key) >= MAX_REBASE_ATTEMPTS
-        )
-    except RebaseBudgetUnavailable:
-        return False
+    # A verified progress checkpoint since the survey starts a new budget under a new key.
+    return (
+        bool(c.rebase_budget_key)
+        and completed_attempts(w.counters, c.rebase_budget_key, rebase_pr=c.pr) >= MAX_REBASE_ATTEMPTS
+    )
 
 
 def _claim_held(w, pr) -> bool:
