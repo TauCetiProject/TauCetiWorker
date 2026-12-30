@@ -210,6 +210,20 @@ with tempfile.TemporaryDirectory() as tmp:
 
 with patch("tauceti_worker.github_state.read", return_value=(True, {"contract": "future", "data": []})):
     assert read_survey("org/repo") == (False, None), "incompatible empty snapshots must fall back too"
+
+# Roadmaps longer than GitHub's 42-char label-key limit are queried using their shortened label_key.
+long_area = "PadicHodgeParametersInLocallyAnalyticRepresentations"
+long_key = "PadicHodgeParametersInLocallyAnal-bfc80791"
+with patch("tauceti_worker.github_state.read", return_value=(True, {"contract": CONTRACT, "data": []})) as raw_read:
+    assert read_survey("org/repo", long_area, ("PDE", long_area)) == (True, [])
+    assert raw_read.call_args.kwargs["roadmap"] == long_key
+    assert raw_read.call_args.kwargs["skip"] == f"PDE,{long_key}"
+    # Already-shortened keys and sentinel scopes pass through unchanged.
+    assert read_survey("org/repo", long_key) == (True, [])
+    assert raw_read.call_args.kwargs["roadmap"] == long_key
+    for sentinel in ("", "any", "auto"):
+        assert read_survey("org/repo", sentinel) == (True, [])
+        assert raw_read.call_args.kwargs["roadmap"] == sentinel
 for bad in ({"contest": "invalid"}, {"pr": {"number": 1, "labels": [None]}}):
     row = {
         "contract": CONTRACT,

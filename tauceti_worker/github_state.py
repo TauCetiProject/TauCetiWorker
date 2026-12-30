@@ -666,13 +666,16 @@ class SurveyRows(list):
 
 
 def read_survey(repo, roadmap="any", skip=(), *, numbers=(), stages=None, allow_cached=False):
+    from tauceti_tools.roadmap_labels import label_key
+
     from .survey_facts import CONTRACT
 
+    scope = roadmap if roadmap in ("", "any", "auto") else label_key(roadmap)
     available, result = read(
         repo,
         "survey",
-        roadmap=roadmap,
-        skip=",".join(skip),
+        roadmap=scope,
+        skip=",".join(label_key(area) for area in skip),
         numbers=",".join(map(str, numbers)),
         stages=",".join(stages if stages is not None else ("review", "fix", "rebase")),
         _optional=True,
