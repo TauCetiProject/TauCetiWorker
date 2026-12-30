@@ -17,6 +17,8 @@ Pinned here:
   4. A clean round says nothing, so the log does not grow a line per round for no reason.
   5. Output is bounded, and says how many it elided.
   6. Every git failure is silent: this is a log line and must never fail a round that succeeded.
+  7. Only the round's own commits count, through dispatch: not what the checkout held before the round
+     prepared it, nor main's files when the round merges main or rebases onto it.
 
 Exit 0 = all assertions hold; 1 = a mismatch.
 """
@@ -75,7 +77,203 @@ def run(repo, pre_head):
     return "\n".join(lines)
 
 
+class Rounds:
+    """Real roadmap, fix and rebase rounds through dispatch, against a local origin with two open PRs.
+
+    Both PRs start at main's first commit. PR 7 changes shared.txt and seven.txt, PR 8 eight.txt; main
+    has since gained others.txt. A round's agent is a list of git commands and {file: text} edits."""
+
+    def __init__(self, root: Path, worktrees: str):
+        self.root, self.origin = root, fresh_repo(root / "upstream")
+        self.env = {
+            "TAUCETI_ROUND_WORKTREES": worktrees,
+            "TAUCETI_HOST_REPOSITORIES": str(root / "host"),
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+        git(self.origin, "branch", "-M", "main")
+        self.commit(self.origin, {"shared.txt": "one\n"})
+        for pr, files in ((7, {"shared.txt": "seven\n", "seven.txt": "7\n"}), (8, {"eight.txt": "8\n"})):
+            git(self.origin, "checkout", "-qb", f"pr-{pr}", "main")
+            self.commit(self.origin, files)
+        git(self.origin, "checkout", "-q", "main")
+        self.main_gains({"others.txt": "x\n"})
+        self.cfg = types.SimpleNamespace(
+            checkout=root / "state" / "checkout",
+            state=root / "state",
+            home=root / "home",
+            data_home=root / "home",
+            logdir=root / "logs",
+            quota_cache=root / "quota",
+            wid="test",
+        )
+        self.cfg.state.mkdir()
+        self.candidate = None
+
+    def commit(self, repo, files):
+        for name, text in files.items():
+            (repo / name).write_text(text)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "change " + " ".join(files))
+
+    def main_gains(self, files):
+        self.commit(self.origin, files)
+
+    def head(self, pr):
+        return git(self.origin, "rev-parse", f"pr-{pr}").stdout.strip()
+
+    def round(self, stage, steps, *, pr=0, head=None, again=False, prepared=True):
+        """The committed and uncommitted halves of what the round logged, each None when absent."""
+        work = tc.work_units
+        head = head or (self.head(pr) if pr else "")
+        if not again:
+            self.candidate = tc.Candidate(pr, head, "Algebra", rebase_budget_key="rebase-test")
+        opened = [
+            tc.PRInfo(n, self.head(n), f"pr-{n}", "o", "r", False, "CONFLICTING", "a", True, False) for n in (7, 8)
+        ]
+        survey = tc.Survey(worker_id="test", open_prs=opened, me_login="me")
+        counters = types.SimpleNamespace(read=lambda _: 0, write=lambda *_: None, incr=lambda _: None)
+        worker = types.SimpleNamespace(
+            cfg=self.cfg,
+            counters=counters,
+            gh=types.SimpleNamespace(
+                pr_view=lambda *_: None, rebase_request_body=lambda *_: None, rebase_requested=lambda *_: False
+            ),
+            rs=types.SimpleNamespace(bust=lambda _: None),
+            claims=types.SimpleNamespace(begin_branch_work=lambda *_a, **_k: True),
+        )
+        opts = tc.RoundOpts(only=[stage], agent="claude", work_model="claude", sandbox_host=True, dry_run=False)
+
+        def gh_run(argv, cwd):
+            git(cwd, "fetch", "-q", "origin", f"pr-{argv[3]}")
+            return git(cwd, "checkout", "-q", "--force", "-B", f"local-{argv[3]}", "FETCH_HEAD")
+
+        def agent(checkout, *_args, **_kwargs):
+            for step in steps:
+                if isinstance(step, dict):
+                    for name, text in step.items():
+                        (checkout / name).write_text(text)
+                elif callable(step):
+                    step()
+                else:
+                    git(checkout, *step.split())
+            return 0
+
+        def fetch_ref(_repo, dest):
+            Path(dest).mkdir(parents=True, exist_ok=True)
+            return True
+
+        lines.clear()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, self.env))
+            for name, value in (
+                ("log", lambda m: lines.append(str(m))),
+                ("gh_run", gh_run),
+                ("run_agent_host", agent),
+                ("fetch_ref", fetch_ref),
+                ("ensure_fork", lambda: "me/TauCeti"),
+                ("avoid_list", lambda *_: "none"),
+                ("claims_repo", lambda: "me/TauCeti"),
+                ("_still_actionable", lambda *_a, **_k: True),
+                ("_host_agent_binary", lambda *_: "python3"),
+                ("_check_stage_read_quota", lambda _: None),
+                ("_progress_snapshot", lambda *_: {}),
+                ("_progressed", lambda *_: True),
+                ("report_runtime", lambda *_a, **_k: None),
+                *(() if prepared else (("prepare_checkout", lambda *_a, **_k: False),)),
+            ):
+                stack.enter_context(patch.object(work, name, value))
+            stack.enter_context(patch.object(tc.agents, "CHECKOUT_URL", str(self.origin)))
+            stack.enter_context(patch("tauceti_worker.claude_api.api_mode", return_value=False))
+            stack.enter_context(
+                patch("tauceti_worker.claude_api.api_context", side_effect=lambda *_a, **_k: contextlib.nullcontext())
+            )
+            stack.enter_context(patch("tauceti_worker.self_tested_label.label_round_pushes", return_value=[]))
+            work.dispatch(stage, worker, survey, self.candidate, opts)
+        halves = {"committed": None, "uncommitted": None}
+        half = None
+        for line in lines:
+            if line.startswith("  files "):
+                half = "committed" if "committed this round" in line else "uncommitted"
+                halves[half] = []
+            elif half and line.startswith("    "):
+                halves[half].append(line.split("|")[0].split()[-1])
+            else:
+                half = None
+        committed = halves["committed"]
+        return committed and sorted(committed[:-1]), halves["uncommitted"]  # without git's summary line
+
+
+def dispatched_rounds(root: Path, worktrees: str):
+    rounds = Rounds(root, worktrees)
+    mode = "worktree" if worktrees == "1" else "clone"
+
+    def expect(name, got, committed, uncommitted=None):
+        check(f"{mode}: {name}" + ("" if got == (committed, uncommitted) else f" (got {got})"), got[0] == committed)
+        check(f"{mode}: ...and its uncommitted files", got[1] == uncommitted)
+
+    commit = ["add -A", "commit -qm work"]
+    expect(
+        "a first roadmap round lists its commit",
+        rounds.round("roadmap", ["checkout -qb a", {"a.txt": "a\n"}, *commit]),
+        ["a.txt"],
+    )
+    rounds.main_gains({"others2.txt": "x\n"})
+    expect(
+        "a roadmap round on a checkout left at an older main",
+        rounds.round("roadmap", ["checkout -qb b", {"b.txt": "b\n"}, *commit]),
+        ["b.txt"],
+    )
+    expect("a roadmap round that commits nothing", rounds.round("roadmap", []), None)
+    expect("a fix round", rounds.round("fix", [{"fix8.txt": "f\n"}, *commit], pr=8), ["fix8.txt"])
+    expect(
+        "a fix round on a checkout left on another PR's branch, with two commits and a leftover",
+        rounds.round("fix", [{"f1.txt": "f\n"}, *commit, {"f2.txt": "f\n"}, *commit, {"left.txt": "l\n"}], pr=7),
+        ["f1.txt", "f2.txt"],
+        ["left.txt"],
+    )
+    expect(
+        "a round whose checkout is never ready reports only the leftover",
+        rounds.round("fix", [], pr=7, again=True, prepared=False),
+        None,
+        ["left.txt"],
+    )
+    expect("a round whose PR moved starts no agent", rounds.round("fix", [], pr=7, head="f" * 40), None)
+    expect(
+        "an amended commit",
+        rounds.round("fix", [{"f1.txt": "f\n"}, "add -A", "commit -q --amend --no-edit"], pr=7),
+        ["f1.txt"],
+    )
+    expect("a round that ends back on main", rounds.round("fix", ["checkout -q --detach origin/main"], pr=7), None)
+
+    def main_moves():
+        rounds.main_gains({"others3.txt": "x\n"})
+
+    merge = [main_moves, "fetch -q origin", "merge -q --no-edit origin/main"]
+    expect("a merge of main alone", rounds.round("fix", merge, pr=7), None)
+    expect("a fix that also merges main", rounds.round("fix", [*merge, {"f.txt": "f\n"}, *commit], pr=7), ["f.txt"])
+    rounds.main_gains({"shared.txt": "main\n"})
+    resolve = [{"shared.txt": "both\n"}, "add -A"]
+    expect(
+        "a merge of main with a conflict lists the resolved file",
+        rounds.round("rebase", [*merge[1:], *resolve, "commit -qm merge"], pr=7),
+        ["shared.txt"],
+    )
+    expect(
+        "a rebase onto main with a conflict likewise",
+        rounds.round("rebase", ["rebase -q origin/main", *resolve, "-c core.editor=true rebase --continue"], pr=7),
+        ["shared.txt"],
+    )
+    expect("a clean rebase onto main", rounds.round("rebase", ["rebase -q origin/main"], pr=8), None)
+
+
 def main():
+    for worktrees in ("0", "1"):
+        with tempfile.TemporaryDirectory() as tmp:
+            dispatched_rounds(Path(tmp), worktrees)
+
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         repo = fresh_repo(root)
