@@ -215,7 +215,8 @@ class Rounds:
                 half = "committed" if "committed this round" in line else "uncommitted"
                 halves[half] = []
             elif half and line.startswith("    "):
-                name = line.split("|")[0].strip()
+                # With conflicts the whole line counts: a mark on the files in conflict, no line counts.
+                name = line.strip() if any(ln.endswith(" | conflict") for ln in lines) else line.split("|")[0].strip()
                 halves[half].append(name if half == "committed" else name.split()[-1])
             else:
                 half = None
@@ -278,12 +279,12 @@ def dispatched_rounds(root: Path, worktrees: str):
     expect(
         "a merge of main with a conflict lists the resolved file",
         rounds.round("rebase", [*merge[1:], *resolve, "commit -qm merge"], pr=7),
-        ["shared.txt"],
+        ["shared.txt | conflict"],
     )
     expect(
         "a rebase onto main with a conflict likewise",
         rounds.round("rebase", ["rebase -q origin/main", *resolve, "-c core.editor=true rebase --continue"], pr=7),
-        ["shared.txt"],
+        ["shared.txt | conflict"],
     )
     expect("a clean rebase onto main", rounds.round("rebase", ["rebase -q origin/main"], pr=8), None)
 
@@ -298,7 +299,7 @@ def dispatched_rounds(root: Path, worktrees: str):
             [{"gone.txt": text + "pr\n"}],
             ["rm -q gone.txt"],
             [{"mine.txt": "m\n"}],
-            ["gone.txt", "mine.txt"],
+            ["gone.txt | conflict", "mine.txt"],
         ),
         (
             "a file main deleted, deleted",
@@ -306,7 +307,7 @@ def dispatched_rounds(root: Path, worktrees: str):
             [{"gone2.txt": text + "pr\n"}],
             ["rm -q gone2.txt"],
             ["rm -q gone2.txt"],
-            ["gone2.txt"],
+            ["gone2.txt | conflict"],
         ),
         (
             "a file main made a directory, dropped",
@@ -314,7 +315,7 @@ def dispatched_rounds(root: Path, worktrees: str):
             [{"d f.txt": text + "pr\n"}],
             child,
             [("rm", "-q", "d f.txt~HEAD")],
-            ["d f.txt"],
+            ["d f.txt | conflict"],
         ),
         (
             "a file main made a directory, kept",
@@ -322,7 +323,7 @@ def dispatched_rounds(root: Path, worktrees: str):
             [{"df.txt": text + "pr\n"}],
             ["rm -q df.txt", {"df.txt/child.txt": "c\n"}],
             ["rm -qrf df.txt", "add -A", "mv df.txt~HEAD df.txt"],
-            ["df.txt", "df.txt/child.txt"],
+            ["df.txt | conflict", "df.txt/child.txt"],
         ),
         (
             "a renamed file main deleted",
@@ -330,7 +331,7 @@ def dispatched_rounds(root: Path, worktrees: str):
             [("mv", "old.txt", "new name.txt")],
             ["rm -q old.txt"],
             [],
-            ["new name.txt"],
+            ["new name.txt | conflict"],
         ),
         (
             "a file renamed on both sides",
@@ -338,7 +339,7 @@ def dispatched_rounds(root: Path, worktrees: str):
             ["mv r.txt r-pr.txt"],
             ["mv r.txt r-main.txt"],
             ["rm -q r-main.txt"],
-            ["r-main.txt", "r-pr.txt"],
+            ["r-main.txt | conflict", "r-pr.txt | conflict"],
         ),
         (
             "a file added on both sides",
@@ -346,7 +347,7 @@ def dispatched_rounds(root: Path, worktrees: str):
             [{"both~added.txt": "pr\n"}],
             [{"both~added.txt": "main\n"}],
             [{"both~added.txt": "both\n"}],
-            ["both~added.txt"],
+            ["both~added.txt | conflict"],
         ),
         (
             "a file added with two modes",
@@ -354,7 +355,7 @@ def dispatched_rounds(root: Path, worktrees: str):
             [{"mode.txt": text}, "add -A", "update-index --chmod=+x mode.txt", "commit -qm mode", "reset -q --hard"],
             [{"mode.txt": text}],
             [],
-            ["mode.txt"],
+            ["mode.txt | conflict"],
         ),
         (
             "a link main added as a file",
@@ -362,7 +363,7 @@ def dispatched_rounds(root: Path, worktrees: str):
             [{"link": Path("others.txt")}],
             [{"link": "main\n"}],
             [*dropped, {"link": "both\n"}],
-            ["link"],
+            ["link | conflict"],
         ),
         (
             "a file main added to a directory the PR renamed, moved along",
@@ -370,7 +371,7 @@ def dispatched_rounds(root: Path, worktrees: str):
             ["mv was now"],
             [{"was/b.txt": "b\n"}],
             [],
-            ["now/b.txt"],
+            ["now/b.txt | conflict"],
         ),
         (
             "the same, put back",
