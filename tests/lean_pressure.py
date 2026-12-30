@@ -456,6 +456,21 @@ class LeanPressure(unittest.TestCase):
             finally:
                 os.close(holder)
 
+    def test_a_caller_that_holds_the_turn_starts_its_compiler_at_once(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(gate, "memory", return_value=self.FLOOR_HOST):
+            lean = Path(directory) / "lean"
+            lean.write_bytes(b"compiler")
+            holder = os.open(lean, os.O_RDONLY)
+            gate.fcntl.flock(holder, gate.fcntl.LOCK_EX)
+            try:
+                with (
+                    patch.dict(os.environ, {gate.HUGE_TURN_HELD_VARIABLE: "1"}),
+                    patch.object(gate.time, "sleep", side_effect=AssertionError("waited for its caller")),
+                ):
+                    self.assertIsNone(gate.huge_turn(lean, [self.HUGE]))
+            finally:
+                os.close(holder)
+
     def test_a_stopped_holder_delays_a_huge_file_but_never_blocks_it(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(gate, "memory", return_value=self.FLOOR_HOST):
             lean = Path(directory) / "lean"

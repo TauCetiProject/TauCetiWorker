@@ -94,7 +94,10 @@ other source file, probes and server sessions never wait for a turn. A lock that
 cannot be opened or taken starts the compiler as before, and a file that has
 waited `HUGE_WAIT_SECONDS` (20 minutes) starts anyway, so a stopped holder delays
 the others without blocking them. The wait is reported to the timing collector as
-a `ram` wait. This covers the measured files only: an unlisted large file is not
+a `ram` wait. The merge queue takes the turn itself before it measures one of these
+modules alone (`tauceti_queue/module_times.py`) and tells the helper so with
+`TAUCETI_LEAN_HUGE_TURN_HELD=1`: the wait is not part of the module's time, and a
+module that gets no turn is not judged. This covers the measured files only: an unlisted large file is not
 held back, compilers of two toolchains or of containers with their own toolchain
 copy do not share a lock, and the list is a snapshot that needs re-measuring like
 the RSS constant.

@@ -43,6 +43,7 @@ import argparse
 import collections
 import contextlib
 import dataclasses
+import fcntl
 import hashlib
 import os
 import re
@@ -780,6 +781,30 @@ def explanation(entry: dict, limits: Limits) -> str:
     )
 
 
+def take_turn(worktree: Path, env: dict, timeout: float, cancel=None) -> int | None:
+    """The turn of the compiler wrapper's huge files (``huge_turn`` in ``scripts/tauceti-lean``), taken
+    here so that waiting for it is not part of a measured time: a descriptor that holds the lock until it
+    is closed. None when it does not come within ``timeout``, ``cancel`` is set or it cannot be taken."""
+    from tauceti_queue import repair_sandbox
+
+    try:
+        lean = repair_sandbox.pressure_gate().unwrapped(repair_sandbox.toolchain_lean(worktree, env))
+        descriptor = os.open(lean, os.O_RDONLY | os.O_CLOEXEC)
+    except (OSError, ValueError, KeyError):
+        return None
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and not (cancel is not None and cancel.is_set()):
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return descriptor
+        except BlockingIOError:
+            time.sleep(0.5)
+        except OSError:
+            break
+    os.close(descriptor)
+    return None
+
+
 def time_alone(
     worktree: Path,
     env: dict,
@@ -789,13 +814,45 @@ def time_alone(
     log: Path,
     cancel=None,
 ) -> float | None:
+    """`_time_run` of ``module``. One of the compiler wrapper's huge files gets its turn before the clock
+    starts, so another build's huge file does not count as this module's time; without the turn the
+    module is not measured (None)."""
+    from tauceti_queue import repair_sandbox
+
+    try:
+        gate = repair_sandbox.pressure_gate()
+    except repair_sandbox.SandboxUnavailable:
+        return None
+    if not f"/{path_of(module)}".endswith(gate.HUGE_FILES):
+        return _time_run(worktree, env, lake, module, timeout, log, cancel)
+    turn = take_turn(worktree, env, timeout, cancel)
+    if turn is None:
+        return None
+    try:
+        held = {gate.HUGE_TURN_HELD_VARIABLE: "1"}
+        return _time_run(worktree, env, lake, module, timeout, log, cancel, extra_env=held)
+    finally:
+        os.close(turn)
+
+
+def _time_run(
+    worktree: Path,
+    env: dict,
+    lake: tuple[str, ...],
+    module: str,
+    timeout: float,
+    log: Path,
+    cancel=None,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> float | None:
     """Seconds to elaborate ``module`` on its own in the built ``worktree`` (``lake lean``, with the
     package's Lean options, sandboxed like the builds); ``timeout`` when it is stopped then; None when it
     fails or ``cancel`` (a threading.Event) is set. A stopped run's whole process group is killed."""
     from tauceti_queue import repair_sandbox
 
     try:
-        argv = repair_sandbox.sandboxed_lake([*lake, "lean", path_of(module)], worktree, env)
+        argv = repair_sandbox.sandboxed_lake([*lake, "lean", path_of(module)], worktree, env, extra_env=extra_env)
     except repair_sandbox.SandboxUnavailable:
         return None
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -805,7 +862,12 @@ def time_alone(
         started = time.monotonic()
         try:
             process = subprocess.Popen(
-                argv, cwd=worktree, env=env, stdout=handle, stderr=subprocess.STDOUT, start_new_session=True
+                argv,
+                cwd=worktree,
+                env={**env, **(extra_env or {})},  # for a run outside the sandbox, which sets it itself
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
             )
         except OSError as error:
             handle.write(f"{error}\n".encode())

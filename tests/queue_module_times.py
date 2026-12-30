@@ -12,20 +12,25 @@ from __future__ import annotations
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import fcntl
 import io
+import os
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from tauceti_queue import chain as chain_tool  # noqa: E402
 from tauceti_queue import module_times as mt  # noqa: E402
+from tauceti_queue import repair_sandbox  # noqa: E402
 
 PROJECT = "TauCetiProject/TauCeti"
 LAKEFILE = (
@@ -810,6 +815,85 @@ class Tracking(Fixture):
         self.assertIn("tasks/9/logs/stream-build.log: skipped", out.getvalue())
         key = self.tree(self.base).key("TauCeti.Old1")
         self.assertEqual(self.history.baselines([("TauCeti.Old1", key)]), {("TauCeti.Old1", key): (25.0, 2)})
+
+
+class MeasuringAlone(Fixture):
+    """`time_alone` with real processes and the real lock of the compiler wrapper's huge files."""
+
+    HUGE = "TauCeti.GroupTheory.SpecificGroups.Sporadic.Rudvalis.Order"
+    # Stands for `lake lean <file>`: the wrapper's own turn on a 16 GiB host, then a compiler that ends at once.
+    LAKE = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from tauceti_queue import repair_sandbox
+gate = repair_sandbox.pressure_gate()
+gate.memory = lambda: (16 * 1024**3, 15 * 1024**3)
+gate.huge_turn(Path(sys.argv[2]), [sys.argv[4]])
+"""
+
+    def setUp(self):
+        super().setUp()
+        toolchain = "leanprover/lean4:v4.38.0-rc2"
+        (self.repo / "lean-toolchain").write_text(toolchain + "\n")
+        self.lean = self.tmp / "elan/toolchains/leanprover--lean4---v4.38.0-rc2/bin/lean"
+        self.lean.parent.mkdir(parents=True)
+        self.lean.write_bytes(b"compiler")
+        script = self.tmp / "lake.py"
+        script.write_text(self.LAKE)
+        self.lake = (sys.executable, str(script), str(REPO), str(self.lean))
+        self.env = {**os.environ, "ELAN_HOME": str(self.tmp / "elan")}
+        self.extra: list[dict | None] = []
+        sandbox = patch.object(repair_sandbox, "sandboxed_lake", self.sandboxed_lake)
+        sandbox.start()
+        self.addCleanup(sandbox.stop)
+
+    def sandboxed_lake(self, argv, worktree, env, *, extra_env=None):
+        self.extra.append(extra_env)
+        return argv
+
+    def hold(self) -> int:
+        holder = os.open(self.lean, os.O_RDONLY)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        return holder
+
+    def time_alone(self, module: str, timeout: float, cancel=None) -> float | None:
+        return mt.time_alone(self.repo, self.env, self.lake, module, timeout, self.tmp / "alone.log", cancel)
+
+    def test_waiting_for_the_turn_is_not_part_of_the_time(self):
+        holder = self.hold()
+        timer = threading.Timer(2.0, os.close, (holder,))
+        started = time.monotonic()
+        timer.start()
+        seconds = self.time_alone(self.HUGE, 60)
+        elapsed = time.monotonic() - started
+        timer.join()
+        self.assertIsNotNone(seconds, (self.tmp / "alone.log").read_text())
+        self.assertGreater(elapsed - seconds, 1.9, "the other build's two seconds are not this module's")
+        self.assertEqual(self.extra, [{"TAUCETI_LEAN_HUGE_TURN_HELD": "1"}])
+        # The turn ends with the measurement.
+        os.close(self.hold())
+
+    def test_a_module_that_gets_no_turn_is_not_measured(self):
+        holder = self.hold()
+        try:
+            self.assertIsNone(self.time_alone(self.HUGE, 1))
+            cancelled = threading.Event()
+            cancelled.set()
+            self.assertIsNone(self.time_alone(self.HUGE, 60, cancelled))
+        finally:
+            os.close(holder)
+        self.lean.unlink()
+        self.assertIsNone(self.time_alone(self.HUGE, 60), "no compiler to lock")
+        self.assertEqual(self.extra, [], "nothing was started")
+
+    def test_other_modules_are_measured_without_a_turn(self):
+        holder = self.hold()
+        try:
+            self.assertIsNotNone(self.time_alone("TauCeti.Slow", 60))
+        finally:
+            os.close(holder)
+        self.assertEqual(self.extra, [None])
 
 
 if __name__ == "__main__":
