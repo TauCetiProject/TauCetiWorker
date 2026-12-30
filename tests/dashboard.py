@@ -552,6 +552,12 @@ async def test_umbrella_skip_dial():
             os.environ["TAUCETI_ROADMAP_SKIP"] = old_skip
 
 
+async def wait_for_worker_state(pilot, predicate):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not predicate():
+        await pilot.pause(0.05)
+
+
 async def test_persistent_workers_view():
     """The dashboard's loop action writes desired state, and the Workers view monitors and edits it."""
     config = tc.default_workers_config()
@@ -566,16 +572,18 @@ async def test_persistent_workers_view():
         async with app.run_test() as pilot:
             await await_survey(app, pilot)
             await pilot.press("w")
-            await pilot.pause(0.05)
+            await wait_for_worker_state(
+                pilot, lambda: app.view == "workers" and app.query_one("#workers-tbl").row_count == 2
+            )
             check("w opens the persistent Workers view", app.view == "workers")
             check("Workers view lists configured workers", app.query_one("#workers-tbl").row_count == 2)
             await pilot.press("down")
             await pilot.press("space")
-            await pilot.pause(0.05)
+            await wait_for_worker_state(pilot, lambda: tc.load_worker_specs(config)[1].enabled is False)
             check("space persists desired stopped state", tc.load_worker_specs(config)[1].enabled is False)
             await pilot.press("w")
             await pilot.press("l")
-            await pilot.pause(0.05)
+            await wait_for_worker_state(pilot, lambda: len(tc.load_worker_specs(config)) == 3)
             specs = tc.load_worker_specs(config)
             check("loop action adds a persistent worker", len(specs) == 3 and specs[-1].id == "worker3")
             check("persistent launch carries dashboard model", specs[-1].agent == app.model_dial)

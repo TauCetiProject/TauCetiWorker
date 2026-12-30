@@ -274,8 +274,11 @@ class ReviewOutcomes(Base):
         seen = []
 
         def during():
-            deadline = time.time() + 5
-            while backoff.remaining(FORGE) == 0 and time.time() < deadline:
+            # Settlement publishes the pause and releases the slot with separate writes.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and (
+                backoff.remaining(FORGE) == 0 or backoff._holders(FORGE, time.time())
+            ):
                 time.sleep(0.05)
             seen.append((len(backoff._holders(FORGE, time.time())), backoff.remaining(FORGE) > 170))
 
