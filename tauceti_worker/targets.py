@@ -86,6 +86,7 @@ class TargetItem:
     credit_problem: str = ""  # why a `malformed` chain cannot be read
     archived: bool = False  # `[x]` with an `archived` clause: its roadmap is under `Completed/`
     note: str = ""  # what its landed work amounts to, a key of STATE_NOTES (goal_state.py)
+    context: str | None = None  # the digest of the text its section inherits, of a `ctx:` clause
 
 
 @dataclass(frozen=True)
@@ -135,10 +136,15 @@ def _parse_item(line: str, area: str) -> TargetItem | None:
                     if not needs:
                         return None
     fp = next((v for k, v in _clauses(meta) if k == "fp" and _FP_RE.fullmatch(v)), None)
+    context = next((v for k, v in _clauses(meta) if k == "ctx" and v), None)
+    # Kept out of `meta`: a change of shared text changes neither the assignment nor what completes the item.
+    meta = [clause for clause in meta if next(_clauses([clause]))[0] != "ctx"]
     held = any(k == "held" for k, _ in _clauses(meta))
     status = _STATUS[m.group(1)]
     archived = status == "done" and any(k == "archived" for k, _ in _clauses(meta))
-    return TargetItem(area, slug.group(1).strip(), status, text, needs, tuple(meta), fp, held=held, archived=archived)
+    return TargetItem(
+        area, slug.group(1).strip(), status, text, needs, tuple(meta), fp, held=held, archived=archived, context=context
+    )
 
 
 def _clauses(meta: Iterable[str]) -> Iterable[tuple[str, str]]:
@@ -909,13 +915,16 @@ def render_item(targets: Targets, item: TargetItem) -> str:
 def target_markers(item: TargetItem, roadmap_sha: str = "") -> tuple[str, str]:
     """The item's complete marker and its `"partial":true` marker. Joined by a newline as
     TAUCETI_TARGET_MARKER, they make gh-safe-pr-create refuse a body that carries neither. When the
-    list gives the item a fingerprint, the markers also record it, its rule, and `roadmap_sha`, the
-    roadmap checkout's commit the author is given."""
+    list gives the item a fingerprint, the markers also record it, its rule, `ctx`, the digest of the
+    text the section inherits when the list gives one, and `roadmap_sha`, the roadmap checkout's commit
+    the author is given."""
     fields: dict[str, object] = {"focus": item.area, "id": item.slug}
     if item.fp is not None:
         fields["fp"] = item.fp
         if item.fp_rule is not None:
             fields["fp_rule"] = item.fp_rule
+        if item.context is not None:
+            fields["ctx"] = item.context
         if roadmap_sha:
             fields["roadmap_sha"] = roadmap_sha
     ident = json.dumps(fields, separators=(",", ":"), ensure_ascii=False)[:-1]

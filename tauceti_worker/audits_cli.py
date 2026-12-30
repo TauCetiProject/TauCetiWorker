@@ -88,7 +88,8 @@ def command(args) -> int:
             inputs.revisions.update(aq.content_positions(args.content, args.content_ref))
         else:
             notes.append("no --content: library revisions are compared only when equal")
-        due = aq.entries(chosen, inputs)
+        unread: list[str] = []
+        due = aq.entries(chosen, inputs, unread)
         if foreign := aq.left_out(chosen, inputs.landings):
             notes.append(aq.left_out_note(foreign))
     except aq.AuditQueueError as error:
@@ -97,6 +98,8 @@ def command(args) -> int:
         notes.append(f"{len(skipped)} item(s) without one fingerprint left out: {', '.join(skipped[:10])}")
     if bulk:
         notes.append(f"{len(bulk)} [[roadmap]] classification(s) not expanded to sections: {', '.join(bulk[:5])}")
+    if unread:
+        notes.append(aq.unconverted_note(unread))
     text = json.dumps(aq.queue_file(due, args.limit), indent=2, sort_keys=True) + "\n"
     if args.out is not None:
         args.out.write_text(text, encoding="utf-8")

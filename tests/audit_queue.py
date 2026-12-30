@@ -26,7 +26,7 @@ from tauceti_worker import audits_cli  # noqa: E402
 from tauceti_worker import credits as cr  # noqa: E402
 from tauceti_worker.config import Die, audits_per_day  # noqa: E402
 from tauceti_worker.constants import TAUCETI  # noqa: E402
-from tauceti_worker.targets import parse_targets  # noqa: E402
+from tauceti_worker.targets import parse_targets, target_markers  # noqa: E402
 
 try:
     from tauceti_tools import section_state  # noqa: F401
@@ -336,6 +336,66 @@ class Queue(Fixture):
             ],
         )
         self.assertEqual(bulk, ["goals/fingerprint-changes/Alg-1.toml#roadmap1"])
+
+
+CONVERSION = (
+    f'[[conversion]]\nkey = "Alg.1.1"\nfrom_rule = 1\nfrom_fp = "{OLD}"\nto_rule = 2\nto_fp = "{FP}"\n'
+    f'context = "o1/l1"\nroadmap_commit = "{R1}"\n'
+)
+
+
+@NEEDS_STATE
+class Rules(Fixture):
+    """A list under fingerprint rule 2, with a context digest, and records of both rules."""
+
+    GOAL = GOAL.replace("fingerprint-rule: 1", "fingerprint-rule: 2").replace("(fp: ", "(ctx: o2/l1; fp: ")
+
+    def convert(self, text=CONVERSION):
+        directory = self.roadmap / "goals" / "fingerprint-changes"
+        directory.mkdir(exist_ok=True)
+        (directory / "rule-2.toml").write_text(text)
+
+    def due(self, landings=(), records=()):
+        self.write_assessments(records)
+        rows, _ = aq.read_classifications(self.roadmap)
+        data = aq.Inputs(
+            now=5000,
+            assessments=aq.read_assessments(self.roadmap),
+            classifications=rows,
+            landings=list(landings),
+            revisions=dict(POSITIONS),
+            base="main",
+        )
+        unread = []
+        chosen, _ = aq.sections([parse_targets(self.GOAL)], self.roadmap)
+        return [(e["key"], e["reason"]) for e in aq.entries(chosen, data, unread)], unread
+
+    def test_the_context_clause_is_no_part_of_the_item_shown_or_remembered(self):
+        item = parse_targets(self.GOAL).find("Alg.1.1")
+        self.assertEqual((item.context, item.fp, item.fp_rule), ("o2/l1", FP, 2))
+        self.assertEqual(item.meta, (f"fp: {FP}",))
+        self.assertIn('"ctx":"o2/l1"', target_markers(item, R1)[0])
+        self.assertNotIn('"ctx"', target_markers(parse_targets(GOAL).find("Alg.1.1"), R1)[0])
+
+    def test_a_record_of_rule_1_is_named_until_it_is_converted(self):
+        landed = [pull(7, "Alg.1.1", fp=OLD)]
+        self.assertEqual(self.due(landed), ([("Alg.1.1", "unconverted-record")], [f"Alg.1.1 {OLD} -"]))
+        self.convert()
+        self.assertEqual(self.due(landed), ([("Alg.1.1", "unreviewed-marker")], []))
+        confirmed = assessment("a1", "Alg.1.1", "confirms", [("marker", "7")], fp=FP, fp_rule=2, context="o2/l1")
+        self.assertEqual(self.due(landed, [confirmed]), ([], []))
+
+    def test_a_changed_context_comes_after_every_other_reason(self):
+        landed = [pull(7, "Alg.1.1", rule=2, merged_at=1), pull(8, "Alg.1.2", rule=2)]
+        confirmed = assessment("a1", "Alg.1.1", "confirms", [("marker", "7")], fp_rule=2, context="o1/l1")
+        self.assertEqual(
+            self.due(landed, [confirmed])[0], [("Alg.1.2", "unreviewed-marker"), ("Alg.1.1", "context-changed")]
+        )
+
+    def test_a_malformed_conversion_is_refused(self):
+        self.convert(CONVERSION.replace("to_rule = 2", "to_rule = 1"))
+        with self.assertRaisesRegex(aq.AuditQueueError, r"\[\[conversion\]\] #1"):
+            aq.read_classifications(self.roadmap)
 
 
 @NEEDS_STATE

@@ -120,9 +120,11 @@ class Section:
     fp_rule: int
     archived: bool
     item: TargetItem | None = field(default=None, compare=False)
+    context: str | None = None
 
     def spec(self) -> dict:
-        return {"key": self.key, "fp": self.fp, "fp_rule": self.fp_rule, "archived": self.archived}
+        spec = {"key": self.key, "fp": self.fp, "fp_rule": self.fp_rule, "archived": self.archived}
+        return spec if self.context is None else {**spec, "context": self.context}
 
 
 def archived(roadmap: Path, area: str) -> bool:
@@ -141,7 +143,7 @@ def sections(targets: Iterable[Targets], roadmap: Path) -> tuple[list[Section], 
                 skipped.add(item.slug)
                 continue
             finished = item.archived or archived(roadmap, item.area)
-            section = Section(item.slug, item.area, shown(item.fp), item.fp_rule, finished, item)
+            section = Section(item.slug, item.area, shown(item.fp), item.fp_rule, finished, item, item.context)
             if found.setdefault(section.key, section) != section:
                 skipped.add(section.key)
     return [s for key, s in found.items() if key not in skipped], sorted(skipped)
@@ -230,6 +232,7 @@ def _assessment_row(record: dict) -> dict:
         "fp": shown(record["fp"]),
         "fp_rule": record["fp_rule"],
         "independent": record.get("independent"),
+        **({"context": record["context"]} if isinstance(record.get("context"), str) else {}),
     }
 
 
@@ -237,8 +240,8 @@ def _assessment_row(record: dict) -> dict:
 
 
 def read_classifications(roadmap: Path) -> tuple[list[dict], list[str]]:
-    """The `[[section]]` entries of `goals/fingerprint-changes/*.toml` as classification rows, and
-    where each `[[roadmap]]` entry is. A roadmap entry is bound to a set of changes by a digest alone,
+    """The `[[section]]` entries of `goals/fingerprint-changes/*.toml` as classification rows, its
+    `[[conversion]]` entries as editorial rows from one fingerprint rule to a later one, and where each `[[roadmap]]` entry is. A roadmap entry is bound to a set of changes by a digest alone,
     so the sections it covers cannot be read from it."""
     rows, bulk = [], []
     directory = Path(roadmap) / CHANGES_DIR
@@ -265,6 +268,29 @@ def read_classifications(roadmap: Path) -> tuple[list[dict], list[str]]:
                     "from_fp": shown(entry["from_fp"]),
                     "to_fp": shown(entry["to_fp"]),
                     "fp_rule": entry["fp_rule"],
+                }
+            )
+        for n, entry in enumerate(data.get("conversion", []), 1):
+            if not (
+                isinstance(entry, dict)
+                and isinstance(entry.get("key"), str)
+                and type(entry.get("from_rule")) is int
+                and type(entry.get("to_rule")) is int
+                and entry["from_rule"] < entry["to_rule"]
+                and isinstance(entry.get("context"), str)
+                and all(isinstance(entry.get(f), str) and _FP.fullmatch(entry[f]) for f in ("from_fp", "to_fp"))
+            ):
+                raise AuditQueueError(f"{rel}: [[conversion]] #{n} is not a conversion")
+            rows.append(
+                {
+                    "id": f"{rel}#conversion{n}",
+                    "key": entry["key"],
+                    "kind": "editorial",
+                    "from_rule": entry["from_rule"],
+                    "from_fp": shown(entry["from_fp"]),
+                    "to_rule": entry["to_rule"],
+                    "to_fp": shown(entry["to_fp"]),
+                    "context": entry["context"],
                 }
             )
         bulk += [f"{rel}#roadmap{n}" for n, _ in enumerate(data.get("roadmap", []), 1)]
@@ -485,6 +511,8 @@ def _marker_rows(section: Section, inputs: Inputs, index: Index) -> list[tuple[d
         fp, rule = basis.get("fp"), basis.get("fp_rule")
         if isinstance(fp, str) and _FP.fullmatch(fp) and type(rule) is int:
             marker.update(fp=shown(fp), fp_rule=rule)
+            if isinstance(basis.get("ctx"), str) and basis["ctx"]:
+                marker["context"] = basis["ctx"]
         if isinstance(row.get("reviewer"), str) and row["reviewer"]:
             marker["reviewer"] = row["reviewer"]
         if isinstance(row.get("revision"), str) and row["revision"]:
@@ -744,6 +772,36 @@ def state_of(section: Section, inputs: Inputs, index: Index | None = None) -> tu
         raise AuditQueueError(f"{section.key}: the records about it are not consistent: {error}") from None
 
 
+def unconverted(section: Section, state, inputs: Inputs, index: Index) -> list[str]:
+    """The records that make `section` due as `unconverted-record`, one line each as TauCetiRoadmap's
+    `convert_fingerprints.py` reads them: `KEY FP ROADMAP_COMMIT`, `-` for a commit a record lacks."""
+    if state.reason != "unconverted-record":
+        return []
+    where, due, out = (section.area, section.key), set(state.due_evidence), set()
+    for row, markers in index.landings.get(where, ()):
+        source = landing_source(row)
+        ref = marker_ref(source, row["number"]) or f"{source}#{row['number']}"
+        if f"marker:{ref}" in due:
+            out |= {(m.get("fp"), m.get("fp_rule"), m.get("roadmap_sha")) for m in markers}
+    for pair, chain in index.chains.get(where, ()):
+        for record in chain.records:
+            if f"credit:{record.oid}" in due:
+                out.add((pair.fp, pair.fp_rule, record.data.get("roadmap_sha")))
+    out |= {(r["fp"], r["fp_rule"], r.get("roadmap_commit")) for r in index.assessments.get(where, ())}
+    return sorted(
+        f"{section.key} {shown(fp)} {commit if isinstance(commit, str) else '-'}"
+        for fp, rule, commit in out
+        if isinstance(fp, str) and type(rule) is int and rule != section.fp_rule
+    )
+
+
+def unconverted_note(lines: list[str]) -> str:
+    return (
+        f"{len(lines)} record(s) of another fingerprint rule count for nothing until TauCetiRoadmap's "
+        f"convert_fingerprints.py converts them or an audit judges them: {'; '.join(lines)}"
+    )
+
+
 def _ref_order(e: dict):
     ref = str(e["ref"])
     if e["kind"] != "marker":
@@ -797,8 +855,9 @@ def entry_for(section: Section, state, got: Gathered) -> tuple[dict, int | None]
     return entry, (None if not ages or None in ages else min(ages))
 
 
-def entries(chosen: Iterable[Section], inputs: Inputs) -> list[dict]:
-    """The due sections of `chosen`, in queue order (see the module docstring)."""
+def entries(chosen: Iterable[Section], inputs: Inputs, unread: list[str] | None = None) -> list[dict]:
+    """The due sections of `chosen`, in queue order (see the module docstring). The records of another
+    fingerprint rule that nothing converts are added to `unread` (`unconverted`)."""
     reasons = _state().REASONS
     index = Index(inputs)
     ranked = []
@@ -806,6 +865,8 @@ def entries(chosen: Iterable[Section], inputs: Inputs) -> list[dict]:
         state, got = state_of(section, inputs, index)
         if not state.due_for_audit:
             continue
+        if unread is not None:
+            unread += unconverted(section, state, inputs, index)
         entry, oldest = entry_for(section, state, got)
         # Evidence of unknown age sorts as the oldest.
         ranked.append(((reasons.index(state.reason), -1 if oldest is None else oldest, section.key), entry))

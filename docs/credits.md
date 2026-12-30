@@ -65,7 +65,10 @@ decide what becomes of the item
 - **A confirmation by the credit's author counts for nothing.** Fleets that
   share one account need another account, or a person, to confirm.
 - **A credit for another fingerprint holds nothing.** When the section's text
-  changes, its old credits stay as history.
+  changes, its old credits stay as history, unless the change is classified
+  `editorial`. A credit made under an earlier fingerprint rule counts for the same
+  text through its conversion
+  ([sections with fingerprints](target-lists.md#sections-with-fingerprints)).
 
 The state depends only on what the records say (pair, times, accounts), never
 on the order in which they arrived.

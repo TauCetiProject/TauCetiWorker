@@ -276,6 +276,7 @@ class View:
         self.unsettled: dict[Source, dict] = {}  # those whose proof could not be read, as if it had been
         self.sources: list = []
         self.index = aq.Index(self.inputs)
+        self.unread: set[str] = set()  # records of another fingerprint rule that nothing converts
         self.supposed: aq.Index | None = None  # the records with the landings this round could not read
 
     # Reading the forges.
@@ -356,6 +357,8 @@ class View:
         self._refresh()
         self._search_unseen([n for source, n in zip(self.sources, names, strict=True) if not _unreadable(source)])
         self.memory.save(set(self.items))
+        if self.unread:
+            log(f"goal: {aq.unconverted_note(sorted(self.unread))}")
 
     def _search_unseen(self, names: list[str]) -> None:
         """Search for landings the listings may have missed: those of items whose kept landing is due
@@ -544,6 +547,7 @@ class View:
         if section is None:
             return self._unfingerprinted(item), ()
         state, got = aq.state_of(section, self.inputs, self.index)
+        self.unread.update(aq.unconverted(section, state, self.inputs, self.index))
         credited = any(b.startswith("credit:") for b in state.basis)
         if (
             state.unlocks_dependants
