@@ -748,6 +748,12 @@ class GitHubMarkerReads:
             self.unproved.add(number)
         return bool(read and read[0])
 
+    def target_queue_landing(self, number, branch):
+        read = self._read(lambda: [self.gh.target_queue_landing(number, branch)])
+        if not read:
+            self.unproved.add(number)
+        return read[0] if read else None
+
 
 def _item_search(item: TargetItem) -> str:
     return '"' + _ID_TERM.format(item.slug.replace('"', "")) + f'" {MERGED_SEARCH} base:{content_base()}'
