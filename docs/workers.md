@@ -386,9 +386,9 @@ other top-level key is an error, as is any unrecognized field inside a
 | `roadmap_extra_identities` | string list | `[]` | Extra GitHub logins whose claimed intentions count as this worker's own |
 | `extra_roadmap_prompt` | string | unset | Operator guidance rendered into the roadmap prompt, steering target choice within the designated roadmap. Not blank, at most 4096 characters; other phases ignore it |
 | `respect_claims` | bool | `true` | Whether to avoid intentions others have claimed |
-`add` cannot set `roadmap_extra_identities`, `respect_claims`, `reactions`,
-the `progress_*` keys, or `restart`, and always writes `enabled = true`. Use
-`workers edit` for those.
+| `own_branches` | string | unset | Regular expression searched in a pull request's head branch name. When set, `rebase`, `fix`, `fix-ci`, `bump`, and `lint-repair` take only matching pull requests, and `max_open_prs` counts only this account's matching ones; reviews are unaffected, but automatic closure takes only matching pull requests. For an account that several operators share: roadmap branches end in `-<worker id>`, so `-(alpha\|beta)$` selects the work of the workers `alpha` and `beta`. Rejected by `apply --check` if malformed |
+| `full_quality` | bool | unset | Whether agents run every quality-pass check of the PR template. `true`: all five, even when the manager's environment or `env` sets `TAUCETI_FULL_QUALITY=0` (the worker is launched with `--full-quality`). `false`: only Q1, Q2 and Q5 run, and each other line reads `declined — not run` (`--not-full-quality`). Unset: as that environment says, which means all five when it is unset too. `tauceti workers` keeps an explicit value as written |
+| `reactions` | bool | `true` | Whether a contest re-review is claimed with a 👀 on GitHub as well as in the shared GitHub state directory; `false` keeps the claim only in that directory (`--no-reactions`); no effect on a Forgejo source, which coordinates with Git leases |
 | `source` | string | unset | Supplementary repository directory or URL. Requires `roadmap` in `only` and a non-empty `roadmap_only` |
 | `author_model` | string | unset | Exact authoring model. Requires an `agent` other than `auto` |
 | `author_effort` | string | unset | Authoring reasoning effort for Codex, Claude, Antigravity, Kiro, or Grok. Requires an explicit `agent` |
@@ -775,12 +775,19 @@ relinking to the between-rounds pass. Where no such pass will follow (it is turn
 round did not take the build-tree lock), the round relinks what its agent built itself
 (`TAUCETI_RELINK_BUDGET_S`, default 180 s). The full pass,
 which also sweeps the worker's private Lake store and deletes setup files, runs between rounds in a
-child of the worker's loop, on the `.lake` the round left (in place, or parked beside a removed per-round worktree). It
+child of the worker's loop, on the `.lake` the round left (in place, or parked beside a removed per-round worktree).
+A single round (`tauceti work` without `--loop`) starts the same child as its last act, detached
+from the terminal, and exits; the child writes to the worker's log and goes on using the disk until
+it is done, its time is up or the worker's next round stops it. In a container, or a systemd unit
+that stops what its main process leaves behind, it ends with the round. After three round ends in a
+row whose pass was stopped, killed or shared nothing, the next round end relinks before it exits; a
+pass that ran its time and shared some files counts as run, even if files are left. The child
 runs at `nice` 10 for at most `TAUCETI_BACKGROUND_RELINK_BUDGET_S` (default 900 s) and resumes from
 its cursor next time. It holds `<state>/build-tree.lock` while it works. The next round takes that
 lock before it prepares any checkout: it asks the pass to stop at its next file, and kills it after
 20 s. Retention takes the same lock before deleting the worker's caches.
-`TAUCETI_BACKGROUND_RELINK=0` turns the between-rounds pass off, leaving only the round-end pass.
+`TAUCETI_BACKGROUND_RELINK=0` turns the between-rounds pass off, leaving only the round-end pass,
+which a single round then waits for before it exits.
 It runs only on Linux. A round marks its tree in use (`.lake/.tauceti-round-in-progress`) before
 its agent starts, and its round-end pass clears the mark once the agent's processes are gone. A
 round that is killed, or whose agent's cleanup is incomplete, leaves the mark: no between-rounds
@@ -988,6 +995,7 @@ entry with `enabled = true`.
 | `--anthropic-api-key-file PATH` | `anthropic_api_key_file` |
 | `--ignore-quota` | `ignore_quota`; use with an explicit subscription agent |
 | `--auto-refresh` | `auto_refresh` |
+| `--full-quality`, `--not-full-quality` | `full_quality` (`true`, `false`); neither leaves it unset |
 | `--roadmap-only AREA` | `roadmap_only` |
 | `--roadmap-skip AREAS` | `roadmap_skip`, as a comma-separated list |
 | `--all-roadmaps`, `--no-all-roadmaps` | `all_roadmaps` (`true`, `false`); neither leaves it unset |
@@ -1004,11 +1012,9 @@ entry with `enabled = true`.
 | `--stream` | `stream` |
 | `--isolate-home` | `isolate_home`; useful when the id is `default` |
 
-`add` cannot set `roadmap_extra_identities`, `respect_claims`, the `progress_*` keys, or `restart`, and
-always writes `enabled = true`. Use `workers edit` for those.
-`add` cannot set `roadmap_extra_identities`, `respect_claims`, `reactions`,
-or `restart`, and always writes `enabled = true`. Use `workers edit` for
-those.
+`add` cannot set `roadmap_extra_identities`, `respect_claims`, `own_branches`,
+`reactions`, the `progress_*` keys, or `restart`, and always writes
+`enabled = true`. Use `workers edit` for those.
 
 ## Actions
 

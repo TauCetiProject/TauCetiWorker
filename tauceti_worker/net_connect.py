@@ -28,6 +28,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import errno
+import functools
 import http.client
 import io
 import math
@@ -315,5 +316,25 @@ def install():
     __init__.__wrapped__ = original
     __init__.__doc__ = original.__doc__
     cls.__init__ = __init__
+    original_tunnel = cls._tunnel
+
+    @functools.wraps(original_tunnel)
+    def _tunnel(self):
+        original_tunnel(self)
+        # CONNECT can spend most of the timeout set before reading the proxy's
+        # reply. HTTPSConnection now wraps this socket and starts TLS immediately.
+        left = remaining()
+        if left is None:
+            return
+        try:
+            if left <= 0:
+                raise _deadline_error()
+            timeout = self.sock.gettimeout()
+            self.sock.settimeout(left if timeout is None else min(timeout, left))
+        except BaseException:
+            self.close()
+            raise
+
+    cls._tunnel = _tunnel
     if cls.response_class is http.client.HTTPResponse:
         cls.response_class = _DeadlineResponse

@@ -262,6 +262,7 @@ class AgentTranscriptRenderer:
         self._last_assistant: str | None = None
         self._last_plan: tuple[tuple[str, bool], ...] | None = None
         self.saw_work = False
+        self.session_id: str | None = None  # Claude Code's own id, which `claude --resume` takes
         self.terminal_failure_text: str | None = None
         self.terminal_failure_final = False
         self.compactions = 0
@@ -670,6 +671,9 @@ class AgentTranscriptRenderer:
         subtype = event.get("subtype")
         if kind == "system" and subtype == "init":
             self.active = True
+            session = event.get("session_id")
+            if isinstance(session, str) and session:
+                self.session_id = session
             detail = f"claude {event.get('session_id', '?')}"
             if event.get("model"):
                 detail += f" model={event['model']}"

@@ -235,6 +235,14 @@ def respect_claims() -> bool:
     return os.environ.get("TAUCETI_RESPECT_CLAIMS", "true").strip().lower() not in ("0", "false", "no", "off")
 
 
+def own_branches() -> re.Pattern[str] | None:
+    """The head branches whose pull requests this worker maintains and counts as open work, as a
+    regular expression searched in the branch name. Read live from TAUCETI_OWN_BRANCHES so
+    --own-branches is inherited by loop children. None when unset or blank: every branch."""
+    raw = os.environ.get("TAUCETI_OWN_BRANCHES", "")
+    return re.compile(raw) if raw else None
+
+
 def _switch(name: str, env=None) -> bool:
     return (os.environ if env is None else env).get(name, "true").strip().lower() not in ("0", "false", "no", "off")
 
@@ -244,6 +252,12 @@ def reactions_enabled(env=None) -> bool:
     shared GitHub state directory. On by default; read live from TAUCETI_REACTIONS so --no-reactions
     (which sets it to 0) is inherited by loop children."""
     return _switch("TAUCETI_REACTIONS", env)
+
+
+def full_quality() -> bool:
+    """Whether agents run every check of the PR template's quality pass. On by default; read live from
+    TAUCETI_FULL_QUALITY so --not-full-quality (which sets it to 0) is inherited by loop children."""
+    return _switch("TAUCETI_FULL_QUALITY")
 
 
 def roadmap_report_label() -> str | None:
@@ -622,9 +636,10 @@ class NoEligibleTarget(NoProgress):
 
 
 class TargetsPassedOver(NoProgress):
-    """Every candidate a target-list round tried within its bounded scan is claimed by another worker
-    or has landed. Not NoEligibleTarget: the list may still hold items past the tries, and a landing
-    can unlock dependents the scan never saw. Its message names where the next round's scan starts."""
+    """Every candidate a target-list round tried within its bounded scan is claimed by another worker,
+    has landed or needs an item no longer done. Not NoEligibleTarget: the list may still hold items past
+    the tries, and a landing can unlock dependents the scan never saw. Its message names where the
+    next round's scan starts."""
 
 
 class ReviewSourceUnavailable(NoProgress):

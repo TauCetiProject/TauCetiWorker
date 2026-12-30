@@ -36,7 +36,7 @@ from .agents import (
     KIRO_BUBBLE_MIN_VERSION,
     AuthoringProfile,
     BuildCacheWait,
-    _agy_keyring_token,
+    _agy_keyring_lookup,
     _agy_source_auth_dir,
     _read_agy_oauth_token,
     _resolve_agy_bubble_binary,
@@ -81,6 +81,7 @@ from .config import (
     legacy_project,
     log,
     one_line,
+    own_branches,
     progress_max_open,
     progress_strategy,
     roadmap_only,
@@ -202,7 +203,8 @@ examples:
   tauceti work --pr 412                 whatever the cascade wants to do to PR #412
   tauceti work --pr 412,415 --only review,fix   only those two PRs, only those two units
   tauceti work --only roadmap --roadmap-only ReductiveGroups
-  tauceti work --loop --full-quality --roadmap-only GRH   an umbrella: every area one goal needs
+  tauceti work --loop --roadmap-only GRH   an umbrella: every area one goal needs
+  tauceti work --loop --not-full-quality   quality-pass checks Q1, Q2 and Q5 only, not all five
   tauceti work --loop --roadmap-skip OneParameterSemigroups   leave that area to other workers
   tauceti work --only roadmap --extra-roadmap-prompt "Work on the material relevant to Higher Topos Theory"
   tauceti work --only review --agent claude --bubble
@@ -238,7 +240,7 @@ environment (each flag overrides its matching variable; full reference linked be
   TAUCETI_CODEX_AUTO_REFRESH=1  renew an expired Codex token (only if nothing else uses auth.json; docs/quota.md)
   TAUCETI_CODEX_REFRESH_PLANS  comma-separated Codex plans that may be renewed beyond the built-in list (see docs/quota.md)
   TAUCETI_CLAUDE_USAGE_CREDENTIALS  a second Claude login read for usage only (agents on a setup-token)
-  TAUCETI_FULL_QUALITY=1 same as --full-quality
+  TAUCETI_FULL_QUALITY=0 same as --not-full-quality (unset or 1: every quality-pass check, the default)
   TAUCETI_ACCOUNT        default for --account (require a specific Codex account)
   TAUCETI_GITHUB_ACCOUNT default for --github-account (select the GitHub login)
   TAUCETI_OVERLAP_BATCH_COMMITS  commits per scan session (default 160)
@@ -502,11 +504,24 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         default=None,
         help="instruct source-changing agents to apply the self-tested label to eligible PRs after successful local verification",
     )
+    # The quality pass is full by default. The two flags share a destination, so the last one given
+    # wins, as with the --x/--no-x pairs; --no-full-quality is the older spelling of --not-full-quality.
+    p.add_argument(
+        "--not-full-quality",
+        "--no-full-quality",
+        dest="full_quality",
+        action="store_false",
+        default=None,
+        help="have agents run only quality-pass checks Q1, Q2 and Q5 (the duplicate and proof-length checks) "
+        "and write `declined — not run` on the others; by default they run all five. Sets $TAUCETI_FULL_QUALITY=0",
+    )
     p.add_argument(
         "--full-quality",
-        action=argparse.BooleanOptionalAction,
+        dest="full_quality",
+        action="store_true",
         default=None,
-        help="have agents run all five quality-pass checks; by default they run Q1, Q2 and Q5 and decline the others",
+        help="have agents run all five quality-pass checks. This is the default; the flag is kept so existing "
+        "commands keep working, and overrides $TAUCETI_FULL_QUALITY=0 or an earlier --not-full-quality",
     )
     p.add_argument(
         "--extra-roadmap-prompt",
@@ -536,6 +551,18 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         default=None,
         help="opt OUT of avoiding roadmap targets other contributors have claimed on the "
         "intentions board (claim-respect is on by default). Sets $TAUCETI_RESPECT_CLAIMS=false",
+    )
+    p.add_argument(
+        "--own-branches",
+        dest="own_branches",
+        default=None,
+        metavar="REGEX",
+        help="maintain only pull requests whose head branch name the regular expression matches "
+        "anywhere (re.search): rebase, fix, fix-ci, bump and lint-repair take no other, and only "
+        "those of your own count toward --max-open-prs. For one login shared by several operators, "
+        "e.g. --own-branches='-(alpha|beta)$' for the workers `alpha` and `beta`, since roadmap "
+        "branches end in -<worker id>. Reviews are unaffected. Overrides $TAUCETI_OWN_BRANCHES for "
+        "this run",
     )
     p.add_argument(
         "--no-reactions",
@@ -1247,6 +1274,7 @@ def main(argv: list[str] | None = None) -> int:
                     "roadmap_targets_fallback": 1,
                     "goal": 1,
                     "targets_inspect": 1,
+                    "targets_format": 2,
                     "self_tested": 1,
                     "source_selection": 1,
                     "prefer_forge": 1,
@@ -1606,6 +1634,13 @@ def apply_all_roadmaps(args) -> None:
         os.environ["TAUCETI_ALL_ROADMAPS"] = "1" if args.all_roadmaps else "0"
 
 
+def apply_full_quality(args) -> None:
+    """--full-quality / --not-full-quality override $TAUCETI_FULL_QUALITY for this run and its loop
+    children (read live via full_quality()); neither leaves the inherited value, unset meaning full."""
+    if getattr(args, "full_quality", None) is not None:
+        os.environ["TAUCETI_FULL_QUALITY"] = "1" if args.full_quality else "0"
+
+
 def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[int, ...] = ()) -> int:
     pi_profile = getattr(args, "pi_profile", None) or _pi_work_profile(args, agent, only)
     if "security-audit" in only:
@@ -1722,8 +1757,7 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
     # Persist the operator's choice into loop children and recovery rounds.
     if getattr(args, "self_tested", None) is not None:
         os.environ["TAUCETI_SELF_TESTED"] = "1" if args.self_tested else "0"
-    if getattr(args, "full_quality", None) is not None:
-        os.environ["TAUCETI_FULL_QUALITY"] = "1" if args.full_quality else "0"
+    apply_full_quality(args)
     # --extra-roadmap-prompt likewise: validated here, at the boundary, then read live by do_roadmap via
     # extra_roadmap_prompt() so loop children see it without a flag of their own.
     if getattr(args, "extra_roadmap_prompt", None) is not None:
@@ -1750,6 +1784,12 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
         os.environ["TAUCETI_ROADMAP_EXTRA_IDENTITIES"] = args.roadmap_extra_identities
     if getattr(args, "respect_claims", None) is False:
         os.environ["TAUCETI_RESPECT_CLAIMS"] = "false"
+    if getattr(args, "own_branches", None) is not None:
+        os.environ["TAUCETI_OWN_BRANCHES"] = args.own_branches
+    try:
+        own_branches()
+    except re.error as e:
+        raise Die(f"--own-branches / $TAUCETI_OWN_BRANCHES: not a regular expression ({e})") from None
     # --auto-refresh likewise, so a loop child renews on the same authority the driver was given.
     if getattr(args, "auto_refresh", None):
         os.environ["TAUCETI_AUTO_REFRESH"] = "1"
@@ -2144,7 +2184,7 @@ def cmd_host_doctor(args) -> int:
             note += f", id {acct.account_id}"
         rows.append(("codex account", acct.describes_an_account and not acct.conflict, note))
     claude_creds = claude_dir(cfg.home) / ".credentials.json"
-    if _safe_exists(claude_creds) or sys.platform != "darwin":
+    if _safe_exists(claude_creds) or sys.platform != "darwin" or claude_usage_credentials() is not None:
         rows.append(("claude creds", _safe_exists(claude_creds), str(claude_creds)))
     else:
         # macOS keeps Claude creds in the login Keychain, not a file; the pacer reads them there.
@@ -2171,12 +2211,12 @@ def cmd_host_doctor(args) -> int:
     agy_state = agy_dir / "jetski_state.pbtxt"
     agy_token_ok = _safe_exists(agy_token)
     agy_state_ok = _safe_exists(agy_state)
-    agy_keyring_ok = False if agy_token_ok else (_agy_keyring_token() is not None)
-    agy_auth_ok = agy_token_ok or agy_keyring_ok or agy_state_ok
+    agy_keyring = None if agy_token_ok else _agy_keyring_lookup(agy_dir.parent)
+    agy_auth_ok = agy_token_ok or agy_keyring is not None or agy_state_ok
     agy_note = (
         str(agy_token)
         if agy_token_ok
-        else ("OS keyring (service=gemini, username=antigravity)" if agy_keyring_ok else str(agy_state))
+        else (f"OS keyring (service=gemini, username={agy_keyring[0]})" if agy_keyring else str(agy_state))
     )
     rows.append(("agy auth", agy_auth_ok, agy_note))
     kiro_db = kiro_data_dir(cfg.home) / "data.sqlite3"

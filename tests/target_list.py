@@ -559,7 +559,14 @@ class Round(unittest.TestCase):
             item.start()
             self.addCleanup(item.stop)
         self.claims = SimpleNamespace(begin_target_work=Mock(return_value=0))
-        cfg = SimpleNamespace(state=self.tmp, wid="worker3", checkout=self.tmp / "checkout", logdir=self.tmp / "logs")
+        cfg = SimpleNamespace(
+            state=self.tmp,
+            wid="worker3",
+            checkout=self.tmp / "checkout",
+            logdir=self.tmp / "logs",
+            home=self.tmp / "home",
+            quota_cache=self.tmp / "quota",
+        )
         self.w = SimpleNamespace(cfg=cfg, gh=github(), claims=self.claims)
 
     def author(self, area="auto"):
@@ -1797,6 +1804,7 @@ class Wiring(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             self.assertEqual(cli.main(["_fleet-protocol"]), 0)
         self.assertEqual(json.loads(out.getvalue())["goal"], 1)
+        self.assertEqual(json.loads(out.getvalue())["targets_format"], 2)
 
 
 GOAL = """# Goal: the strong law
