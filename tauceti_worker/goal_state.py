@@ -547,7 +547,7 @@ class View:
         if section is None:
             return self._unfingerprinted(item), ()
         state, got = aq.state_of(section, self.inputs, self.index)
-        self.unread.update(aq.unconverted(section, state, self.inputs, self.index))
+        self.unread.update(aq.unconverted(section, state, got))
         credited = any(b.startswith("credit:") for b in state.basis)
         if (
             state.unlocks_dependants

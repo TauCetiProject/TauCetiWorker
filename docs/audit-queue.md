@@ -51,10 +51,10 @@ Two reasons concern the fingerprint. `unconverted-record` is a record of another
 fingerprint rule that no `[[conversion]]` entry of `goals/fingerprint-changes/`
 carries to the current one; it counts for nothing, and the command and the round
 name each as `KEY FP ROADMAP_COMMIT`, the input of TauCetiRoadmap's
-`convert_fingerprints.py`. `context-changed`, the last of all reasons, is a done
-section whose list gives another `ctx:` than every one recorded with what it
-rests on: its roadmap's opening or its layer's shared text was edited since. It
-stays done.
+`convert_fingerprints.py`, also when its section's entry gives an earlier reason.
+`context-changed`, the last of all reasons, is a done section whose list gives
+another `ctx:` than every one recorded with what it rests on: its roadmap's
+opening or its layer's shared text was edited since. It stays done.
 
 ## The queue file
 

@@ -35,7 +35,7 @@ except ImportError:
     section_state = None
 NEEDS_STATE = unittest.skipIf(section_state is None, "tauceti_tools.section_state is not importable")
 
-FP, OLD = "aaaaaaaaaaaa", "bbbbbbbbbbbb"
+FP, OLD, OTHER = "aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"
 R1, R2, R3, R4 = ("1" * 40, "2" * 40, "3" * 40, "4" * 40)
 POSITIONS = {R1: 1, R2: 2, R3: 3, R4: 4}
 GOAL = f"""<!-- tauceti-targets:v1 -->
@@ -50,12 +50,12 @@ GOAL = f"""<!-- tauceti-targets:v1 -->
 """
 
 
-def body(key, fp=FP, rule=1, partial=False):
+def body(key, fp=FP, rule=1, partial=False, **more):
     data = {"focus": "Alg", "id": key}
     if partial:
         data["partial"] = True
     if fp is not None:
-        data.update(fp=fp, fp_rule=rule)
+        data.update(fp=fp, fp_rule=rule, **more)
     return f"Work.\n\n<!--tauceti-target:v1 {json.dumps(data, separators=(',', ':'))}-->\n"
 
 
@@ -355,7 +355,7 @@ class Rules(Fixture):
         directory.mkdir(exist_ok=True)
         (directory / "rule-2.toml").write_text(text)
 
-    def due(self, landings=(), records=()):
+    def due(self, landings=(), records=(), ledger=None):
         self.write_assessments(records)
         rows, _ = aq.read_classifications(self.roadmap)
         data = aq.Inputs(
@@ -363,6 +363,7 @@ class Rules(Fixture):
             assessments=aq.read_assessments(self.roadmap),
             classifications=rows,
             landings=list(landings),
+            ledger=ledger or {},
             revisions=dict(POSITIONS),
             base="main",
         )
@@ -384,6 +385,52 @@ class Rules(Fixture):
         self.assertEqual(self.due(landed), ([("Alg.1.1", "unreviewed-marker")], []))
         confirmed = assessment("a1", "Alg.1.1", "confirms", [("marker", "7")], fp=FP, fp_rule=2, context="o2/l1")
         self.assertEqual(self.due(landed, [confirmed]), ([], []))
+
+    def test_only_unconverted_records_are_named_and_whatever_reason_comes_first(self):
+        self.convert()
+        converted = [pull(7, "Alg.1.1", fp=OLD)]
+        read = assessment("a1", "Alg.1.1", "confirms", [("marker", "7")], fp=OLD)
+        self.assertEqual(self.due(converted, [read])[1], [])
+        landed = [*converted, pull(42, "Alg.1.1", fp=OTHER, roadmap_sha=R1)]
+        named = [f"Alg.1.1 {OTHER} {R1}"]
+        self.assertEqual(self.due(landed, [read]), ([("Alg.1.1", "unconverted-record")], named))
+        unreviewed = [*landed, pull(50, "Alg.1.1", rule=2)]
+        self.assertEqual(self.due(unreviewed, [read]), ([("Alg.1.1", "unreviewed-marker")], named))
+        disputed = assessment("a2", "Alg.1.1", "rejects", [("marker", "7")], fp_rule=2)
+        self.assertEqual(self.due(landed, [read, disputed]), ([("Alg.1.1", "conflicting-assessments")], named))
+
+    def test_a_record_is_not_named_once_assessments_of_the_current_text_answer_it(self):
+        third, fourth = "d" * 12, "e" * 12
+        landed = [pull(42, "Alg.1.1", fp=OTHER), pull(43, "Alg.1.1", fp=third)]
+        both = assessment("a1", "Alg.1.1", "confirms", [("marker", "42"), ("marker", "43")], fp=fourth)
+        lines = [f"Alg.1.1 {OTHER} -", f"Alg.1.1 {third} -", f"Alg.1.1 {fourth} {R1}"]
+        self.assertEqual(self.due(landed, [both])[1], lines)
+        rejects = assessment("a2", "Alg.1.1", "rejects", [("marker", "42")], revision=R4, fp_rule=2)
+        self.assertEqual(self.due(landed, [both, rejects])[1], lines[1:])
+        # Two verdicts answer the old one together.
+        confirms = assessment("a3", "Alg.1.1", "confirms", [("marker", "43")], revision=R4, fp_rule=2)
+        self.assertEqual(self.due(landed, [both, rejects, confirms]), ([], []))
+
+    def test_credits_and_unreadable_chains_of_rule_1_are_named(self):
+        pair = cr.Pair("Alg", "Alg.1.1", 1, OTHER)
+        evidence = {"declarations": [{"name": "Lib.thm", "in": "TauCeti"}], "coverage": "Lib.thm is the section."}
+        data = cr.credit_record(
+            pair, repository="org/lib", revision=R2, evidence=evidence, author="writer", roadmap_sha=R1, now=1000
+        )
+        credit, broken = cr.Record("a" * 40, data), cr.Record("b" * 40, {"unreadable": "not JSON"})
+        landed, named = [pull(50, "Alg.1.1", rule=2)], [f"Alg.1.1 {OTHER} {R1}"]
+        for records in ((credit,), (credit, broken)):
+            ledger = {pair: cr.Chain(records[-1].oid, records)}
+            self.assertEqual(self.due(ledger=ledger), ([("Alg.1.1", "unconverted-record")], named))
+            self.assertEqual(self.due(landed, ledger=ledger), ([("Alg.1.1", "unreviewed-marker")], named))
+        judged = assessment("a1", "Alg.1.1", "confirms", [("credit", credit.oid)], fp_rule=2, context="o2/l1")
+        self.assertEqual(self.due((), [judged], {pair: cr.Chain(credit.oid, (credit,))}), ([], []))
+
+    def test_a_marker_naming_no_roadmap_commit_is_named_without_one(self):
+        for sha, shown in ((R1, R1), ([], "-"), (7, "-"), (None, "-"), ("main", "-"), (R1 + "\n", "-")):
+            with self.subTest(sha=sha):
+                landed = [pull(7, "Alg.1.1", fp=OLD, roadmap_sha=sha)]
+                self.assertEqual(self.due(landed)[1], [f"Alg.1.1 {OLD} {shown}"])
 
     def test_a_changed_context_comes_after_every_other_reason(self):
         landed = [pull(7, "Alg.1.1", rule=2, merged_at=1), pull(8, "Alg.1.2", rule=2)]
