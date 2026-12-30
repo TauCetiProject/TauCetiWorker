@@ -2,13 +2,16 @@
 
 The agent needs only the hard-link probe before it starts. The full canonical pass, which also
 sweeps the worker's private Lake store and usually runs out of time, runs here instead: in a child
-of the worker's loop, after a round's process group has exited, on the `.lake` that round left.
+of the worker's loop, after a round's process group has exited, on the `.lake` that round left. A
+single round (`tauceti work` without `--loop`) starts the same child as it exits, detached from its
+terminal.
 
 - `request()`: after its round-end relink, the round names the checkout it built in.
 - `start()`: the loop spawns `_relink-between-rounds` once the round child has exited.
+- `start_after_round()`: a single round's last act, which spawns it for the pass it deferred.
 - `stop()`: the next round, before it touches any checkout (and retention, before it deletes a
   worker's caches), stops the child and takes the worker's build-tree lock. A round keeps it until
-  it exits.
+  it exits, or until `start_after_round()`.
 
 The build-tree lock (`<worker state>/build-tree.lock`) is the boundary. The child relinks only
 while it holds the lock, and every round that prepares a checkout holds it, so a pass never runs
@@ -48,8 +51,11 @@ CARRIED = (
     "TAUCETI_RELINK_SLOTS",
     "TAUCETI_BACKGROUND_RELINK_BUDGET_S",
 )
+STORES = ("LAKE_CACHE_DIR", "TAUCETI_BUILD_CACHE_ROOT")
 # Lock descriptors this process holds, by worker state directory.
 _HELD: dict[str, int] = {}
+# Whether a round end in this process left its relinking to a pass after the round.
+_DEFERRED = False
 
 
 def supported() -> bool:
@@ -96,11 +102,15 @@ def _idle_lake(checkout: Path, env) -> Path | None:
     return lake if worktrees(env) and lake.is_dir() and not lake.is_symlink() and not inside.exists() else None
 
 
-# Set by the loop for the rounds it spawns: only a loop starts the between-rounds pass afterwards.
+# Set by the loop for the rounds it spawns: the loop starts the between-rounds pass after them; any
+# other round starts it itself (`start_after_round`).
 LOOP_ROUND = "TAUCETI_LOOP_ROUND"
 # Round ends that may defer relinking in a row before one relinks itself again: a pass the next
 # rounds keep stopping before it converges anything must not leave a tree unshared for ever.
 MAX_DEFERRED = 3
+# Report counters of files a pass shared. An unfinished pass that ran its time and shared some
+# resets the deferral count: a round end's shorter pass would do less.
+PROGRESS = ("relinked", "relinked_private", "published_local", "published_ci")
 
 
 def _requests():
@@ -114,10 +124,10 @@ def _requests():
 def will_follow(env, checkout: Path) -> bool:
     """Whether this round end may leave relinking to a between-rounds pass.
 
-    Only for a loop's round holding one worker's build-tree lock, and only while earlier rounds have
-    not deferred this tree `MAX_DEFERRED` times without a pass completing it.
+    Only for a round holding one worker's build-tree lock, and only while earlier rounds have not
+    deferred this tree `MAX_DEFERRED` times without a pass completing it or getting on with it.
     """
-    if not enabled(env) or os.environ.get(LOOP_ROUND) != "1":
+    if not enabled(env):
         return False
     path, rows = _requests()
     if path is None:
@@ -133,7 +143,9 @@ def after_round_end(checkout: Path, env, report) -> None:
     Only `deferred is True` means the round end handed the pass to this module (and already
     requested it); a pass that ran reports how many files it deferred under the same key.
     """
+    global _DEFERRED
     if (report or {}).get("deferred") is True:
+        _DEFERRED = True
         return
     request(checkout, env, deferred=report is None or bool(report.get("skipped")))
 
@@ -159,7 +171,12 @@ def request(checkout: Path, env, *, deferred=False) -> bool:
     rows[str(checkout)] = dict(
         requested_at=time.time(),
         toolchain=toolchain,
-        env={key: env[key] for key in CARRIED if env.get(key) is not None},
+        # A single round's child runs in another directory: name the stores absolutely.
+        env={
+            key: os.path.abspath(env[key]) if key in STORES and env[key] else env[key]
+            for key in CARRIED
+            if env.get(key) is not None
+        },
         deferred=count + 1 if deferred else 0,
     )
     from .runtime_status import atomic_json
@@ -172,25 +189,64 @@ def request(checkout: Path, env, *, deferred=False) -> bool:
     return True
 
 
-def start(state: Path, running: subprocess.Popen | None = None) -> subprocess.Popen | None:
-    """From the loop, between rounds: spawn the pass if one was requested and none is running."""
+def start(
+    state: Path, running: subprocess.Popen | None = None, *, env=None, log_file: str | None = None
+) -> subprocess.Popen | None:
+    """From the loop, between rounds: spawn the pass if one was requested and none is running.
+
+    With `log_file` the child is detached: its own session, in the state directory, its output
+    appended there. `env` replaces this process's environment.
+    """
     if running is not None and running.poll() is None:
         return running
     state = worker_state(state)
-    if not enabled():
+    if not enabled(env):
         return None
     if not (state / REQUESTS).is_file():
         from . import lake_prune
 
-        if not (lake_prune.enabled(os.environ) and lake_prune.pending(state)):
+        if not (lake_prune.enabled(os.environ if env is None else env) and lake_prune.pending(state)):
             return None
     from .paths import self_argv, self_env
 
     try:
-        return subprocess.Popen(self_argv(COMMAND, "--state-dir", str(state)), env=self_env(), stdin=subprocess.DEVNULL)
+        with contextlib.nullcontext() if log_file is None else open(log_file, "ab") as output:
+            return subprocess.Popen(
+                self_argv(COMMAND, "--state-dir", str(state)),
+                env=self_env(env),
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=output,
+                cwd=None if log_file is None else state,  # Not the user's directory, or a removed worktree.
+                start_new_session=log_file is not None,
+            )
     except OSError as error:
         log(f"canonical store: between-rounds relink not started: {error}")
         return None
+
+
+def start_after_round(env) -> None:
+    """A single round's last act: let the build-tree lock go and start the pass it deferred, if any.
+
+    A loop's round leaves that to its loop. The child outlives this process and its terminal. `env`
+    is the environment the round started with, so the child gets what a loop's child gets and none
+    of the round's own additions (its push target). If the child cannot start, the request stays
+    on disk and counts towards `MAX_DEFERRED`.
+    """
+    global _DEFERRED
+    if not _DEFERRED or os.environ.get(LOOP_ROUND) == "1":
+        return
+    _DEFERRED = False
+    state = Path(next(iter(_HELD)))
+    while _HELD:
+        os.close(_HELD.popitem()[1])  # The child relinks only if it gets the lock at once.
+    log_file = os.environ.get("TAUCETI_LOG_FILE") or os.devnull
+    child = start(state, env=env, log_file=log_file)
+    if child is not None:
+        log(
+            f"canonical store: relinking continues in the background (pid {child.pid}, log {log_file}); "
+            "the next round stops it"
+        )
 
 
 def finish(running: subprocess.Popen | None) -> None:
@@ -411,7 +467,7 @@ def main(state_dir: str) -> int:
     later = relink_first(state)
     if not later:
         _prune(state, rows, stop=lambda: bool(stopping))
-    done, pools = [], set()
+    done, advanced, pools = [], [], set()
     for checkout, row in rows.items():
         if stopping:
             break
@@ -433,13 +489,19 @@ def main(state_dir: str) -> int:
             pools.add(expanded_cache.root(env))
         if report is None or not (report.get("incomplete") or report.get("skipped")):
             done.append(checkout)
+        elif not (report.get("stopped") or report.get("skipped")) and any(report.get(key) for key in PROGRESS):
+            advanced.append(checkout)
     if later and not stopping:
         _prune(state, rows, stop=lambda: bool(stopping))
-    if done:
+    if done or advanced:
+        # Read again; rounds add rows only while they hold the lock, so none is lost.
         rows = read_json(path)
         rows = rows if isinstance(rows, dict) else {}
         for checkout in done:
             rows.pop(checkout, None)
+        for checkout in advanced:
+            if isinstance(rows.get(checkout), dict):
+                rows[checkout]["deferred"] = 0
         try:
             if rows:
                 from .runtime_status import atomic_json

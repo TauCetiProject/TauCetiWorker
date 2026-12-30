@@ -266,6 +266,7 @@ try:
         all_roadmaps=True,
         roadmap_extra_identities=("Maintainer",),
         respect_claims=False,
+        own_branches="-(alpha|beta)$",
         progress_strategy="threshold",
         progress_max_open=1,
         progress_skip=("-Alpha", "Beta"),
@@ -401,6 +402,14 @@ try:
     assert "--auto-refresh" not in wm.WorkerSpec(id="plain").work_argv()
     assert wm.WorkerSpec.from_dict({"id": "plain"}, 0).auto_refresh is False
     assert wm.WorkerSpec.from_dict({"id": "opted", "auto_refresh": True}, 0).as_dict()["auto_refresh"] is True
+    assert parsed.own_branches == "-(alpha|beta)$", "a pattern beginning with `-` survives argparse"
+    assert "own_branches" not in wm.WorkerSpec(id="plain").as_dict()
+    try:
+        wm.WorkerSpec.from_dict({"id": "scoped", "own_branches": "-(alpha"}, 0)
+    except wm.WorkersError as error:
+        assert "workers[0].own_branches: not a regular expression" in str(error)
+    else:
+        raise AssertionError("a malformed own_branches pattern must fail at the configuration boundary")
     assert (parsed.progress_strategy, parsed.progress_max_open, parsed.progress_skip) == ("threshold", 1, "-Alpha,Beta")
     assert not [arg for arg in wm.WorkerSpec(id="plain").work_argv() if arg.startswith("--progress")]
     assert not [key for key in wm.WorkerSpec(id="plain").as_dict() if key.startswith("progress")]
@@ -556,6 +565,7 @@ try:
                         "roadmap_skip": ["Algebra"],
                         "roadmap_extra_identities": ["maintainer"],
                         "respect_claims": False,
+                        "own_branches": "-(alpha|beta)$",
                         "progress_strategy": "threshold",
                         "progress_skip": ["Algebra"],
                         "extra_roadmap_prompt": "Work on the material relevant to Higher Topos Theory",
@@ -611,6 +621,7 @@ worker3 — backing off
             also treat as self: maintainer
             claims: ignored
   guidance: Work on the material relevant to Higher Topos Theory
+  branches: only those matching -(alpha|beta)$
   reports:  threshold strategy
             at most 2 open
             skip: Algebra
