@@ -600,6 +600,7 @@ def display_survey(cfg, gh, *, progress=None):
             "bump",
             "lint-repair",
             "progress",
+            "audit",
             "overlap-scan",
             "overlap-fix",
         ):
