@@ -206,6 +206,15 @@ def _marker_refs(record: dict) -> set[str]:
     return {str(e.get("ref")) for e in record["evidence"] if isinstance(e, dict) and e.get("kind") == "marker"}
 
 
+def _cited_pull(ref: str) -> tuple[str, int | str]:
+    """The source and number of the pull request a marker ref names (the inverse of `aq.marker_ref`);
+    a ref no source has is taken as the content repository's."""
+    for source in (aq.CONTENT_SOURCE, *aq.commit_sources()):
+        if (number := aq.ref_number(source, ref)) is not None:
+            return source, number
+    return aq.CONTENT_SOURCE, ref
+
+
 def _unreadable(source) -> bool:
     """Whether a read of a source that goes on without what it cannot read has failed this round."""
     return getattr(source, "unreadable", False) is True
@@ -454,10 +463,9 @@ class View:
         if unread or aq.CONTENT_SOURCE not in map(_source_name, self.sources):
             for key in self.sections.keys() & self.index.assessments.keys():
                 for ref, (rule, fp) in self._cited(key, self._carried(self.sections[key])).items():
-                    number = int(ref) if ref.isdecimal() else ref
-                    pull = (aq.CONTENT_SOURCE, number)
+                    pull = _cited_pull(ref)
                     if pull not in self.shown and pull not in self.facts:
-                        row = {"source": aq.CONTENT_SOURCE, "number": number, "baseRefName": self.inputs.base}
+                        row = {"source": pull[0], "number": pull[1], "baseRefName": self.inputs.base}
                         row = self._placed(pull, {**row, "state": "MERGED", "verified": True})
                         unseen.append((key, (row, [{"fp": fp, "fp_rule": rule}])))
         if not (unseen or self.unsettled):

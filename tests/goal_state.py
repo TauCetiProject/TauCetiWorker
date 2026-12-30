@@ -474,6 +474,18 @@ class Sources(Fixture):
         native.recent = [pull(10)]
         self.assertEqual(self.states(native, self.github("listing")), ("done", "", ["Alg.2"]))
 
+    def test_a_landing_cited_by_its_qualified_key_is_the_one_its_forge_lists(self):
+        origin = "git.taucetiproject.org/taucetiproject/tauceti"
+        ref = f"forgejo:https://{origin}@1#10"
+        self.landed = {(origin, 10): R2}
+        native = Forge([pull()], url=f"https://{origin}")
+        for listed in (goal(), V2):
+            self.assess(("confirms", [ref], R3))
+            self.assertEqual(self.states(native, listed=listed), ("done", "", ["Alg.2"]))
+            self.assess(("confirms", [ref], R2), ("incomplete", [ref], R3))
+            for github in ((), (self.github("listing"),)):
+                self.assertEqual(self.states(native, *github, listed=listed), ("open", "reopened", ["Alg.1"]))
+
     def test_an_unseen_landing_is_judged_by_where_it_and_the_verdicts_are_in_the_history(self):
         native = Forge(url="https://forge.invalid/org/lib")
         opened, unseen = "open", "inflight"
@@ -589,10 +601,10 @@ class Sources(Fixture):
         github = self.github(
             rows=[both, {**pull(11, "CLOSED"), "title": both["title"], "body": body("Alg.4", "4" * 12)}]
         )
-        github.gh.target_queue_landed = Mock(side_effect=[GitHubError("HTTP 401"), False])
+        github.gh.target_queue_landing = Mock(side_effect=[GitHubError("HTTP 401"), None])
         fourth = f"- [ ] `Alg.4` — fourth (fp: {'4' * 12}; needs: none)\n"
         self.assertEqual(live(github, goal() + third + fourth), {**held, "Alg.4": ""})
-        self.assertEqual(github.gh.target_queue_landed.call_count, 2)
+        self.assertEqual(github.gh.target_queue_landing.call_count, 2)
 
     def test_an_items_own_search_corrects_a_landing_whose_proof_cannot_be_read(self):
         native = Forge(url="https://forge.invalid/org/lib")
