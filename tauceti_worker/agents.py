@@ -1598,6 +1598,14 @@ def host_agent_launch(prompt: str, profile: AuthoringProfile | str) -> tuple[lis
     return argv, env, stdin_text
 
 
+def _codex_config_args(profile: AuthoringProfile) -> list[str]:
+    """The ``-c`` options of every host Codex launch. ``codex exec resume`` reads them from its own
+    command line and does not restore them from the session, so a resumed turn gets the same ones."""
+    args = ["-c", f'model_reasoning_effort="{profile.effort}"'] if profile.effort else []
+    args += ["-c", 'model_reasoning_summary="detailed"', "-c", "show_raw_agent_reasoning=false"]
+    return [*args, "-c", f"background_terminal_max_timeout={CODEX_TERMINAL_WAIT_MS}"]
+
+
 def host_agent_argv(
     prompt: str, profile: AuthoringProfile | str, *, prompt_on_stdin: bool = False
 ) -> tuple[list[str], dict]:
@@ -1620,11 +1628,7 @@ def host_agent_argv(
         # Explicit model/effort flags are authoritative while preserving unrelated operator config
         # such as enterprise model providers, MCP servers, and notification hooks.
         env.pop("OPENAI_API_KEY", None)  # Codex rounds are paced against ChatGPT subscription usage
-        argv = ["codex", "exec", "--json", "--model", profile.model]
-        if profile.effort:
-            argv += ["-c", f'model_reasoning_effort="{profile.effort}"']
-        argv += ["-c", 'model_reasoning_summary="detailed"', "-c", "show_raw_agent_reasoning=false"]
-        argv += ["-c", f"background_terminal_max_timeout={CODEX_TERMINAL_WAIT_MS}"]
+        argv = ["codex", "exec", "--json", "--model", profile.model, *_codex_config_args(profile)]
         argv += ["--sandbox", "danger-full-access", "--skip-git-repo-check", "-" if prompt_on_stdin else prompt]
     elif profile.provider == "kiro":
         # --model is mandatory: Kiro's Auto router is never allowed to choose on
@@ -1823,10 +1827,10 @@ def run_agent_host(
                 "--model",
                 profile.model,
                 "--dangerously-bypass-approvals-and-sandbox",
+                *_codex_config_args(profile),
+                resume,
+                "-" if stdin_text is not None else prompt,
             ]
-            if profile.effort:
-                argv += ["-c", f'model_reasoning_effort="{profile.effort}"']
-            argv += [resume, "-" if stdin_text is not None else prompt]
         elif profile.provider == "claude":
             argv += ["--resume", resume]
         elif profile.provider == "agy":

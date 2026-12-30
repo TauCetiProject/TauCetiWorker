@@ -11,6 +11,7 @@ import sys
 import tempfile
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
@@ -57,6 +58,36 @@ check(
 )
 assert "OPENAI_API_KEY" not in env, "codex env must drop OPENAI_API_KEY (bills the ChatGPT plan)"
 print("[OK ] codex env drops OPENAI_API_KEY")
+
+# A resumed turn (the queue's follow-ups) gets the same configuration, for a prompt in argv and on stdin.
+for name, prompt in (("argv", P), ("stdin", "x" * (tc.agents.PROMPT_ARGV_LIMIT + 1))):
+    with tempfile.TemporaryDirectory() as td, patch.object(tc.agents, "run_agent_proc", return_value=0) as run:
+        tc.agents.run_agent_host(
+            Path(td), prompt, "codex", Path(td) / "logs", resume="thread-1", cache_note=False, host_caches=False
+        )
+    check(
+        f"codex resume, prompt in {name}",
+        run.call_args.args[0],
+        [
+            "codex",
+            "exec",
+            "resume",
+            "--json",
+            "--model",
+            "gpt-6.2-sol",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "-c",
+            'model_reasoning_effort="high"',
+            "-c",
+            'model_reasoning_summary="detailed"',
+            "-c",
+            "show_raw_agent_reasoning=false",
+            "-c",
+            "background_terminal_max_timeout=14400000",
+            "thread-1",
+            P if name == "argv" else "-",
+        ],
+    )
 
 a, env = tc.host_agent_argv(P, "claude")
 check(
