@@ -655,9 +655,10 @@ class Round(unittest.TestCase):
         self.assertEqual(run_body("Roadmap: PDE Extra\n").returncode, 1)
         self.assertEqual(run_body("Cites `PDE/README.md`.\n\nRoadmap: none\n").returncode, 1)
 
-        # Non-roadmap READMEs and fenced/quoted examples do not false-positive.
+        # Non-roadmap READMEs, GitHub blob/tree URLs, and fenced/quoted examples do not false-positive.
         clean = (
-            "Updates `PDE/README.md` and checks `docs/README.md` and `Mathlib/README.md`.\n"
+            "Updates `PDE/README.md` (https://github.com/TauCetiProject/TauCetiRoadmap/blob/main/"
+            "TauCetiRoadmap/PDE/README.md) and checks `docs/README.md` and `Mathlib/README.md`.\n"
             "> Roadmap: QuotedExample\n"
             "```\nRoadmap: FencedExample\n```\n"
             "Roadmap: PDE\n"
