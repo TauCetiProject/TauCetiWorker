@@ -37,6 +37,7 @@ class RoundContext:
 
     def __init__(self, cfg: Config, *, record_activity=True):
         self.cfg = cfg
+        self._environ = dict(os.environ)  # Before the round adds to it; see `start_after_round`.
         self.deadline = float(os.environ.get("TAUCETI_ROUND_DEADLINE") or (time.time() + ROUND_TIMEOUT))
         os.environ["TAUCETI_ROUND_DEADLINE"] = str(self.deadline)
         self._fd: int | None = None
@@ -151,6 +152,13 @@ class RoundContext:
             except OSError:
                 pass
             self._fd = None
+        # Last: nothing of this round needs its build tree any more.
+        from .background_relink import start_after_round
+
+        try:
+            start_after_round(self._environ)
+        except Exception as e:
+            log(f"canonical store: between-rounds relink not started: {e}")
 
     def __exit__(self, *exc) -> bool:
         self.interrupted = exc[0] in (SystemExit, KeyboardInterrupt)

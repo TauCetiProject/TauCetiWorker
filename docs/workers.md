@@ -775,12 +775,19 @@ relinking to the between-rounds pass. Where no such pass will follow (it is turn
 round did not take the build-tree lock), the round relinks what its agent built itself
 (`TAUCETI_RELINK_BUDGET_S`, default 180 s). The full pass,
 which also sweeps the worker's private Lake store and deletes setup files, runs between rounds in a
-child of the worker's loop, on the `.lake` the round left (in place, or parked beside a removed per-round worktree). It
+child of the worker's loop, on the `.lake` the round left (in place, or parked beside a removed per-round worktree).
+A single round (`tauceti work` without `--loop`) starts the same child as its last act, detached
+from the terminal, and exits; the child writes to the worker's log and goes on using the disk until
+it is done, its time is up or the worker's next round stops it. In a container, or a systemd unit
+that stops what its main process leaves behind, it ends with the round. After three round ends in a
+row whose pass was stopped, killed or shared nothing, the next round end relinks before it exits; a
+pass that ran its time and shared some files counts as run, even if files are left. The child
 runs at `nice` 10 for at most `TAUCETI_BACKGROUND_RELINK_BUDGET_S` (default 900 s) and resumes from
 its cursor next time. It holds `<state>/build-tree.lock` while it works. The next round takes that
 lock before it prepares any checkout: it asks the pass to stop at its next file, and kills it after
 20 s. Retention takes the same lock before deleting the worker's caches.
-`TAUCETI_BACKGROUND_RELINK=0` turns the between-rounds pass off, leaving only the round-end pass.
+`TAUCETI_BACKGROUND_RELINK=0` turns the between-rounds pass off, leaving only the round-end pass,
+which a single round then waits for before it exits.
 It runs only on Linux. A round marks its tree in use (`.lake/.tauceti-round-in-progress`) before
 its agent starts, and its round-end pass clears the mark once the agent's processes are gone. A
 round that is killed, or whose agent's cleanup is incomplete, leaves the mark: no between-rounds
