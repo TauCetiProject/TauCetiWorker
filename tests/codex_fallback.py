@@ -482,6 +482,34 @@ check(
     (LUNA, 0, True),
 )
 check("no account fingerprint: reported, not cached", round_outcome(METADATA_MISS, account=False)[2], True)
+
+
+def authoring_paused(cfg, profile):
+    try:
+        tc.agents.validate_codex_authoring_access(cfg, profile)
+    except tc.config.NoProgress:
+        return True
+    return False
+
+
+with tempfile.TemporaryDirectory() as td:
+    cfg = make_cfg(Path(td))
+    profile = tc.agents.replace(make_profile(), fallback_models=())
+    refusal = {
+        "provider": "codex",
+        "account": tc.quota.Quota(cfg).codex_account_fingerprint(),
+        "rc": 1,
+        "saw_work": False,
+        "terminal_failure": PLAIN_UNSUPPORTED,
+    }
+    tc.agents.note_codex_round_rejection(cfg, profile, profile, dict(refusal, saw_work=True))
+    check("a rejection after work does not pause a pinned model", authoring_paused(cfg, profile), False)
+    tc.agents.note_codex_round_rejection(cfg, profile, profile, refusal)
+    check("a zero-work rejection pauses this pin", authoring_paused(cfg, profile), True)
+    check("another model is not paused", authoring_paused(cfg, tc.agents.replace(profile, model=LUNA)), False)
+    codex_login(cfg, "acct-replacement")
+    check("a replacement login is not paused", authoring_paused(cfg, profile), False)
+
 check(
     "a refusal is not charged to a login switched to during the round",
     round_outcome(METADATA_MISS, switch_to="acct-other")[:3],

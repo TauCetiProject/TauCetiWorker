@@ -34,6 +34,7 @@ from . import (
     provider_pause,
 )
 from .agents import (
+    CODEX_AUTHORING_ACCESS_REFUSED,
     AuthoringProfile,
     BuildCacheUnavailable,
     BuildCacheWait,
@@ -64,6 +65,7 @@ from .agents import (
     take_last_agent_infra_failure,
     take_last_agent_run,
     validate_agy_model_access,
+    validate_codex_authoring_access,
     validate_kiro_model_access,
     wrapper_bin,
 )
@@ -2201,6 +2203,8 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         # checkout-independent and the selected profile is then consumed exactly once by either backend.
         opts.authoring_profile = resolve_codex_model_access(w.cfg, profile, account=getattr(opts, "account", None))
         opts.codex_default_profile = profile
+    if profile and profile.provider == "codex":
+        validate_codex_authoring_access(w.cfg, getattr(opts, "authoring_profile", None) or profile)
     if profile and profile.provider == "claude" and profile.fallback_models:
         opts.authoring_profile = resolve_claude_model_access(w.cfg, profile)
         opts.claude_default_profile = profile
@@ -2287,16 +2291,20 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
             if not api_mode():
                 raise
             raise admission_failure(str(error)) from None
-        codex_default = getattr(opts, "codex_default_profile", None) if profile else None
+        codex_profile = None
+        if profile and profile.provider == "codex":
+            codex_profile = getattr(opts, "codex_default_profile", None) or profile
         claude_default = getattr(opts, "claude_default_profile", None) if profile else None
-        if codex_default is not None or claude_default is not None:
+        if codex_profile is not None or claude_default is not None:
             take_last_agent_run()  # a refusal left by an earlier run is not this round's
         try:
             rc = _run_github_stage(stage, fn, w, sv, c, opts, bubble)
         finally:
             last_run = take_last_agent_run()
-            if codex_default is not None:
-                note_codex_round_rejection(w.cfg, codex_default, opts.authoring_profile, last_run)
+            if codex_profile is not None:
+                note_codex_round_rejection(
+                    w.cfg, codex_profile, getattr(opts, "authoring_profile", None) or profile, last_run
+                )
             if claude_default is not None:
                 note_claude_round_rejection(w.cfg, claude_default, opts.authoring_profile, last_run)
     if c.pr and stage in FILE_CHANGE_STAGES:
@@ -2782,7 +2790,11 @@ def _refund_infra_failure(w, c, label: str, charged: tuple[str, ...]) -> None:
     reason = take_last_agent_infra_failure()
     if not reason:
         return
-    account_limit = reason in {"provider subscription limit reached", "provider credit balance exhausted"}
+    account_limit = reason in {
+        "provider subscription limit reached",
+        "provider credit balance exhausted",
+        CODEX_AUTHORING_ACCESS_REFUSED,
+    }
     refunds = w.counters.read(f"infra-{label}-{c.pr}") if account_limit else w.counters.incr(f"infra-{label}-{c.pr}")
     if refunds > MAX_INFRA_REFUNDS and not account_limit:
         warn_red(

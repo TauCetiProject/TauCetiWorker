@@ -475,6 +475,31 @@ def _refused_login(run: dict, current: str | None, cache_path: Path, *, fallback
     return fp
 
 
+CODEX_AUTHORING_ACCESS_REFUSED = "Codex refused authoring access before doing work"
+
+
+def _codex_authoring_refusal(run: dict | None) -> tuple[int | None, str | None, str | None] | None:
+    if not run or run.get("provider") != "codex" or not run.get("rc") or run.get("saw_work"):
+        return None
+    details = _codex_payload_details(run.get("terminal_failure"))
+    if details and (details[0] == 401 or _codex_model_rejected(*details)):
+        return details
+    return None
+
+
+def validate_codex_authoring_access(cfg: Config, profile: AuthoringProfile) -> None:
+    """Pause only the Codex model and login that rejected a previous authoring round."""
+    refusal = _read_json_file(cfg.quota_cache / "codex-authoring-refusal.json")
+    if not isinstance(refusal, dict) or refusal.get("model") != profile.model:
+        return
+    until = refusal.get("until")
+    if not isinstance(until, (int, float)) or not time.time() < until:
+        return
+    login = Quota(cfg).codex_account_fingerprint()
+    if login is not None and refusal.get("fp") == login:
+        raise NoProgress(f"codex: {profile.model} rejected this login; authoring paused until the access recheck")
+
+
 def note_codex_round_rejection(
     cfg: Config, profile: AuthoringProfile, selected: AuthoringProfile, run: dict | None
 ) -> None:
@@ -484,10 +509,8 @@ def note_codex_round_rejection(
     model the host CLI accepts. ``profile`` is the unresolved default, ``selected`` what the round ran,
     and ``run`` the round's ``take_last_agent_run()`` record.
     """
-    if not run or run.get("provider") != "codex" or not run.get("rc") or run.get("saw_work"):
-        return
-    details = _codex_payload_details(run.get("terminal_failure"))
-    if not details or not _codex_model_rejected(*details):
+    details = _codex_authoring_refusal(run)
+    if details is None:
         return
     detail = details[1] or details[2] or f"HTTP {details[0]}"
     chain = (profile.model, *profile.fallback_models)
@@ -495,8 +518,23 @@ def note_codex_round_rejection(
         idx = chain.index(selected.model)
     except ValueError:
         idx = len(chain) - 1
-    if idx >= len(chain) - 1:
-        warn_red(f"codex: the authoring round rejected the fallback model {selected.model} ({detail})")
+    if details[0] == 401 or idx >= len(chain) - 1:
+        fp = _refused_login(
+            run, Quota(cfg).codex_account_fingerprint(), cfg.quota_cache / "codex-model-access.json", fallback=False
+        )
+        if fp is not None:
+            try:
+                cfg.quota_cache.mkdir(parents=True, exist_ok=True)
+                _write_json_atomic(
+                    cfg.quota_cache / "codex-authoring-refusal.json",
+                    {"fp": fp, "model": selected.model, "until": time.time() + CODEX_MODEL_ACCESS_TTL},
+                )
+            except OSError as error:
+                warn_red(f"codex: could not save the authoring pause: {error}")
+            else:
+                warn_red(f"codex: {selected.model} rejected this login ({detail}); pausing authoring for this model")
+                return
+        warn_red(f"codex: the authoring round rejected {selected.model} ({detail})")
         return
     next_model = chain[idx + 1]
     fp = _refused_login(
@@ -2340,6 +2378,8 @@ def run_agent_proc(
             return None
         classification_text = "\n".join(tail)
         if renderer.terminal_failure_final and renderer.terminal_failure_text:
+            if _codex_authoring_refusal(_LAST_AGENT_RUN) is not None:
+                return CODEX_AUTHORING_ACCESS_REFUSED
             classification_text = renderer.terminal_failure_text
         reason = classify_agent_failure(classification_text)
         if reason == "provider credit balance exhausted" and not all(

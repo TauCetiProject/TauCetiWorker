@@ -187,7 +187,11 @@ with tempfile.TemporaryDirectory() as state:
     check("cap survives a moving head", charged_again, True)
     check("cap leaves the attempt charged", w.counters.read(KEYS[0]), 3)
 
-for refusal in ("provider credit balance exhausted", "provider subscription limit reached"):
+for refusal in (
+    "provider credit balance exhausted",
+    "provider subscription limit reached",
+    "Codex refused authoring access before doing work",
+):
     with tempfile.TemporaryDirectory() as state:
         w = fresh(state)
         for _ in range(wu.MAX_INFRA_REFUNDS + 3):
