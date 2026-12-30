@@ -227,6 +227,14 @@ with tempfile.TemporaryDirectory() as tmp:
         "source_repository": "fleet/TauCeti",
         "source_ref": "tauceti-bump-push/9",
     }
+    # A later push of the same round asks to advance from the round's own first one; a round that
+    # pushed nothing still asks from the head it started from.
+    (work / "a").write_text("3\n")
+    run_git(work, "commit", "-qam", "second repair")
+    for scope, head in (("stale", expected), ("uncertain", expected), ("ok", tip)):
+        assert safe_push("200", scope).returncode == 0
+        body = json.loads((tmp / "body").read_text())
+        assert (body["expected"], body["tip"]) == (head, run_git(work, "rev-parse", "HEAD")), scope
     # An incomplete routing never reaches the service.
     (tmp / "argv").unlink()
     result = subprocess.run(
