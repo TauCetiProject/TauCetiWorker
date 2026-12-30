@@ -5339,6 +5339,7 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
         raise Die(f"fetch {REVIEW} failed")
     bundle = stage_rubrics(refs / "review", refs / "rubrics")
     os.environ["TAUCETI_REQUIRE_TARGET_MARKER"] = "1"
+    os.environ["TAUCETI_ROADMAP_CHECKOUT"] = str(refs / "roadmap")
     roadmap_dir_name = os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap")
     roadmap_sha = roadmap_head(refs / "roadmap")
     core = core_rule(only, refs / "roadmap" / roadmap_dir_name)

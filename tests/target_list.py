@@ -618,52 +618,112 @@ class Round(unittest.TestCase):
         script = REPO / "scripts" / "gh-safe-pr-create"
         return subprocess.run([script, "--body", body], env=env, capture_output=True).returncode
 
-    def test_roadmap_attribution_rejects_undeclared_consumer_citations(self):
-        """gh-safe-pr-create rejects PR bodies that would be labeled roadmap/Unknown."""
+    def test_roadmap_attribution_matches_canonical_labeler(self):
+        """gh-safe-pr-create filters citations through canonical active/Completed areas like roadmap_label.py."""
+        import importlib.resources
+
         if not (self.tmp / "bin").exists():
             (self.tmp / "bin").mkdir()
             (self.tmp / "bin" / "gh").write_text("#!/bin/sh\nexit 0\n")
             (self.tmp / "bin" / "gh").chmod(0o755)
-        env = {"PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}"}
+        roadmap_root = self.tmp / "roadmap-checkout"
+        for rel in (
+            "TauCetiRoadmap/ModelCategoryTheory/README.md",
+            "TauCetiRoadmap/ModelCategoryTheory/KanQuillen/README.md",
+            "TauCetiRoadmap/QuantumErrorCorrection/README.md",
+            "TauCetiRoadmap/TopologicalQuantumOrderAndSpectralStability/README.md",
+            "TauCetiRoadmap/FiniteGroupLatticeAnyons/README.md",
+            "TauCetiRoadmap/PDE/README.md",
+            "Completed/ArchivedArea/README.md",
+        ):
+            p = roadmap_root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("# roadmap\n")
+
+        scripts_dir = str(importlib.resources.files("tauceti_tools") / "assets" / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import roadmap_label as rl
+
+        areas = rl.canonical_areas(roadmap_root)
+        env = {
+            "PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}",
+            "TAUCETI_ROADMAP_CHECKOUT": str(roadmap_root),
+        }
         script = REPO / "scripts" / "gh-safe-pr-create"
 
-        def run_body(body):
-            return subprocess.run([script, "--body", body], env=env, capture_output=True, text=True)
+        def run_body(body, *, with_checkout=True):
+            run_env = env if with_checkout else {"PATH": env["PATH"]}
+            return subprocess.run([script, "--body", body], env=run_env, capture_output=True, text=True)
 
-        # Undeclared extra roadmap citation fails with an actionable Consumer roadmap hint.
-        missing_consumer = (
-            "Completes `QuantumErrorCorrection/README.md` §3.1 for "
-            "`TopologicalQuantumOrderAndSpectralStability/README.md` and `FiniteGroupLatticeAnyons/README.md`.\n\n"
-            "Roadmap: QuantumErrorCorrection\n"
-            "Consumer roadmap: TopologicalQuantumOrderAndSpectralStability\n"
-            '<!--tauceti-target:v1 {"focus":"QuantumErrorCorrection","id":"stab"}-->\n'
-        )
-        res = run_body(missing_consumer)
-        self.assertEqual(res.returncode, 1)
-        self.assertIn("Consumer roadmap: FiniteGroupLatticeAnyons", res.stderr)
+        cases = [
+            # Nested sub-roadmap (KanQuillen) and non-roadmap capitalized paths must NOT false-reject.
+            (
+                "nested-subroadmap",
+                "Advances TauCetiRoadmap/ModelCategoryTheory/KanQuillen/README.md and cites "
+                "`TauCetiTools/README.md`, `Mathlib/README.md`, and "
+                "https://github.com/TauCetiProject/TauCetiRoadmap/blob/main/"
+                "TauCetiRoadmap/ModelCategoryTheory/README.md.\n\n"
+                "Roadmap: ModelCategoryTheory\n"
+                '<!--tauceti-target:v1 {"focus":"ModelCategoryTheory","id":"kan-quillen"}-->\n',
+                0,
+            ),
+            # Undeclared extra canonical area fails with an actionable Consumer roadmap hint.
+            (
+                "missing-consumer",
+                "Completes `QuantumErrorCorrection/README.md` §3.1 for "
+                "`TopologicalQuantumOrderAndSpectralStability/README.md` and `FiniteGroupLatticeAnyons/README.md`.\n\n"
+                "Roadmap: QuantumErrorCorrection\n"
+                "Consumer roadmap: TopologicalQuantumOrderAndSpectralStability\n"
+                '<!--tauceti-target:v1 {"focus":"QuantumErrorCorrection","id":"stab"}-->\n',
+                1,
+            ),
+            # Adding the missing Consumer roadmap line lets the PR pass.
+            (
+                "declared-consumer",
+                "Completes `QuantumErrorCorrection/README.md` §3.1 for "
+                "`TopologicalQuantumOrderAndSpectralStability/README.md` and `FiniteGroupLatticeAnyons/README.md`.\n\n"
+                "Roadmap: QuantumErrorCorrection\n"
+                "Consumer roadmap: TopologicalQuantumOrderAndSpectralStability\n"
+                "Consumer roadmap: FiniteGroupLatticeAnyons\n"
+                '<!--tauceti-target:v1 {"focus":"QuantumErrorCorrection","id":"stab"}-->\n',
+                0,
+            ),
+            # Completed/ roadmaps are canonical areas too.
+            (
+                "completed-undeclared",
+                "Extends `ArchivedArea/README.md`.\n\nRoadmap: PDE\n",
+                1,
+            ),
+            (
+                "completed-declared",
+                "Extends `ArchivedArea/README.md`.\n\nRoadmap: PDE\nConsumer roadmap: ArchivedArea\n",
+                0,
+            ),
+            # Invalid/conflicting/malformed Roadmap: lines and Roadmap: none with canonical citation fail.
+            ("unknown-declared", "Roadmap: NotARoadmap\n", 1),
+            ("conflicting-declared", "Roadmap: PDE\nRoadmap: ModelCategoryTheory\n", 1),
+            ("malformed-declared", "Roadmap: PDE Extra\n", 1),
+            ("none-with-citation", "Cites `PDE/README.md`.\n\nRoadmap: none\n", 1),
+            # Fenced/quoted Roadmap: examples do not conflict.
+            (
+                "quoted-and-fenced",
+                "Updates `PDE/README.md`.\n> Roadmap: QuotedExample\n```\nRoadmap: FencedExample\n```\nRoadmap: PDE\n",
+                0,
+            ),
+        ]
+        for name, body, expected_rc in cases:
+            with self.subTest(case=name):
+                label = rl.classify("feat: test", body, ["TauCeti/Test.lean"], areas)
+                self.assertEqual(label != rl.UNKNOWN_LABEL, expected_rc == 0, (name, label))
+                res = run_body(body)
+                self.assertEqual(res.returncode, expected_rc, (name, res.stderr))
+                if name == "missing-consumer":
+                    self.assertIn("Consumer roadmap: FiniteGroupLatticeAnyons", res.stderr)
 
-        # Adding the missing Consumer roadmap line lets the PR pass.
-        fixed = missing_consumer.replace(
-            "Consumer roadmap: TopologicalQuantumOrderAndSpectralStability\n",
-            "Consumer roadmap: TopologicalQuantumOrderAndSpectralStability\n"
-            "Consumer roadmap: FiniteGroupLatticeAnyons\n",
-        )
-        self.assertEqual(run_body(fixed).returncode, 0)
-
-        # Conflicting/malformed Roadmap: lines and Roadmap: none with roadmap citations are rejected.
-        self.assertEqual(run_body("Roadmap: PDE\nRoadmap: Forcing\n").returncode, 1)
-        self.assertEqual(run_body("Roadmap: PDE Extra\n").returncode, 1)
-        self.assertEqual(run_body("Cites `PDE/README.md`.\n\nRoadmap: none\n").returncode, 1)
-
-        # Non-roadmap READMEs, GitHub blob/tree URLs, and fenced/quoted examples do not false-positive.
-        clean = (
-            "Updates `PDE/README.md` (https://github.com/TauCetiProject/TauCetiRoadmap/blob/main/"
-            "TauCetiRoadmap/PDE/README.md) and checks `docs/README.md` and `Mathlib/README.md`.\n"
-            "> Roadmap: QuotedExample\n"
-            "```\nRoadmap: FencedExample\n```\n"
-            "Roadmap: PDE\n"
-        )
-        self.assertEqual(run_body(clean).returncode, 0)
+        # Without a roadmap checkout available, nested/capitalized paths never false-reject.
+        self.assertEqual(run_body(cases[0][1], with_checkout=False).returncode, 0)
+        self.assertEqual(run_body("Roadmap: PDE\nRoadmap: ModelCategoryTheory\n", with_checkout=False).returncode, 1)
 
     def test_the_markers_reach_the_wrapper_in_a_bubble_round(self):
         """The two-line TAUCETI_TARGET_MARKER through the Bubble command string: built by run_in_bubble's
