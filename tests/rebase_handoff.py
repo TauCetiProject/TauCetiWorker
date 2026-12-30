@@ -401,6 +401,49 @@ def test_conflict_round_settles_open_review_findings():
     assert only in obsolete and imported["body"] not in obsolete and heading not in obsolete
 
 
+def test_unknown_mergeability_with_merge_conflict_label():
+    """UNKNOWN mergeability with `merge-conflict` queues rebase; dispatch still confirms live state."""
+    from tauceti_worker import work_units
+
+    def with_mergeable(number, mergeable, labels=()):
+        row = pr(number, labels=labels)
+        row["mergeable"] = mergeable
+        return row
+
+    raw = [
+        with_mergeable(31, "UNKNOWN", ("merge-conflict",)),
+        with_mergeable(32, "UNKNOWN", ("merge-conflict", "hold")),
+        with_mergeable(33, "UNKNOWN", ()),
+        with_mergeable(34, "MERGEABLE", ("merge-conflict",)),
+        {
+            **with_mergeable(35, "UNKNOWN", ("merge-conflict",)),
+            "author": {"login": "tauceti-review-bot", "is_bot": True},
+            "headRefName": survey_mod.BUMP_HEAD_PREFIX + "test",
+            "headRepositoryOwner": {"login": "TauCetiProject"},
+            "headRepository": {"name": "TauCeti"},
+        },
+    ]
+    gh = GitHub()
+    counters = SimpleNamespace(read=lambda _: 0)
+    with (
+        patch.object(survey_mod, "me", return_value="me"),
+        patch.object(survey_mod, "can_push", return_value=True),
+        patch.object(gh, "open_prs", return_value=raw),
+    ):
+        sv = survey_mod.survey(SimpleNamespace(wid="test"), gh, None, counters, deep=False)
+    assert [c.pr for c in sv.rebaseable.actionable] == [31, 35]
+    assert sv.rebaseable.actionable[0].reason == "conflicting"
+    assert sv.rebaseable.actionable[1].reason == "dependency bump reconciliation"
+
+    w = SimpleNamespace(cfg=SimpleNamespace(state=Path(tempfile.gettempdir())), gh=gh)
+    for live_mergeable, expected in (("CONFLICTING", True), ("MERGEABLE", False), ("UNKNOWN", False)):
+        live = {**raw[0], "state": "OPEN", "isDraft": False, "baseRefName": "main", "mergeable": live_mergeable}
+        with patch.object(gh, "pr_view", return_value=live):
+            cand = replace(sv.rebaseable.actionable[0])
+            assert work_units._still_actionable("rebase", w, sv, cand) is expected
+            assert cand.live_conflict is expected
+
+
 if __name__ == "__main__":
     test_launch_rechecks_head_hold_and_active_marker()
     test_semantic_evidence_reaches_claimed_repair()
@@ -411,4 +454,5 @@ if __name__ == "__main__":
     test_green_push_handoff_cycle_keeps_its_per_pr_bound()
     test_broken_retry_evidence_suppresses_rebase()
     test_conflict_round_settles_open_review_findings()
+    test_unknown_mergeability_with_merge_conflict_label()
     print("PASS: trusted fork handoff, ownership, stale heads, pause labels and retry cap")

@@ -1313,9 +1313,13 @@ def classify_survey(
         labels = {label.lower() for label in p.labels}
         if labels & {"keep", "hold", "wip", "human", "on-hold", "do-not-close"}:
             continue
+        # Bulk GitHub / github-state surveys can return mergeable == "UNKNOWN" even after
+        # merge-conflicts.yml has already applied the `merge-conflict` label. Surface those
+        # PRs as rebase candidates so dispatch re-verifies live mergeability directly.
+        conflicting = p.mergeable == "CONFLICTING" or (p.mergeable == "UNKNOWN" and "merge-conflict" in labels)
         if (
             cached_only
-            and p.mergeable != "CONFLICTING"
+            and not conflicting
             and "needs-rebase" in labels
             and not facts.get(p.number, {}).get("issue_complete")
             and not isinstance(gh, GitHub)
@@ -1324,7 +1328,7 @@ def classify_survey(
             continue
         handoff = foreign
         pending_handoff = False
-        if not foreign and p.mergeable != "CONFLICTING" and "needs-rebase" in labels:
+        if not foreign and not conflicting and "needs-rebase" in labels:
             compact = getattr(rs, "_survey_facts", {}).get(p.number, {})
             handoff = compact.get("issue_complete") and p.head_oid in compact["rebase_heads"]
             # Old compact records deliberately omit import-specific requests. A negative
@@ -1343,7 +1347,7 @@ def classify_survey(
         if p.automatic_bump:
             # A red dependency migration may require many conflict repairs before
             # its first green head. Existing loop backoff and quotas bound retries.
-            if p.mergeable == "CONFLICTING" or handoff:
+            if conflicting or handoff:
                 sv.rebaseable.actionable.append(
                     Candidate(
                         p.number,
@@ -1360,7 +1364,7 @@ def classify_survey(
         except RebaseBudgetUnavailable as error:
             budget_error = str(error)
         reason = "conflicting"
-        if p.mergeable != "CONFLICTING":
+        if not conflicting:
             if not handoff:
                 continue
             reason = (
