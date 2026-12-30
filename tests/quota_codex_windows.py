@@ -105,7 +105,44 @@ p = q._codex_from_payload(
 check("limit_reached ⇒ exhausted", p.windows[0].status, "exhausted")
 check("limit_reached ⇒ unavailable", p.available, False)
 
-# Positive headroom, not "not over budget": a window with ZERO elapsed time has a zero budget under the
+
+# An unopened session stays at a full duration until first spend. It has no reset timestamp.
+def startup(used=0, remaining=HOUR5, *, weekly_used=10, exhausted=False):
+    return q._codex_from_payload(
+        {
+            "rate_limit": {
+                "limit_reached": exhausted,
+                "primary_window": win(used, HOUR5, remaining),
+                "secondary_window": win(weekly_used, WEEK, WEEK // 2),
+            }
+        },
+        1_700_000_000.0,
+    )
+
+
+p = startup()
+check("unopened session permits first use", (p.windows[0].status, p.available), ("idle", True))
+check("unopened session has no invented reset", (p.windows[0].resets_at, p.next_eligible), (None, None))
+p = startup(remaining=HOUR5 - 1)
+check(
+    "a clock that has started keeps its reset",
+    (p.windows[0].status, p.windows[0].resets_at),
+    ("under-pace", 1_700_000_000.0 + HOUR5 - 1),
+)
+p = startup(used=1)
+check("usage at a full-length clock still paces", (p.windows[0].status, p.available), ("over-pace", False))
+p = startup(used=False)
+check("boolean usage cannot open a session", (p.windows[0].status, p.available), ("unknown", False))
+p = startup(weekly_used=80)
+check("idle session respects the active weekly limit", (p.windows[1].status, p.available), ("over-pace", False))
+p = startup(exhausted=True)
+check("provider exhaustion overrides idle", (p.windows[0].status, p.available), ("exhausted", False))
+os.environ["TAUCETI_PACE_CODEX"] = "10:0,100:100"
+p = startup()
+check("explicit startup zero plateau blocks idle", (p.windows[0].status, p.available), ("idle-blocked", False))
+os.environ.pop("TAUCETI_PACE_CODEX", None)
+
+# Positive headroom, not "not over budget": a weekly window at ZERO elapsed time has a zero budget under the
 # default curve, so 0% used sits exactly ON the line and there is no room for the request we
 # would be starting. It is a SOFT pacing block (real quota, wrong moment), and it clears itself seconds
 # later as the window ages — or immediately under a curve that grants budget up front.

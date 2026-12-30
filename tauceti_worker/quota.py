@@ -864,8 +864,8 @@ def _codex_clocks(w: object) -> tuple[float, float] | None:
 
     Both numbers must be real and finite (`isinstance(x, int)` alone would accept `true`, which JSON
     allows and which would sail through the arithmetic below as 1), and the remainder must lie in
-    (0, limit]. `ra == limit` is a window that just opened, which the endpoint does report. `ra == 0` is
-    NOT a live window: it says this one is rolling over as we read it, and it computes to 100% elapsed,
+    (0, limit]. A full-length clock can describe an unopened session or a live window at its start.
+    `ra == 0` means the window is rolling over. It computes to 100% elapsed,
     where the budget is the whole quota — so every usage figure short of 100 would read as `under-pace`
     on a window a request would no longer land in. A window failing this reads as `unknown`, which is
     fail-closed, rather than as an elapsed fraction computed from a clock we cannot place."""
@@ -2696,18 +2696,23 @@ class Quota:
             clocks = _codex_clocks(w)
             elapsed = None
             resets = None
-            if clocks is not None:
-                lim, ra = clocks
-                elapsed = (lim - ra) / lim * 100
-                resets = now + ra
             # Name by the window's own length, not its position: the endpoint has reordered which slot
             # carries the ~5h vs the ~7d window, and a positional label would call a weekly window 'session'.
             raw_lim = w.get("limit_window_seconds")
             name = "session" if _finite_num(raw_lim) and raw_lim <= 24 * 3600 else "weekly"
-            wins.append(_classify_window(name, w.get("used_percent"), elapsed, resets, limit_reached, "codex"))
+            used = w.get("used_percent")
+            if clocks is not None:
+                lim, ra = clocks
+                if name == "session" and not limit_reached and _finite_num(used) and used == 0 and ra == lim:
+                    # Codex keeps this unused window a full session away until the first spend.
+                    wins.append(_window_from_reading(Reading(name, STATE_IDLE), now, "codex"))
+                    continue
+                elapsed = (lim - ra) / lim * 100
+                resets = now + ra
+            wins.append(_classify_window(name, used, elapsed, resets, limit_reached, "codex"))
         # No usable window at all ⇒ fail-closed (unavailable), never fail-OPEN on an empty all(...) that
         # is vacuously True.
-        avail = bool(wins) and all(x.status == "under-pace" for x in wins) and not limit_reached
+        avail = bool(wins) and all(w.status in (STATUS_UNDER_PACE, STATE_IDLE) for w in wins) and not limit_reached
         nxt = self._next_eligible(wins, now, "codex")
         return Provider("codex", avail, "gpt-5" if avail else None, wins, None, nxt)
 

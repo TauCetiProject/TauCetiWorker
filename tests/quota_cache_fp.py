@@ -121,7 +121,7 @@ fresh_win = {
         "primary_window": {"used_percent": 0, "limit_window_seconds": 5 * 3600, "reset_after_seconds": 5 * 3600}
     }
 }
-check("a just-opened window is still read", q._codex_from_payload(fresh_win, at).windows[0].elapsed, 0.0)
+check("an unused full-length window is read as idle", q._codex_from_payload(fresh_win, at).windows[0].status, "idle")
 
 print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} mismatch(es)")
 sys.exit(1 if fails else 0)
