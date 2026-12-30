@@ -1,0 +1,139 @@
+{
+  "measured_on": "2026-12-30",
+  "repository": "TauCetiProject/TauCeti",
+  "revision": "2e8097d2d16d530eb1a2fa9bb49bb23b7007f055",
+  "toolchain": "leanprover/lean4:v4.38.0-rc2",
+  "host": "GitHub-hosted ubuntu-24.04 runners, 4 CPUs, MemTotal 16367500 kB, SwapTotal 3145724 kB, kernel 7.0.0-1020-azure, image 20261129.29.1; one runner per series",
+  "run": "https://github.com/journeyseeker29-dotcom/TauCetiWorker/actions/runs/52759686564",
+  "method": "Linux wait4 ru_maxrss for each Lean compiler invocation; host MemAvailable and SwapFree from /proc/meminfo, sampled every 0.2 s during a compiler call and every second during a build. A module's imports were fetched from the published cache, a comment line was appended to its source, then `LAKE_OVERRIDE_LEAN=true LEAN=<toolchain copy>/bin/lean lake build --iofail +<module>...` compiled exactly the named modules",
+  "coverage": "partial: 8 of the Lean files under TauCeti/, chosen from the largest peaks seen earlier (lean-peak-rss-2026-11-03.json, lean-peak-rss-2026-12-29.json and VmRSS samples of worker runs). Not a measurement of the whole library",
+  "listed": "HUGE_FILES in scripts/tauceti-lean holds the files that peaked above 6 GiB alone",
+  "single_files": [
+    {
+      "file": "TauCeti/GroupTheory/SpecificGroups/CFSG/BasicProperties/Tits/Order.lean",
+      "ru_maxrss_kib": 10857704,
+      "seconds": 85.0,
+      "listed": true
+    },
+    {
+      "file": "TauCeti/GroupTheory/SpecificGroups/Sporadic/Conway/Two/Order.lean",
+      "ru_maxrss_kib": 9236412,
+      "seconds": 103.4,
+      "listed": true
+    },
+    {
+      "file": "TauCeti/GroupTheory/SpecificGroups/Sporadic/Janko/Three/Sylow.lean",
+      "ru_maxrss_kib": 8263068,
+      "seconds": 66.7,
+      "listed": true
+    },
+    {
+      "file": "TauCeti/GroupTheory/SpecificGroups/Sporadic/Fischer/TwentyTwo/Sylow.lean",
+      "ru_maxrss_kib": 7872216,
+      "seconds": 60.3,
+      "listed": true
+    },
+    {
+      "file": "TauCeti/GroupTheory/SpecificGroups/Sporadic/Held/Order.lean",
+      "ru_maxrss_kib": 7477172,
+      "seconds": 42.5,
+      "listed": true
+    },
+    {
+      "file": "TauCeti/GroupTheory/SpecificGroups/Sporadic/Rudvalis/Order.lean",
+      "ru_maxrss_kib": 7059880,
+      "seconds": 25.2,
+      "listed": true
+    },
+    {
+      "file": "TauCeti/GroupTheory/SpecificGroups/Sporadic/Fischer/TwentyTwo/Order/Graph.lean",
+      "ru_maxrss_kib": 4146640,
+      "seconds": 30.3,
+      "listed": false
+    },
+    {
+      "file": "TauCeti/RepresentationTheory/CharacterTable/Dixon/ClassData/Alternating/Five.lean",
+      "ru_maxrss_kib": 3328984,
+      "seconds": 13.0,
+      "listed": false
+    }
+  ],
+  "single_files_note": "Tits/Order, Conway/Two/Order, Rudvalis/Order and Order/Graph are the calls of the series `four` with the turn lock below, where each ran with no other compiler beside it. Rudvalis/Order and Order/Graph need less than on 2026-12-29 (10105408 and 7669908 KiB at 6eb5ff9da9); Alternating/Five needs less than on 2026-11-03 (9431461888 bytes)",
+  "together": {
+    "what": "one `lake build` of several listed modules at once through scripts/tauceti-lean: `main` is the helper of TauCetiWorker 7bb628a28d, `turn lock` the helper of this change (the same lock code; its list then held Tits/Order, Rudvalis/Order, Conway/Two/Order and Order/Graph)",
+    "two": {
+      "modules": [
+        "CFSG/BasicProperties/Tits/Order",
+        "Sporadic/Conway/Two/Order"
+      ],
+      "main": {
+        "lake_exit": 0,
+        "seconds": 168,
+        "lowest_mem_available_mb": 769,
+        "lowest_swap_free_mb": 1495,
+        "compiler_calls": [
+          {
+            "file": "Tits/Order",
+            "exit": 0,
+            "seconds": 124.6,
+            "ru_maxrss_kib": 9911840,
+            "swap_peak_kib": 546672
+          },
+          {
+            "file": "Conway/Two/Order",
+            "exit": 0,
+            "seconds": 165.9,
+            "ru_maxrss_kib": 7852628,
+            "swap_peak_kib": 853288
+          }
+        ],
+        "note": "both started within 0.1 s of each other; the build passed, with 1.6 GB of the 3 GB swap in use"
+      },
+      "turn_lock": {
+        "lake_exit": 0,
+        "seconds": 213,
+        "lowest_mem_available_mb": 5293,
+        "lowest_swap_free_mb": 3071,
+        "compiler_calls": [
+          {
+            "file": "Tits/Order",
+            "exit": 0,
+            "seconds": 104.6,
+            "ru_maxrss_kib": 10624708,
+            "swap_peak_kib": 0
+          },
+          {
+            "file": "Conway/Two/Order",
+            "exit": 0,
+            "seconds": 106.0,
+            "ru_maxrss_kib": 9235256,
+            "swap_peak_kib": 0
+          }
+        ],
+        "note": "the second compiler started 0.1 s after the first had ended"
+      }
+    },
+    "four": {
+      "modules": [
+        "CFSG/BasicProperties/Tits/Order",
+        "Sporadic/Conway/Two/Order",
+        "Sporadic/Rudvalis/Order",
+        "Sporadic/Fischer/TwentyTwo/Order/Graph"
+      ],
+      "main": {
+        "lake_exit": null,
+        "seconds": null,
+        "lowest_mem_available_mb": 470,
+        "lowest_swap_free_mb": 203,
+        "note": "no result: MemAvailable 8093, 1224, 470, 476 MB and SwapFree 2963, 2934, 1207, 203 MB at seconds 15, 30, 45, 60; the step was ended from outside 71 s after the start (exit code 143) and no compiler call was recorded"
+      },
+      "turn_lock": {
+        "lake_exit": 0,
+        "seconds": 251,
+        "lowest_mem_available_mb": 5076,
+        "lowest_swap_free_mb": 3071,
+        "note": "the four compilers ran one after another, 0.4 to 3.5 s apart; no swap used"
+      }
+    }
+  }
+}

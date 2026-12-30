@@ -32,17 +32,19 @@ CPU_LIMIT_PERCENT = 90
 LIMIT_HEADROOM_BYTES = 2 * 1024**3
 # Files whose compiler needs so much memory that two of them do not fit side by side on a host at the
 # memory floor (16 and 32 GiB), where both pass the start-time check while they are still small. Each
-# measured alone: docs/evidence/lean-peak-rss-2026-12-29.json. Path suffixes; a file that is not listed
-# here is compiled as before.
+# peaked above 6 GiB when compiled alone on 2026-12-30: docs/evidence/lean-huge-files-2026-12-30.json.
+# Path suffixes; a file that is not listed here is compiled as before.
 HUGE_FILES = (
     "/TauCeti/GroupTheory/SpecificGroups/CFSG/BasicProperties/Tits/Order.lean",
-    "/TauCeti/GroupTheory/SpecificGroups/Sporadic/Rudvalis/Order.lean",
     "/TauCeti/GroupTheory/SpecificGroups/Sporadic/Conway/Two/Order.lean",
-    "/TauCeti/GroupTheory/SpecificGroups/Sporadic/Fischer/TwentyTwo/Order/Graph.lean",
+    "/TauCeti/GroupTheory/SpecificGroups/Sporadic/Janko/Three/Sylow.lean",
+    "/TauCeti/GroupTheory/SpecificGroups/Sporadic/Fischer/TwentyTwo/Sylow.lean",
+    "/TauCeti/GroupTheory/SpecificGroups/Sporadic/Held/Order.lean",
+    "/TauCeti/GroupTheory/SpecificGroups/Sporadic/Rudvalis/Order.lean",
 )
 # A huge file that has waited this long for its turn starts anyway: a stopped holder, or a process that
-# inherited its lock, delays the others but never blocks them. About twice the listed files' compile
-# times added up.
+# inherited its lock, delays the others but never blocks them. About three times the listed files'
+# compile times added up (some 400 s on a 4-CPU runner).
 HUGE_WAIT_SECONDS = 1200
 MARKER = ".tauceti-lean.json"
 # A boosted TauCeti repair build (TauCetiWorker's tauceti_queue/repair_lean_budget.py): Lake's pool is
