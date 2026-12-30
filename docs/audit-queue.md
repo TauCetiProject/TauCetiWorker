@@ -283,7 +283,8 @@ gates.
    read in time however many others fail. An edit made while a pull request
    is out of the listing is seen only when its row is next observed this way
    or listed again; with many such rows and little budget left, that can take
-   several rounds.
+   several rounds. An edit that names another section is seen in the history
+   too.
 4. Statements: `tauceti-progress audit statements` (no arguments; through
    `TAUCETI_AUDIT_TOOL` when set) prints `source_commit:`, `statements_sha256:`
    and `path:`; it downloads only when the documentation build changed, so a
@@ -403,11 +404,13 @@ and 24 rounds for the first pass, and a page or two a round afterwards.
   page that cannot be read does not end the round.
 - Any update moves a pull request to the end, ahead of the cursor, so none is
   skipped, and one that lands or is edited after it was passed comes up again.
-  A landing already kept is not noted: step 3 reads it again.
   Rows updated in the last 10 minutes are read again by the next round. The pass
   has no finished state: once it reaches the end, it follows what changes.
 - A merged pull request or possible queue closure whose marker names a section
-  is noted in `found` by number. A note is not evidence. When a queued goal has
+  is noted in `found` by number, unless the kept row already names all its
+  sections. So a landing kept with the wrong section is noted when its marker is
+  corrected, even if no listing shows the correction, and stays noted until it is
+  read. A note is not evidence. When a queued goal has
   the section, the pull request itself is read, verified and kept as any other
   landing is, a queue closure by the queue's proof, so an older copy never
   replaces what a listing showed. One whose proof fails or cannot be read stays

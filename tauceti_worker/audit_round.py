@@ -520,8 +520,9 @@ def _read_history(source, saved: dict, keys: set) -> bool:
     last round stopped, at most HISTORY_PAGES pages; whether `saved` changed. `saved["history"]` holds
     each source's cursor, moved only past pages read whole, and `saved["found"]` the (focus, id) pairs
     of each landing whose marker names a section: one of `keys`, or any id in the form of a section
-    key, so that a goal added later needs no second pass. A row here is no evidence: `landings` reads
-    the pull request itself before it keeps it."""
+    key, so that a goal added later needs no second pass. A kept landing is noted when its kept
+    markers lack one of them, as after a marker corrected out of the listing. A row here is no
+    evidence: `landings` reads the pull request itself before it keeps it."""
     from tauceti_tools.forge import ForgeError
 
     from .github import GitHubError
@@ -545,7 +546,7 @@ def _read_history(source, saved: dict, keys: set) -> bool:
             if not named or row.get("baseRefName", content_base()) != content_base():
                 continue
             k = f"{name}#{row['number']}"
-            if not (saved["kept"].get(k) or {}).get("markers"):
+            if not _keeps(saved["kept"].get(k), named):
                 saved["found"][k], changed = [list(pair) for pair in named], True
                 saved["tried"].pop(k, None)  # updated since it was last asked for
         saved["history"][name] = cursor
@@ -556,6 +557,12 @@ def _read_history(source, saved: dict, keys: set) -> bool:
 
 def _names(named, keys: set) -> bool:
     return isinstance(named, list) and any(isinstance(pair, list) and tuple(pair) in keys for pair in named)
+
+
+def _keeps(row, named) -> bool:
+    """Whether the markers of a kept row (None: not kept) name every section of `named`."""
+    have = {(m.get("focus"), m.get("id")) for m in (row or {}).get("markers") or []}
+    return bool(have) and isinstance(named, list) and all(tuple(pair) in have for pair in named)
 
 
 def landings(source, sections, memory: Path | None = None, cited=()) -> list[dict]:
@@ -571,7 +578,8 @@ def landings(source, sections, memory: Path | None = None, cited=()) -> list[dic
     MAX_ENRICHED a round, the least recently asked first and on a tie in this order: rebuilding
     each pull request of `cited` that is neither listed nor kept, the merge commit and
     time of a merged row whose marker names one of `sections`, and a landing `found` for one of
-    `sections` and not kept yet. Reads left over re-read kept rows the
+    `sections` that is not kept, or not with every section it was found for. The body read then
+    decides, whatever the history said. Reads left over re-read kept rows the
     listing no longer shows, cited or naming one of `sections`, neither observed nor asked for
     REREAD_S, the least recently observed or asked first. A listed row replaces a kept one for the round; a kept row is dropped
     once its pull request is seen open again, and kept when a later queue proof fails, which cannot
@@ -659,7 +667,7 @@ def landings(source, sections, memory: Path | None = None, cited=()) -> list[dic
             if row["number"] not in listed and row.get("markers"):
                 facts.append(rebuilt(k, row))
     present = {f["number"] for f in facts} | set(held)
-    for k in [k for k in found if (kept.get(k) or {}).get("markers")]:
+    for k in [k for k, named in found.items() if _keeps(kept.get(k), named)]:
         found.pop(k)
         changed = True
 
@@ -720,15 +728,15 @@ def landings(source, sections, memory: Path | None = None, cited=()) -> list[dic
                 continue
             fact = read[0]
             observe(fact, view)
-            if fact["state"] != "CLOSED" or not any(True for _ in _markers(fact["body"])):
-                found.pop(key(fact), None)  # open or without a marker: an update brings it back
+            if fact["verified"] or fact["state"] != "CLOSED" or not any(True for _ in _markers(fact["body"])):
+                found.pop(key(fact), None)  # kept as read, open or without a marker: an update brings it back
             row = kept.get(key(fact))
             if isinstance(row, dict) and row.get("markers"):
                 fact = rebuilt(key(fact), row)
             facts = [f for f in facts if f["number"] != fact["number"]]
             facts.append(fact)
             if fact["state"] != "MERGED":
-                if key(fact) in kept:
+                if key(fact) in kept and key(fact) not in found:
                     tried.pop(key(fact), None)
                 continue
         commit = (view.get("mergeCommit") or {}).get("oid")

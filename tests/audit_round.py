@@ -1777,6 +1777,77 @@ class QueueLandings(unittest.TestCase):
         self.assertEqual(self.judged(facts, 42, "1" * 64)[0], "open")
         self.assertNotIn((42, tuple(ar._VIEW_FIELDS)), source.viewed)
 
+    def kept_for_another_section(self, **extra):
+        """#42 as a listing showed it, its marker naming a section no goal queues; observed days ago."""
+        row = {**self.merged(42, key="Geo.1.1", focus="Geo"), **extra}
+        ar.landings(Source(merged_rows=[row]), self.chosen, self.memory)
+        saved = json.loads(self.memory.read_text())
+        self.assertEqual([m["id"] for m in saved["kept"][f"{TAUCETI}#42"]["markers"]], ["Geo.1.1"])
+        saved["seen"][f"{TAUCETI}#42"] -= 3 * ar.REREAD_S
+        self.memory.write_text(json.dumps(saved))
+
+    def noted(self):
+        saved = json.loads(self.memory.read_text())
+        return [m["id"] for m in saved["kept"][f"{TAUCETI}#42"]["markers"]], saved["found"]
+
+    def test_a_kept_marker_corrected_to_a_queued_section_out_of_the_listing_is_read_again(self):
+        self.kept_for_another_section()
+        source = History({42: self.view(42)})
+        for _ in range(2):
+            facts = ar.landings(source, self.chosen, self.memory)
+            self.assertEqual(self.judged(facts, 42, "1" * 64), ("done", None, False))
+            self.assertEqual(source.viewed, [(42, tuple(ar._VIEW_FIELDS))])
+            self.assertEqual(self.noted(), (["Alg.1.1"], {}))
+
+    def test_a_correction_waits_for_the_goal_and_for_a_read_that_works(self):
+        self.kept_for_another_section()
+        source = History({42: self.view(42)}, views={})
+        waiting = {f"{TAUCETI}#42": [["Alg", "Alg.1.1"]]}
+        ar.landings(source, [s for s in self.chosen if s.key != "Alg.1.1"], self.memory)
+        self.assertEqual((source.viewed, self.noted()), ([], (["Geo.1.1"], waiting)))
+        for _ in range(2):  # the failed read is not repeated within a day
+            facts = ar.landings(source, self.chosen, self.memory)
+            self.assertEqual(aq.landed_markers(self.chosen[0], facts, "main"), [])
+            self.assertEqual((len(source.viewed), self.noted()), (1, (["Geo.1.1"], waiting)))
+        source.views = source.history
+        with patch.object(ar, "REREAD_S", 0):
+            facts = ar.landings(source, self.chosen, self.memory)
+        self.assertEqual(self.judged(facts, 42, "1" * 64)[0], "done")
+        self.assertEqual((source.turned, self.noted()), ([None, "42", "42", "42"], (["Alg.1.1"], {})))
+
+    def test_the_body_read_decides_over_the_row_that_asked_for_it(self):
+        self.kept_for_another_section()
+        source = History({42: self.view(42)}, views={42: self.view(42, key="Geo.1.1", focus="Geo")})
+        with patch.object(ar, "REREAD_S", 0):
+            for _ in range(2):
+                facts = ar.landings(source, self.chosen, self.memory)
+                self.assertEqual(aq.landed_markers(self.chosen[0], facts, "main"), [])
+                self.assertEqual((len(source.viewed), self.noted()), (1, (["Geo.1.1"], {})))
+
+    def test_a_corrected_queue_closure_is_read_and_its_proof_asked_for_once_a_day(self):
+        class Queue(History):
+            answer, asked = True, 0
+
+            def target_queue_landed(self, number, branch):
+                self.asked += 1
+                return self.answer
+
+        closed = {"state": "CLOSED", "title": "[Merged by Bors] - x"}
+        with patch.object(Source, "target_queue_landed", lambda *_: True, create=True):
+            self.kept_for_another_section(**closed)
+        source = Queue({42: self.view(42, **closed, mergedAt=None, mergeCommit=None)})
+        source.answer = False
+        for _ in range(2):
+            facts = ar.landings(source, self.chosen, self.memory)
+            self.assertEqual(aq.landed_markers(self.chosen[0], facts, "main"), [])
+            self.assertEqual(source.asked, 1)
+            self.assertEqual(self.noted(), (["Geo.1.1"], {f"{TAUCETI}#42": [["Alg", "Alg.1.1"]]}))
+        source.answer = True
+        with patch.object(ar, "REREAD_S", 0):
+            facts = ar.landings(source, self.chosen, self.memory)
+        self.assertEqual(len(aq.landed_markers(self.chosen[0], facts, "main")), 1)
+        self.assertEqual((source.asked, self.noted()), (2, (["Alg.1.1"], {})))
+
     def test_a_row_found_and_edited_since_is_kept_as_it_reads_now(self):
         source = History({42: self.view(42)})
         source.views = {42: self.view(42, body="Work.\n")}
