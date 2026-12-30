@@ -444,6 +444,60 @@ def test_unknown_mergeability_with_merge_conflict_label():
             assert cand.live_conflict is expected
 
 
+def test_dual_label_unknown_preserves_handoff_lifetime_budget():
+    """UNKNOWN + merge-conflict + needs-rebase keeps the handoff's fixed lifetime budget."""
+    from tauceti_worker import work_units
+
+    gh = GitHub()
+    bors_comment = {**request(), "user": {"login": request()["author"]}}
+    with tempfile.TemporaryDirectory() as directory:
+        counters = survey_mod.Counters(SimpleNamespace(state=Path(directory)))
+        cfg = SimpleNamespace(wid="test", state=Path(directory))
+        # Seed a verified-progress checkpoint so rebase_budget_key(36) returns an epoch key.
+        healthy = pr(36, labels=())
+        healthy["statusCheckRollup"] = [{"context": "build", "state": "SUCCESS", "startedAt": "2026-10-12T00:00:00Z"}]
+        with patch.object(survey_mod, "me", return_value="me"), patch.object(gh, "open_prs", return_value=[healthy]):
+            survey_mod.survey(cfg, gh, None, counters, deep=False)
+        epoch = counters.rebase_budget_key(36)
+        assert epoch != "rebase-pr-36"
+
+        dual = pr(36, labels=("merge-conflict", "needs-rebase"))
+        dual["mergeable"] = "UNKNOWN"
+        live_mergeable = {**dual, "state": "OPEN", "isDraft": False, "baseRefName": "main", "mergeable": "MERGEABLE"}
+
+        # Case 1: lifetime spent (3), epoch fresh (0) -> handoff must be suppressed, not launched.
+        counters.write("rebase-pr-36", survey_mod.MAX_REBASE_ATTEMPTS)
+        counters.write(epoch, 0)
+        with (
+            patch.object(survey_mod, "me", return_value="me"),
+            patch.object(gh, "open_prs", return_value=[dual]),
+            patch.object(gh, "issue_comments", return_value=[bors_comment]),
+        ):
+            sv = survey_mod.survey(cfg, gh, None, counters, deep=False)
+        assert not sv.rebaseable.actionable
+        assert len(sv.rebaseable.suppressed) == 1
+        assert sv.rebaseable.suppressed[0].rebase_budget_key == "rebase-pr-36"
+        assert not sv.rebaseable.suppressed[0].final_resolution
+
+        # Case 2: lifetime fresh (0), epoch spent (3) -> eligible handoff runs and uses rebase-pr-36.
+        counters.write("rebase-pr-36", 0)
+        counters.write(epoch, survey_mod.MAX_REBASE_ATTEMPTS)
+        with (
+            patch.object(survey_mod, "me", return_value="me"),
+            patch.object(gh, "open_prs", return_value=[dual]),
+            patch.object(gh, "issue_comments", return_value=[bors_comment]),
+            patch.object(gh, "pr_view", return_value=live_mergeable),
+        ):
+            sv = survey_mod.survey(cfg, gh, None, counters, deep=False)
+            assert len(sv.rebaseable.actionable) == 1
+            cand = sv.rebaseable.actionable[0]
+            assert cand.rebase_budget_key == "rebase-pr-36"
+            assert cand.reason == "authenticated request for integration repair"
+            assert not cand.final_resolution
+            w = SimpleNamespace(cfg=cfg, gh=gh)
+            assert work_units._still_actionable("rebase", w, sv, replace(cand)) is True
+
+
 if __name__ == "__main__":
     test_launch_rechecks_head_hold_and_active_marker()
     test_semantic_evidence_reaches_claimed_repair()
@@ -455,4 +509,5 @@ if __name__ == "__main__":
     test_broken_retry_evidence_suppresses_rebase()
     test_conflict_round_settles_open_review_findings()
     test_unknown_mergeability_with_merge_conflict_label()
+    test_dual_label_unknown_preserves_handoff_lifetime_budget()
     print("PASS: trusted fork handoff, ownership, stale heads, pause labels and retry cap")

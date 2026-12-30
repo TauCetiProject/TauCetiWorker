@@ -1313,13 +1313,15 @@ def classify_survey(
         labels = {label.lower() for label in p.labels}
         if labels & {"keep", "hold", "wip", "human", "on-hold", "do-not-close"}:
             continue
+        confirmed_conflict = p.mergeable == "CONFLICTING"
         # Bulk GitHub / github-state surveys can return mergeable == "UNKNOWN" even after
-        # merge-conflicts.yml has already applied the `merge-conflict` label. Surface those
-        # PRs as rebase candidates so dispatch re-verifies live mergeability directly.
-        conflicting = p.mergeable == "CONFLICTING" or (p.mergeable == "UNKNOWN" and "merge-conflict" in labels)
+        # merge-conflicts.yml has already applied the `merge-conflict` label. Keep this
+        # hint separate from confirmed conflicts so authenticated `needs-rebase` handoffs
+        # preserve their fixed lifetime budget and never trip final_resolution.
+        conflict_hint = p.mergeable == "UNKNOWN" and "merge-conflict" in labels
         if (
             cached_only
-            and not conflicting
+            and not confirmed_conflict
             and "needs-rebase" in labels
             and not facts.get(p.number, {}).get("issue_complete")
             and not isinstance(gh, GitHub)
@@ -1328,7 +1330,7 @@ def classify_survey(
             continue
         handoff = foreign
         pending_handoff = False
-        if not foreign and not conflicting and "needs-rebase" in labels:
+        if not foreign and not confirmed_conflict and "needs-rebase" in labels:
             compact = getattr(rs, "_survey_facts", {}).get(p.number, {})
             handoff = compact.get("issue_complete") and p.head_oid in compact["rebase_heads"]
             # Old compact records deliberately omit import-specific requests. A negative
@@ -1347,7 +1349,7 @@ def classify_survey(
         if p.automatic_bump:
             # A red dependency migration may require many conflict repairs before
             # its first green head. Existing loop backoff and quotas bound retries.
-            if conflicting or handoff:
+            if confirmed_conflict or conflict_hint or handoff:
                 sv.rebaseable.actionable.append(
                     Candidate(
                         p.number,
@@ -1364,14 +1366,15 @@ def classify_survey(
         except RebaseBudgetUnavailable as error:
             budget_error = str(error)
         reason = "conflicting"
-        if not conflicting:
-            if not handoff:
+        if not confirmed_conflict:
+            if handoff:
+                reason = (
+                    "check integration repair request"
+                    if pending_handoff
+                    else "authenticated request for integration repair"
+                )
+            elif not conflict_hint:
                 continue
-            reason = (
-                "check integration repair request"
-                if pending_handoff
-                else "authenticated request for integration repair"
-            )
         c = Candidate(p.number, p.head_oid, reason)
         if foreign:
             c.foreign_repair_base = integration
