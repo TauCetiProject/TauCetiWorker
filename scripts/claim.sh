@@ -48,21 +48,24 @@ now() { date +%s; }
 ref_of() { printf '%s/%s' "$NS" "$1"; }
 
 # A private scratch repo just for building + pushing claim objects (no work-repo checkout needed).
-# Workers on one host share it, and two at once (both making it, or both writing its config) can fail
-# here while it ends up usable. One that finds it half made waits for it, for about 2 s. After that
-# only a strict owner stops; for the others the Git commands that follow decide.
+# Workers on one host share it, so one can find it half made, or its config locked by another writer:
+# it waits for either, for about 2 s. An origin that is already right needs no write, hence no lock.
+# While origin is not $URL this fails, since a lease pushed there would be one no peer sees. A strict
+# owner must be able to write the config as well.
 ensure_repo() {
+    local err=""
     if [[ ! -d "$GITDIR" ]]; then
         mkdir -p "$(dirname "$GITDIR")"
         git init -q --bare "$GITDIR" || [[ "$CLAIM_TARGET" == origin ]] || return 2
     fi
     for _ in 1 2 3 4 5 6 7 8 9 10; do
-        git -C "$GITDIR" remote get-url origin >/dev/null 2>&1 && break
-        git -C "$GITDIR" remote add origin "$URL" 2>/dev/null && break
+        origin_is_url && break
+        err=$(scratch_config remote.origin.url "$URL" 2>&1) && break
         sleep 0.2
     done
-    git -C "$GITDIR" remote set-url origin "$URL" || [[ "$CLAIM_TARGET" == origin ]] || return 2
+    origin_is_url || { echo "claim: cannot point $GITDIR at $URL: $err" >&2; return 2; }
     if [[ "$CLAIM_TARGET" != origin ]]; then
+        git -C "$GITDIR" remote set-url origin "$URL" || return 2
         # A configured pushurl disables pushInsteadOf for origin, but not
         # for the literal URL we pass to Git. Require identical resolution.
         local rc
@@ -74,6 +77,9 @@ ensure_repo() {
     fi
 }
 g() { git -C "$GITDIR" "$@"; }
+# --git-dir, not -C: in a half-made scratch repo, -C finds the repository around it, if there is one.
+scratch_config() { git --git-dir="$GITDIR" config --local "$@"; }
+origin_is_url() { [[ "$(scratch_config --get-all remote.origin.url 2>/dev/null)" == "$URL" ]]; }
 
 empty_tree() { g hash-object -t tree -w /dev/null; }
 
