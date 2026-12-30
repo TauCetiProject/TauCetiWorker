@@ -618,6 +618,52 @@ class Round(unittest.TestCase):
         script = REPO / "scripts" / "gh-safe-pr-create"
         return subprocess.run([script, "--body", body], env=env, capture_output=True).returncode
 
+    def test_roadmap_attribution_rejects_undeclared_consumer_citations(self):
+        """gh-safe-pr-create rejects PR bodies that would be labeled roadmap/Unknown."""
+        if not (self.tmp / "bin").exists():
+            (self.tmp / "bin").mkdir()
+            (self.tmp / "bin" / "gh").write_text("#!/bin/sh\nexit 0\n")
+            (self.tmp / "bin" / "gh").chmod(0o755)
+        env = {"PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}"}
+        script = REPO / "scripts" / "gh-safe-pr-create"
+
+        def run_body(body):
+            return subprocess.run([script, "--body", body], env=env, capture_output=True, text=True)
+
+        # Undeclared extra roadmap citation fails with an actionable Consumer roadmap hint.
+        missing_consumer = (
+            "Completes `QuantumErrorCorrection/README.md` §3.1 for "
+            "`TopologicalQuantumOrderAndSpectralStability/README.md` and `FiniteGroupLatticeAnyons/README.md`.\n\n"
+            "Roadmap: QuantumErrorCorrection\n"
+            "Consumer roadmap: TopologicalQuantumOrderAndSpectralStability\n"
+            '<!--tauceti-target:v1 {"focus":"QuantumErrorCorrection","id":"stab"}-->\n'
+        )
+        res = run_body(missing_consumer)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("Consumer roadmap: FiniteGroupLatticeAnyons", res.stderr)
+
+        # Adding the missing Consumer roadmap line lets the PR pass.
+        fixed = missing_consumer.replace(
+            "Consumer roadmap: TopologicalQuantumOrderAndSpectralStability\n",
+            "Consumer roadmap: TopologicalQuantumOrderAndSpectralStability\n"
+            "Consumer roadmap: FiniteGroupLatticeAnyons\n",
+        )
+        self.assertEqual(run_body(fixed).returncode, 0)
+
+        # Conflicting/malformed Roadmap: lines and Roadmap: none with roadmap citations are rejected.
+        self.assertEqual(run_body("Roadmap: PDE\nRoadmap: Forcing\n").returncode, 1)
+        self.assertEqual(run_body("Roadmap: PDE Extra\n").returncode, 1)
+        self.assertEqual(run_body("Cites `PDE/README.md`.\n\nRoadmap: none\n").returncode, 1)
+
+        # Non-roadmap READMEs and fenced/quoted examples do not false-positive.
+        clean = (
+            "Updates `PDE/README.md` and checks `docs/README.md` and `Mathlib/README.md`.\n"
+            "> Roadmap: QuotedExample\n"
+            "```\nRoadmap: FencedExample\n```\n"
+            "Roadmap: PDE\n"
+        )
+        self.assertEqual(run_body(clean).returncode, 0)
+
     def test_the_markers_reach_the_wrapper_in_a_bubble_round(self):
         """The two-line TAUCETI_TARGET_MARKER through the Bubble command string: built by run_in_bubble's
         echo path, then sent the way Bubble sends `--command`, as one `bash -lc` string over ssh."""
