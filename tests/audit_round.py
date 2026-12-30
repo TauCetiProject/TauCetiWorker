@@ -766,9 +766,9 @@ class Round(unittest.TestCase):
         counted, ended = threading.Barrier(2), threading.Event()
         judged, outcomes, build = [], {}, aq.entries
 
-        def entries(chosen, inputs):
+        def entries(chosen, inputs, unread):
             counted.wait(60)
-            return build(chosen, inputs)
+            return build(chosen, inputs, unread)
 
         def model(cwd, prompt, profile, logdir, **_):
             judged.append(ar._read_json(Path(cwd).parent / "queue.json")["entries"][0]["key"])
@@ -1330,9 +1330,9 @@ class Round(unittest.TestCase):
         """Run a round; the statements commit the queue was built with (None without) and the log."""
         used, build = [], aq.entries
 
-        def entries(chosen, inputs):
+        def entries(chosen, inputs, unread):
             used.append(inputs.validity[0].statements.commit if inputs.validity else None)
-            return build(chosen, inputs)
+            return build(chosen, inputs, unread)
 
         with patch.object(ar.aq, "entries", entries), patch.object(ar, "log") as log:
             rc, _ = self.run_round(["GOOD"])
@@ -1344,8 +1344,8 @@ class Round(unittest.TestCase):
     def test_a_round_on_another_forge_queues_no_marker_and_names_the_landings_it_leaves_out(self):
         queued, build = {}, aq.entries
 
-        def entries(chosen, inputs):
-            due = build(chosen, inputs)
+        def entries(chosen, inputs, unread):
+            due = build(chosen, inputs, unread)
             queued[type(self.worker.gh).__name__] = {e["key"]: [x["kind"] for x in e["evidence"]] for e in due}
             return due
 
