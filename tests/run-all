@@ -340,6 +340,7 @@ RUN_STDLIB=(
   audit_queue.py
   goal_state.py
   roadmap_reports.py
+  roadmap_parking.py
   target_landings.py
   target_maintenance.py
   tend_bot_permissions.py

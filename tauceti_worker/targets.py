@@ -54,6 +54,18 @@ _HEADING_RE = re.compile(r"^##\s+(.*?)\s*$")
 _ITEM_RE = re.compile(r"^\s*-\s*\[([ xX~])\]\s*(.*?)\s*$")
 _SLUG_RE = re.compile(r"`([^`]+)`")
 _VALID_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def valid_target_slug(slug: object) -> bool:
+    """Whether `slug` is a target id the list parser and parking records both accept."""
+    return (
+        isinstance(slug, str)
+        and bool(_VALID_SLUG_RE.fullmatch(slug))
+        and ".." not in slug
+        and not slug.endswith((".", ".lock"))
+    )
+
+
 _META_RE = re.compile(r"\(([^()]*)\)\s*$")
 _FP_RULE_RE = re.compile(r"<!--\s*fingerprint-rule:\s*([0-9]+)\s*-->")
 _FP_RE = re.compile(r"[0-9a-f]{12,64}")
@@ -196,7 +208,7 @@ def parse_targets(text: str) -> Targets:
         _check_unsaved(targets)
     by_slug = {}
     for item in targets.items():
-        if not _VALID_SLUG_RE.fullmatch(item.slug) or ".." in item.slug or item.slug.endswith((".", ".lock")):
+        if not valid_target_slug(item.slug):
             raise Die(f"target list: invalid slug {item.slug!r}")
         if item.slug in by_slug:
             raise Die(f"target list: duplicate slug {item.slug!r}; slugs must be unique across areas")

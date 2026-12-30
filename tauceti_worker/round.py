@@ -401,7 +401,12 @@ class Claims:
             claim_outage.reached(self.cfg.state)
             self.held = (key, claim_repo)
             self.ctx.add_cleanup(self.release)
-            self.start_heartbeat(key, claim_repo)
+            try:
+                self.start_heartbeat(key, claim_repo)
+            except Exception:
+                self.stop_heartbeat()
+                self.release()
+                raise
         return rc
 
     def start_heartbeat(self, key: str, claim_repo: str) -> None:
