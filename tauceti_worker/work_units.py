@@ -1411,7 +1411,7 @@ def log_round_file_changes(cfg: Config, pre_head: str | None) -> None:
             if real.isdisjoint(set(paths) & set(unmerged)):
                 # Its unmerged path, if any, is git's own: the message also names the files it stands for.
                 marked.update(paths)
-                if "split" in kind:  # it names only the directory whose new files have no clear place
+                if "split" in kind and paths:  # it names only the directory whose new files have no clear place
                     marked |= names("ls-tree", "-r", "-z", "--name-only", base, paths[0] + "/")
         changed = names("diff", "--name-only", "--no-renames", "-z", base, "HEAD")
         lines = [path + " | conflict" * (path in marked) for path in sorted((changed | marked) & real)]
