@@ -264,6 +264,8 @@ def _codex_payload_details(payload) -> tuple[int | None, str | None, str | None]
     """Decode one Codex error payload into its HTTP status, message and error code."""
     if not isinstance(payload, str):
         return None
+    if payload.startswith("unexpected status 401 Unauthorized:"):
+        return 401, "Unauthorized", None
     if _CODEX_PLAIN_MODEL_ERROR.fullmatch(payload.strip()):
         return None, payload.strip(), "model_not_found"
     try:
@@ -429,6 +431,7 @@ def resolve_codex_model_access(
         # If the login changed during the probes, we cannot tell which login each answer is from, so the
         # answers are dropped and the current login is probed.
         for _ in range(3):
+            probe_started_at = time.time()
             selected_model = next(
                 (model for model in chain[:-1] if codex_model_accessible(cfg, model, account=account)), chain[-1]
             )
@@ -441,6 +444,8 @@ def resolve_codex_model_access(
 
         if fp is not None:
             _record_codex_model_access(cfg, fp, profile, selected_model)
+            if selected_model != chain[-1]:  # the final fallback is selected without a probe
+                _retire_codex_authoring_refusal(cfg, fp, selected_model, probe_started_at)
 
     if selected_model == profile.model:
         return replace(profile, fallback_models=())
@@ -485,6 +490,21 @@ def _codex_authoring_refusal(run: dict | None) -> tuple[int | None, str | None, 
     if details and (details[0] == 401 or _codex_model_rejected(*details)):
         return details
     return None
+
+
+def _retire_codex_authoring_refusal(cfg: Config, fp: str, model: str, probe_started_at: float) -> None:
+    """A positive probe for this login and model supersedes a refusal recorded before it started."""
+    path = cfg.quota_cache / "codex-authoring-refusal.json"
+    refusal = _read_json_file(path)
+    if not isinstance(refusal, dict) or refusal.get("fp") != fp or refusal.get("model") != model:
+        return
+    until = refusal.get("until")
+    if type(until) not in (int, float) or not until < probe_started_at + CODEX_MODEL_ACCESS_TTL:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as error:
+        warn_red(f"codex: could not clear the authoring pause after a successful probe: {error}")
 
 
 def validate_codex_authoring_access(cfg: Config, profile: AuthoringProfile) -> None:

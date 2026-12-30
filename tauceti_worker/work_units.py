@@ -479,6 +479,7 @@ class RoundOpts:
     # Forges whose branch lease timed out or could not be placed this round, shared the same way, so
     # later tiers skip their branch work (and go on to reviews) even when no pause could be recorded.
     failed_branch_leases: set = dataclass_field(default_factory=set)
+    defer_codex_access: bool = False
 
     @property
     def agent_name(self) -> str:
@@ -2069,6 +2070,14 @@ def roadmap_round_target(sv, c) -> str:
     return f"new PR (area: {umbrella.area}, umbrella {umbrella.umbrella.name})"
 
 
+def _prepare_codex_authoring(cfg: Config, opts: RoundOpts) -> None:
+    profile = _effective_authoring_profile(opts)
+    if profile.fallback_model:
+        opts.authoring_profile = resolve_codex_model_access(cfg, profile, account=getattr(opts, "account", None))
+        opts.codex_default_profile = profile
+    validate_codex_authoring_access(cfg, getattr(opts, "authoring_profile", None) or profile)
+
+
 def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -> int | None:
     """Perform one stage. Return its rc, or None to decline this candidate and try another.
 
@@ -2198,13 +2207,12 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
 
     if os.environ.get("TAUCETI_FLEET_ADMISSION_FILE") and (reason := admission_reason(w.cfg.wid)):
         raise admission_failure(reason, state="waiting-capacity")
-    if needs_codex_probe:
-        # Resolve Sol/Luna before the banner and before opening the authoring checkout. The probe is
-        # checkout-independent and the selected profile is then consumed exactly once by either backend.
-        opts.authoring_profile = resolve_codex_model_access(w.cfg, profile, account=getattr(opts, "account", None))
-        opts.codex_default_profile = profile
     if profile and profile.provider == "codex":
-        validate_codex_authoring_access(w.cfg, getattr(opts, "authoring_profile", None) or profile)
+        if stage in ("progress", "overlap-scan"):
+            # These stages can publish verified retained results without an authoring model.
+            opts = replace(opts, defer_codex_access=True)
+        else:
+            _prepare_codex_authoring(w.cfg, opts)
     if profile and profile.provider == "claude" and profile.fallback_models:
         opts.authoring_profile = resolve_claude_model_access(w.cfg, profile)
         opts.claude_default_profile = profile
@@ -4480,6 +4488,8 @@ def _do_progress_inner(w, opts, claim=None) -> int | None:
     if retained and retained["actor"] != me().lower():
         log("Prepared progress belongs to another GitHub actor; preserving its bodies and branch")
         return None
+    if not retained and getattr(opts, "defer_codex_access", False):
+        _prepare_codex_authoring(w.cfg, opts)
     if retained:
         if retained.get("attempts", 0) >= publication.MAX_ATTEMPTS:
             saved = publication.park(w.cfg, retained, "publication recovery attempt limit reached")

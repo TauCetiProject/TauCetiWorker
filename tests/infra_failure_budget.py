@@ -14,6 +14,8 @@ round rather than letting the loop march on. Exit 0 = every case agrees; 1 = a m
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -212,6 +214,36 @@ for refusal in (
         except NoProgress:
             pass
         check("a later genuine 529 still gets its refund", w.counters.read(KEYS[0]), 0)
+
+# Exercise the CLI's actual 401 text through the renderer, process wrapper and on-disk counters.
+with tempfile.TemporaryDirectory() as state:
+    w = fresh(state)
+    failure = {
+        "type": "turn.failed",
+        "error": {"message": "unexpected status 401 Unauthorized: expired access token"},
+    }
+    work_event = {"type": "item.completed", "item": {"id": "m", "type": "agent_message", "text": "working"}}
+    for completed_work in (False, False, False, True):
+        events = [work_event, failure] if completed_work else [failure]
+        jsonl = "\n".join(map(json.dumps, events))
+        w.counters.incr(KEYS[0])
+        rc = agents.run_agent_proc(
+            [sys.executable, "-c", f"print({jsonl!r}); raise SystemExit(1)"],
+            env=dict(os.environ),
+            logdir=Path(state) / "logs",
+            label="agent-codex",
+            provider="codex",
+        )
+        check("Codex 401 exits unsuccessfully", rc, 1)
+        check("Codex JSONL preserves the evidence of work", agents.take_last_agent_run()["saw_work"], completed_work)
+        try:
+            wu._refund_infra_failure(w, CAND, "fix", KEYS)
+        except NoProgress as error:
+            paused = agents.CODEX_AUTHORING_ACCESS_REFUSED in str(error)
+        else:
+            paused = False
+        check("Codex 401 pauses only a zero-work turn", paused, not completed_work)
+        check("Codex 401 persisted fix attempts", fresh(state).counters.read(KEYS[0]), int(completed_work))
 
 # --- rounds with no PR ----------------------------------------------------------------------------
 # A roadmap round has no attempt counter, but an agent that never ran still did nothing rather than

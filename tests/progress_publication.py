@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from tauceti_worker import agents
 from tauceti_worker import progress_publication as publication
 from tauceti_worker import work_units as wu
 from tauceti_worker.config import Die, NoProgress, ProgressPreparationUnavailable
@@ -39,7 +40,7 @@ with (
     ),
 ):
     state = Path(tmp)
-    cfg = SimpleNamespace(state=state, logdir=state / "logs")
+    cfg = SimpleNamespace(state=state, logdir=state / "logs", quota_cache=state / "cache", wid="worker")
     work = state / "progress/work"
     work.mkdir(parents=True)
     roadmap = state / "progress/roadmap"
@@ -116,23 +117,55 @@ with (
         if "apply" in args:
             assert publication.fingerprints(work) == original
             assert args[args.index("--plan") + 1] == str(work / "plan.json")
+            assert args[args.index("--status-body") + 1] == str(work / "status-body.md")
+            assert args[args.index("--section-body") + 1] == str(work / "section-body.md")
             return subprocess.CompletedProcess(args, 1, "", "fork visibility uncertain")
         return subprocess.CompletedProcess(args, 0, "", "")
 
-    # The legacy report bypasses both a latched prose error breaker and attempt gap.
+    # The legacy report bypasses authoring access, the prose error breaker and the attempt gap.
     assert progress_due(cfg, worker.counters)[0]
+    profile = agents.resolve_authoring_profile("codex", cli_model="gpt-6.2-sol")
+    cfg.quota_cache.mkdir()
+    atomic(
+        cfg.quota_cache / "codex-authoring-refusal.json",
+        {"fp": "fixture-login", "model": profile.model, "until": time.time() + 300},
+    )
+    opts = wu.RoundOpts(["progress"], "codex", "codex", True, False, authoring_profile=profile)
+    candidate = wu.Candidate(0, "", "retained report")
     with (
         patch.object(wu, "me", return_value="author"),
         patch.object(wu.subprocess, "run", side_effect=publication_run),
         patch.object(wu, "prepare_checkout") as checkout,
         patch.object(wu, "run_agent_host") as model,
+        patch.object(agents, "_codex_model_probe") as probe,
+        patch.object(agents.Quota, "codex_account_fingerprint", return_value="fixture-login"),
+        patch.object(wu, "_still_actionable", return_value=True),
+        patch.object(wu, "_check_stage_read_quota"),
+        patch.object(wu.shutil, "which", return_value="/usr/bin/codex"),
+        patch.object(wu, "_do_progress_claimed", side_effect=lambda w, opts, _lock: wu._do_progress_inner(w, opts)),
+        patch.dict(os.environ, TAUCETI_PROGRESS_HOST_DIR=str(state / "progress-host")),
+        patch("tauceti_worker.activity.select"),
+        patch("tauceti_worker.claude_api.api_mode", return_value=False),
     ):
         try:
-            wu._do_progress_inner(worker, None)
+            wu.dispatch("progress", worker, wu.Survey(worker_id="worker"), candidate, opts)
         except Die:
             pass
         else:
             raise AssertionError("failed apply must retain report")
+        assert sum("apply" in args for args in calls) == 1
+        before = (list(calls), list(writes))
+        fresh = SimpleNamespace(
+            cfg=SimpleNamespace(**{**vars(cfg), "state": state / "fresh"}), counters=worker.counters
+        )
+        try:
+            wu.dispatch("progress", fresh, wu.Survey(worker_id="worker"), candidate, opts)
+        except NoProgress as error:
+            assert "authoring paused" in str(error)
+        else:
+            raise AssertionError("fresh progress must stop during the authoring pause")
+        assert (calls, writes) == before
+        probe.assert_not_called()
         model.assert_not_called()
         checkout.assert_not_called()
     assert publication.retained(cfg)["files"] == original
