@@ -100,7 +100,7 @@ DEST="$REF"
 # scope, destination and starting head. Not used without a scope, which would leave no round to bind to;
 # for an import repair, authorized for its one exact head only; or when the caller names the commit
 # (TAUCETI_PUSH_OID): the queue's repair task reuses its scope and keeps its own expected head.
-OWN_PUSH=""
+OWN_PUSH="" OWN_HEAD=""
 if [[ -n "${TAUCETI_PUSH_SCOPE:-}" && -z "${TAUCETI_IMPORT_REPAIR:-}${TAUCETI_PUSH_OID:-}" ]]; then
     KEY="$(printf '%s\n' "$REMOTE" "$DEST" "$EXPECT" | git hash-object --stdin)" || infra_die "cannot name the push record"
     OWN_PUSH="refs/tauceti/own-push/$TAUCETI_PUSH_SCOPE/$KEY"
@@ -167,9 +167,13 @@ if [[ -n "${TAUCETI_PUSH_SERVICE:-}" ]]; then
     [[ -n "$TOKEN" ]] || infra_die "no GitHub token to authenticate to the bump push service"
     RESPONSE="$(mktemp)" || infra_die "cannot record the service response"
     trap 'rm -f "$PUSH_STATUS" "$RESPONSE"' EXIT
+    # Repeating this round's last push only checks that the branch is still there. The service refuses
+    # expected = tip, and the starting head would let it push over a reset, so name no commit at all.
+    FROM="$EXPECT"
+    [[ "$OWN_HEAD" != "$OID" ]] || FROM="0000000000000000000000000000000000000000"
     BODY="$(printf '{"repository":"%s","pr":%s,"ref":"%s","expected":"%s","tip":"%s","source_repository":"%s","source_ref":"%s"}' \
-        "$REPOSITORY" "$PR" "$BRANCH" "$EXPECT" "$OID" "$STAGING_REPOSITORY" "$SOURCE_REF")"
-    echo "git-safe-push: asking ${TAUCETI_PUSH_SERVICE%/} to advance $BRANCH ${EXPECT:0:12}..${OID:0:12}" >&2
+        "$REPOSITORY" "$PR" "$BRANCH" "$FROM" "$OID" "$STAGING_REPOSITORY" "$SOURCE_REF")"
+    echo "git-safe-push: asking ${TAUCETI_PUSH_SERVICE%/} to advance $BRANCH ${FROM:0:12}..${OID:0:12}" >&2
     # The token reaches curl through its configuration on stdin, never the command line.
     HTTP="$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -sS --max-time 900 -K - \
         -H 'Content-Type: application/json' --data-binary "$BODY" -o "$RESPONSE" -w '%{http_code}' \

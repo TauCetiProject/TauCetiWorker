@@ -76,6 +76,18 @@ class SafePushOwnHead(unittest.TestCase):
             self.assertEqual(self.push(), 0)
             self.assertEqual(self.head(), oid)
 
+    def test_a_replay_succeeds_only_while_the_branch_is_there(self):
+        own = self.commit("fix")
+        self.assertEqual(self.push(), 0)
+        self.assertEqual(self.push(), 0)
+        self.assertEqual(self.head(), own)
+        for name, source in (("foreign", self.foreign(own)), ("start", self.start), ("deleted", "")):
+            with self.subTest(name):
+                self.seed(self.remote, "pr", own)
+                self.seed(self.remote, "pr", source)
+                self.assertEqual(self.push(), STALE)
+                self.assertEqual(self.head(), source)
+
     def test_own_push_may_be_rewritten(self):
         self.commit("fix")
         self.assertEqual(self.push(), 0)
