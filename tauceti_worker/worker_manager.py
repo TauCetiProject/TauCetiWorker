@@ -551,8 +551,19 @@ class WorkerSpec:
                 validate_github_account(spec.github_account)
             except ValueError as e:
                 raise WorkersError(f"workers[{index}].github_account: {e}") from None
-        if spec.source is not None and ("roadmap" not in spec.only or not spec.roadmap_only):
-            raise WorkersError(f"workers[{index}].source requires only to include roadmap and a non-empty roadmap_only")
+        from .umbrellas import is_area_list, parse_area_list
+
+        if is_area_list(spec.roadmap_only):
+            try:
+                parse_area_list(spec.roadmap_only)
+            except Die as e:
+                raise WorkersError(f"workers[{index}].roadmap_only: {e}") from None
+        if spec.source is not None and (
+            "roadmap" not in spec.only or not spec.roadmap_only or is_area_list(spec.roadmap_only)
+        ):
+            raise WorkersError(
+                f"workers[{index}].source requires only to include roadmap and a single non-empty roadmap_only area"
+            )
         if spec.goal and spec.roadmap_targets is not None:
             raise WorkersError(f"workers[{index}] goal and roadmap_targets are exclusive: a goal is a target list")
         if spec.goal_only and not spec.goal:
@@ -2877,7 +2888,7 @@ def add_workers_parser(subparsers) -> None:
         help="run all five quality-pass checks even under $TAUCETI_FULL_QUALITY=0 (writes full_quality = true); "
         "with neither flag the worker inherits the environment, which means all five when unset",
     )
-    add.add_argument("--roadmap-only", help="pin roadmap rounds to one area or umbrella")
+    add.add_argument("--roadmap-only", help="pin roadmap rounds to an area, comma-separated area list, or umbrella")
     add.add_argument("--roadmap-skip", default="", help="comma-separated roadmap areas to exclude")
     add.add_argument(
         "--all-roadmaps",

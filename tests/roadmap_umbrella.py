@@ -834,18 +834,134 @@ class LiveSkip(unittest.TestCase):
         self.assertEqual(roadmap_open_count(prs, "GRH", [RH], within={ANT, RH}), 1)
 
 
+class AdHocUmbrella(RoundHarness):
+    """Comma-separated --roadmap-only lists behave as ad-hoc umbrellas with equal weights."""
+
+    def test_parsing_strips_whitespace_deduplicates_and_rejects_malformed_lists(self):
+        self.assertEqual(umbrellas.parse_area_list(f" {ANT} , {RH} , {ANT} "), (ANT, RH))
+        u = umbrellas.read_umbrella(None, f"{ANT}, {RH}")
+        self.assertTrue(u.ad_hoc)
+        self.assertEqual((u.name, u.description, u.members), (f"{ANT}, {RH}", "", (Member(ANT), Member(RH))))
+        for bad, why in (
+            (",", "empty entry"),
+            (f"{ANT},", "empty entry"),
+            (f"{ANT},,{RH}", "empty entry"),
+            (f"{ANT},../{RH}", "invalid roadmap area"),
+            (f"{ANT},any", "invalid roadmap area"),
+            (f"{ANT},AUTO", "invalid roadmap area"),
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(Die, why):
+                umbrellas.parse_area_list(bad)
+        with patch.object(umbrellas, "log") as log:
+            self.assertIsNone(umbrellas.umbrella_scope(None, f"{ANT},", display=True))
+            self.assertIsNone(umbrellas.umbrella_scope(None, f"{ANT},any", display=True))
+        self.assertIn("showing", log.call_args.args[0])
+
+    def test_validation_checks_every_entry_and_confirms_misses_against_api(self):
+        gh = roadmap_api([*AREAS, "JustMerged"])
+        self.assertIsNone(umbrellas.unknown_roadmap(gh, f"{ANT},{RH}"))
+        gh.api_jq.assert_not_called()
+        self.assertIsNone(umbrellas.unknown_roadmap(gh, f"{ANT},JustMerged"))
+        self.assertIn("'Topolgy' (did you mean Topology?)", umbrellas.unknown_roadmap(gh, f"{ANT},Topolgy"))
+        self.assertIn("'GRH' is an umbrella, not a roadmap area", umbrellas.unknown_roadmap(gh, f"{ANT},GRH"))
+        with patch.object(umbrellas, "roadmap_areas", return_value=[]):
+            self.assertIsNone(umbrellas.unknown_roadmap(gh, f"{ANT},Unknown"))
+            self.assertIn("empty entry", umbrellas.unknown_roadmap(gh, f"{ANT},"))
+            self.assertIn("invalid roadmap area", umbrellas.unknown_roadmap(gh, f"{ANT},any"))
+        with patch.dict(os.environ, {"TAUCETI_ROADMAP_ONLY": f"{ANT},Topolgy", "TAUCETI_ROADMAP_SKIP": ""}):
+            with self.assertRaisesRegex(Die, "did you mean Topology"):
+                cli.check_roadmap_scope(gh=gh)
+
+    def test_ad_hoc_round_draws_uniformly_maintains_all_and_counts_backpressure(self):
+        self.roadmap_only.return_value = f"{ANT},{RH}"
+        rows = [row(10, ANT, blocking=False), row(20, RH), row(30, "Other")]
+        query = self.run_round(rows, pick=ANT)
+        self.assertEqual(self.draws, [{ANT: 1, RH: 1}])
+        self.assertIn(f"ROADMAP area: {ANT} (ad-hoc umbrella: picked from 2 of 2 members)", self.logged)
+        self.assertEqual([c.args[1:3] for c in query.call_args_list], [(ANT, []), (RH, [])])
+        self.assertEqual(self.calls[0][:2], ("fix", 20))
+        self.assertEqual(sorted(p.number for p in self.calls[0][3].open_prs), [10, 20])
+        self.opts.only = ["roadmap"]
+        with patch.dict(os.environ, {"TAUCETI_MAX_OPEN_PRS": "2"}):
+            with self.assertRaisesRegex(NoProgress, r"^roadmap: 2 open PRs in selected scope \(>= 2\)"):
+                self.run_round(rows)
+
+    def test_ad_hoc_round_rejects_typo_before_draw_and_all_skipped_list(self):
+        self.roadmap_only.return_value = f"{ANT},Topolgy"
+        self.w.gh.api_jq = roadmap_api().api_jq
+        with self.assertRaisesRegex(Die, r"did you mean Topology\?"):
+            run_round(self.w, self.opts)
+        self.assertEqual(self.logged, [], "validation failed before any draw")
+        self.roadmap_only.return_value = f"{ANT},{RH}"
+        with patch.dict(os.environ, {"TAUCETI_ROADMAP_SKIP": f"{ANT},{RH}"}):
+            with self.assertRaisesRegex(NoProgress, r"no member of ad-hoc umbrella"):
+                self.run_round([])
+
+    def test_newly_merged_and_unreadable_area_lists_stay_eligible(self):
+        self.roadmap_only.return_value = "JustMerged1,JustMerged2"
+        self.w.gh.api_jq = roadmap_api([*AREAS, "JustMerged1", "JustMerged2"]).api_jq
+        self.run_round([], pick="JustMerged2")
+        self.assertEqual(self.draws, [{"JustMerged1": 1, "JustMerged2": 1}])
+        self.roadmap_only.return_value = f"{ANT},{RH}"
+        self.w.gh.api_jq = Mock(return_value=None)
+        with (
+            patch.object(umbrellas, "roadmap_areas", return_value=[]),
+            patch.object(work, "roadmap_areas", return_value=[]),
+        ):
+            self.run_round([row(20, RH)], pick=ANT)
+            self.assertEqual(self.draws, [{ANT: 1, RH: 1}])
+            self.assertEqual(self.calls[0][:2], ("fix", 20))
+            with patch.dict(os.environ, {"TAUCETI_ROADMAP_SKIP": f"{ANT},{RH}"}):
+                with self.assertRaisesRegex(NoProgress, r"no member of ad-hoc umbrella"):
+                    self.run_round([])
+
+    def test_ad_hoc_prompt_is_empty_and_runtime_target_uses_label(self):
+        scope = umbrellas.umbrella_scope(None, f"{ANT},{RH}")
+        self.assertEqual(umbrellas.umbrella_prompt(scope, ANT), "")
+        self.assertEqual(umbrellas.umbrella_prompt(scope, ANT, assigned=True), "")
+        sv = Survey(worker_id="w", roadmap_only=f"{ANT},{RH}")
+        sv._umbrella = dataclasses.replace(scope, area=ANT)
+        self.assertEqual(
+            work.roadmap_round_target(sv, SimpleNamespace(reason=ANT)), f"new PR (area: {ANT}, ad-hoc umbrella)"
+        )
+        sv._umbrella = dataclasses.replace(scope, area=None)
+        self.assertEqual(
+            work.roadmap_round_target(sv, SimpleNamespace(reason=f"{ANT},{RH}")), "new PR (ad-hoc umbrella)"
+        )
+
+    def test_source_material_and_worker_spec_validate_ad_hoc_lists(self):
+        from tauceti_worker.worker_manager import WorkersError, WorkerSpec
+
+        with patch.dict(os.environ, {"TAUCETI_ROADMAP_ONLY": f"{ANT},{RH}"}):
+            with self.assertRaisesRegex(SystemExit, "single roadmap area"):
+                cli.resolve_source(SimpleNamespace(source="/srv/source"), ["roadmap"])
+        spec = WorkerSpec.from_dict({"id": "w1", "agent": "claude", "roadmap_only": f"{ANT},{RH}"}, 0)
+        self.assertIn(f"{ANT},{RH}", spec.work_argv())
+        for bad in (f"{ANT},", f"{ANT},any", f"{ANT},../{RH}"):
+            with self.subTest(bad=bad), self.assertRaises(WorkersError):
+                WorkerSpec.from_dict({"id": "w1", "agent": "claude", "roadmap_only": bad}, 0)
+        with self.assertRaises(WorkersError):
+            WorkerSpec.from_dict(
+                {"id": "w1", "agent": "claude", "only": ["roadmap"], "roadmap_only": f"{ANT},{RH}", "source": "/tmp"},
+                0,
+            )
+
+
 class Docs(unittest.TestCase):
     def test_the_flag_help_readme_and_reference_describe_umbrellas(self):
         probe = argparse.ArgumentParser(prog="probe")
         cli.add_work_flags(probe)
         text = " ".join(probe.format_help().split())
         self.assertIn("Or an umbrella, a named set of areas", text)
+        self.assertIn("comma-separated list of roadmap areas", text)
         self.assertIn("docs/umbrellas.md", text)
         readme = (REPO / "README.md").read_text()
         reference = (REPO / "docs" / "reference.md").read_text()
         self.assertIn("tauceti work --loop --roadmap-only GRH", readme)
         self.assertIn("(docs/umbrellas.md)", readme)
+        self.assertIn("ad-hoc umbrella", readme)
         self.assertIn("[umbrella](umbrellas.md)", reference)
+        self.assertIn("comma-separated list of roadmap areas", reference)
 
 
 if __name__ == "__main__":

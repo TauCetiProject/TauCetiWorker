@@ -217,7 +217,7 @@ multiple workers (share a host and coordinate through GitHub; a distinct id name
 environment (each flag overrides its matching variable; full reference linked below):
   TAUCETI_AGENT          default for --agent
   TAUCETI_WORKER_ID      pins the worker id (else `work` auto-assigns worker1, worker2, ...)
-  TAUCETI_ROADMAP_ONLY   single roadmap area or umbrella (unset = a fresh random area each round; "" = the agent chooses)
+  TAUCETI_ROADMAP_ONLY   roadmap area, comma-separated list of areas, or umbrella (unset = a fresh random area each round; "" = the agent chooses)
   TAUCETI_ROADMAP_SKIP   comma-separated roadmap areas to exclude from selection
   TAUCETI_PROGRESS_STRATEGY / _MAX_OPEN / _SKIP   defaults for the --progress-* flags
   TAUCETI_ALL_ROADMAPS=1 same as --all-roadmaps
@@ -376,14 +376,15 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         "--roadmap-only",
         dest="roadmap_only",
         default=None,
-        metavar="AREA",
-        help="for roadmap rounds, the single roadmap area to steer toward: a subdirectory of "
+        metavar="AREA[,AREA...]",
+        help="for roadmap rounds, the roadmap area to steer toward: a subdirectory of "
         "the TauCetiRoadmap repo. List them by opening the dashboard (bare `tauceti`) and "
         "expanding the roadmap row, or browse github.com/TauCetiProject/TauCetiRoadmap. "
         "Or an umbrella, a named set of areas defined by umbrellas/NAME.toml in that repo "
         "(docs/umbrellas.md): each round then authors in one member area drawn by weight and "
-        "maintains PRs in all of them; an area of the same name wins. A name that is neither "
-        "stops the worker at startup. "
+        "maintains PRs in all of them; an area of the same name wins. "
+        "Or a comma-separated list of roadmap areas (an ad-hoc umbrella with equal weights). "
+        "Any unknown name or invalid list entry stops the worker at startup. "
         "Empty string = the agent chooses the area; omit entirely (and leave $TAUCETI_ROADMAP_ONLY "
         "unset) to pick a fresh random area each round. Both keep to the core roadmaps "
         "unless --all-roadmaps. Overrides "
@@ -803,8 +804,10 @@ def resolve_source(args, only: list[str]) -> str | None:
         return None
     if only and "roadmap" not in only:
         raise SystemExit("--source requires the 'roadmap' phase to be enabled")
+    from .umbrellas import is_area_list
+
     area = roadmap_only()
-    if area is None or area.strip().lower() in ("", "any", "auto"):
+    if area is None or area.strip().lower() in ("", "any", "auto") or is_area_list(area):
         raise SystemExit("--source requires a single roadmap area (use --roadmap-only AREA)")
     if not raw.strip():
         raise SystemExit("--source value must not be empty")

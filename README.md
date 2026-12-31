@@ -499,7 +499,10 @@ tauceti work --loop --skip roadmap    # everything except authoring new PRs
 Roadmap rounds steer toward one area, a subdirectory of the
 [roadmap](https://github.com/TauCetiProject/TauCetiRoadmap):
 
-- `--roadmap-only <area>` pins it. An empty value leaves the area to the agent.
+- `--roadmap-only <area>[,<area>...]` pins it to one area or to a comma-separated
+  list of areas (draws one listed area uniformly each round and maintains PRs
+  across all of them — an [ad-hoc umbrella](docs/umbrellas.md#ad-hoc-umbrellas-comma-separated-lists)).
+  An empty value leaves the area to the agent.
   With nothing set, each round picks a fresh random area, so an unpinned `--loop`
   roams the roadmap over time.
 - Both the random pick and the agent's choice keep to the core roadmaps, those
