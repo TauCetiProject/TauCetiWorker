@@ -864,7 +864,7 @@ def _codex_clocks(w: object) -> tuple[float, float] | None:
 
     Both numbers must be real and finite (`isinstance(x, int)` alone would accept `true`, which JSON
     allows and which would sail through the arithmetic below as 1), and the remainder must lie in
-    (0, limit]. A full-length clock can describe an unopened session or a live window at its start.
+    (0, limit]. A full-length clock can describe an unopened session or weekly window or a live window at its start.
     `ra == 0` means the window is rolling over. It computes to 100% elapsed,
     where the budget is the whole quota — so every usage figure short of 100 would read as `under-pace`
     on a window a request would no longer land in. A window failing this reads as `unknown`, which is
@@ -2703,8 +2703,8 @@ class Quota:
             used = w.get("used_percent")
             if clocks is not None:
                 lim, ra = clocks
-                if name == "session" and not limit_reached and _finite_num(used) and used == 0 and ra == lim:
-                    # Codex keeps this unused window a full session away until the first spend.
+                if not limit_reached and _finite_num(used) and used == 0 and ra == lim:
+                    # Codex keeps this unused session or weekly window a full duration away until the first spend.
                     wins.append(_window_from_reading(Reading(name, STATE_IDLE), now, "codex"))
                     continue
                 elapsed = (lim - ra) / lim * 100
