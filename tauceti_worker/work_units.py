@@ -207,14 +207,7 @@ from .targets import (
     target_markers,
 )
 from .targets import credited as targets_credited
-from .umbrellas import (
-    UmbrellaRound,
-    fresh_roadmap_areas,
-    is_area_list,
-    umbrella_prompt,
-    umbrella_scope,
-    unknown_roadmap,
-)
+from .umbrellas import UmbrellaRound, umbrella_prompt, umbrella_scope, unknown_roadmap
 from .worker_sources import pull_url as source_pull_url
 from .worker_sources import repository_url as source_repository_url
 
@@ -763,14 +756,11 @@ def round_scope(w, opts, use_fleet_focus=True, *, display=False):
     else:
         # An umbrella is an explicit choice like a pinned area, so it takes no fleet focus either:
         # the scope stays its name, and its member areas widen the survey (Survey.covers).
-        # Validate comma-separated ad-hoc umbrellas before umbrella_round draws or drops entries.
-        if not display and is_area_list(scope) and (problem := unknown_roadmap(w.gh, scope)):
-            raise Die(problem)
-        w.umbrella = umbrella_round(w, opts, scope, display=display)
         # A misspelled area must stop the round before its survey: authoring would guess the area
         # meant while backpressure counted the misspelling and found nothing (issue 1164).
-        if w.umbrella is None and not display and (problem := unknown_roadmap(w.gh, scope)):
+        if not display and (problem := unknown_roadmap(w.gh, scope)):
             raise Die(problem)
+        w.umbrella = umbrella_round(w, opts, scope, display=display)
         # A target list or a goal names its own areas, so its worker takes no fleet focus.
         if use_fleet_focus and scope in (None, "auto") and roadmap_targets() is None and goal() is None:
             from .fleet_capacity import roadmap_focus
@@ -815,15 +805,8 @@ def umbrella_members_now(w, umbrella: UmbrellaRound) -> list:
     merged are left out silently, so they are picked up when they land; NoProgress when none is left."""
     members = umbrella.umbrella.members
     areas = set(roadmap_areas(w.gh))
-    if umbrella.umbrella.ad_hoc and any(m.area in umbrella.scope and m.area not in areas for m in members):
-        # An ad-hoc entry may have just merged and been confirmed via the API against a stale snapshot.
-        fresh = fresh_roadmap_areas(w.gh)
-        if fresh is not None:
-            areas.update(fresh)
-        elif not areas:
-            # Neither snapshot nor API answered: take in-scope names as given, like a pinned area.
-            areas = set(umbrella.scope)
     eligible = [m for m in members if m.area in umbrella.scope and m.area in areas]
+    name = umbrella.umbrella.name
     if not eligible:
         skipped = [m.area for m in members if m.area not in umbrella.scope]
         missing = [m.area for m in members if m.area in umbrella.scope]
@@ -835,7 +818,7 @@ def umbrella_members_now(w, umbrella: UmbrellaRound) -> list:
             )
             if part
         )
-        raise NoProgress(f"roadmap: no member of {umbrella.umbrella.label} is eligible ({why}) — nothing to work on")
+        raise NoProgress(f"roadmap: no member of umbrella {name} is eligible ({why}) — nothing to work on")
     return eligible
 
 
@@ -847,7 +830,10 @@ def random_umbrella_area(w, umbrella: UmbrellaRound) -> str:
         [m for m in members if m.area in umbrella.current] if umbrella.current else umbrella_members_now(w, umbrella)
     )
     area = random.choices([m.area for m in eligible], weights=[m.weight for m in eligible])[0]
-    log(f"ROADMAP area: {area} ({umbrella.umbrella.label}: picked from {len(eligible)} of {len(members)} members)")
+    log(
+        f"ROADMAP area: {area} (umbrella {umbrella.umbrella.name}: picked from {len(eligible)} of "
+        f"{len(members)} members)"
+    )
     return area
 
 
@@ -2132,8 +2118,8 @@ def roadmap_round_target(sv, c) -> str:
     if umbrella is None:
         return f"new PR (area: {c.reason or 'any'})"
     if umbrella.area is None:
-        return f"new PR ({umbrella.umbrella.label})"
-    return f"new PR (area: {umbrella.area}, {umbrella.umbrella.label})"
+        return f"new PR (umbrella {umbrella.umbrella.name})"
+    return f"new PR (area: {umbrella.area}, umbrella {umbrella.umbrella.name})"
 
 
 def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -> int | None:

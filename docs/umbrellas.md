@@ -13,34 +13,9 @@ tauceti work --loop --roadmap-only GRH
 `TAUCETI_ROADMAP_ONLY=GRH` and `roadmap_only = "GRH"` in `workers.toml` do the
 same.
 
-## Ad-hoc umbrellas (comma-separated lists)
-
-To group a few areas for one worker without defining a file in the roadmap
-repository, pass a comma-separated list of roadmap areas to `--roadmap-only`:
-
-```bash
-tauceti work --loop --roadmap-only FairDivision,EValues,PACBayesBounds
-```
-
-`TAUCETI_ROADMAP_ONLY=FairDivision,EValues,PACBayesBounds` and
-`roadmap_only = "FairDivision,EValues,PACBayesBounds"` in `workers.toml` (a
-string, not a TOML list) do the same.
-
-Each round draws one listed area uniformly at random (equal weights, outside
-`--roadmap-skip`), maintains pull requests across all listed areas, and counts
-`--max-open-prs` across them together, just like a named umbrella. Because an
-ad-hoc list has no shared description or section list, the authoring prompt is
-identical to `--roadmap-only AREA` for the drawn area. Every entry must name a
-roadmap area (not another umbrella, not `any`/`auto`, and not empty); typos stop
-the worker at startup and before any round, with close matches suggested.
-`--source` is refused.
-
-Ad-hoc lists are intended for small subsets: with the shared GitHub state
-service each listed area issues its own scoped survey read, just as a named
-umbrella does (to exclude a few areas from the full roadmap, use
-`--roadmap-skip` instead). Logs and runtime status name the list as
-`ad-hoc umbrella`; `status` and the dashboard display it like any other
-umbrella (the dashboard's `[o]` picker still picks a single area).
+For a one-off set, list the areas instead: `--roadmap-only FairDivision,EValues`
+works like an umbrella of those areas with equal weights, and adds nothing to the
+authoring prompt. Every entry must be a roadmap area, not another umbrella.
 
 ## The file
 

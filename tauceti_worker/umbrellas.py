@@ -1,13 +1,10 @@
-"""tauceti_worker.umbrellas — named and ad-hoc sets of roadmap areas that `--roadmap-only` can steer toward.
+"""tauceti_worker.umbrellas — named sets of roadmap areas that `--roadmap-only NAME` can steer toward.
 
 An umbrella NAME is the file `umbrellas/NAME.toml` on the default branch of the roadmap repository
 (docs/umbrellas.md). It is read the way config.roadmap_areas reads that repository: from the shared
 snapshot, else through the worker's GitHub client, and a read that fails counts as "no umbrella". A
 roadmap area of the same name always wins, so a name that is neither an area nor an umbrella keeps
 exactly the meaning it had before umbrellas existed.
-
-A comma-separated `--roadmap-only AREA,AREA,...` builds an ad-hoc umbrella with equal weights and no
-shared description or section preference, using the same draw, maintenance and backpressure scope.
 """
 
 from __future__ import annotations
@@ -42,12 +39,6 @@ class Umbrella:
     name: str
     description: str
     members: tuple[Member, ...]
-    ad_hoc: bool = False
-
-    @property
-    def label(self) -> str:
-        """Short human-readable identifier for logs and runtime status."""
-        return "ad-hoc umbrella" if self.ad_hoc else f"umbrella {self.name}"
 
     def member(self, area: str | None) -> Member | None:
         return next((m for m in self.members if m.area == area), None)
@@ -84,26 +75,15 @@ def is_candidate(name: str | None) -> bool:
 
 
 def is_area_list(name: str | None) -> bool:
-    """Whether `name` uses the comma-separated ad-hoc umbrella syntax."""
     return bool(name and "," in name)
 
 
 def parse_area_list(name: str) -> tuple[str, ...]:
-    """Parse a comma-separated --roadmap-only list into unique area names in order; Die on an empty
-    entry, reserved sentinel (`any`/`auto`), or non-name (such as a path)."""
-    parts = [part.strip() for part in name.split(",")]
-    if any(not part for part in parts):
-        raise Die(f"--roadmap-only {name!r} has an empty entry")
-    for part in parts:
-        if part.lower() in ("any", "auto") or not _NAME_RE.fullmatch(part):
-            raise Die(f"--roadmap-only {name!r} contains invalid roadmap area {part!r}")
-    return tuple(dict.fromkeys(parts))
-
-
-def fresh_roadmap_areas(gh) -> list[str] | None:
-    """Live directory listing of ROADMAP_DIR from the contents API, or None if unavailable."""
-    out = gh.api_jq(f"repos/{ROADMAP}/contents/{ROADMAP_DIR}", '.[] | select(.type=="dir") | .name')
-    return None if out is None else out.splitlines()
+    """The distinct areas of a comma-separated --roadmap-only value; Die on an entry that cannot be one."""
+    areas = [part.strip() for part in name.split(",")]
+    if not all(is_candidate(area) for area in areas):
+        raise Die(f"--roadmap-only {name!r}: every entry of a list must name a roadmap area")
+    return tuple(dict.fromkeys(areas))
 
 
 def parse_umbrella(name: str, data: bytes) -> Umbrella:
@@ -161,10 +141,10 @@ def _umbrella_file(gh, name: str) -> bytes | None:
 
 
 def read_umbrella(gh, name: str | None) -> Umbrella | None:
-    """The umbrella `name` names: an ad-hoc umbrella for a comma-separated area list, else a named
-    `umbrellas/NAME.toml` file, or None when it names none."""
+    """The umbrella `name` names, or None when it names none (an area, no file, or no readable file).
+    A comma-separated list of areas is an umbrella of those areas with equal weights."""
     if is_area_list(name):
-        return Umbrella(name, "", tuple(Member(area) for area in parse_area_list(name)), ad_hoc=True)
+        return Umbrella(name, "", tuple(Member(area) for area in parse_area_list(name)))
     if not is_candidate(name):
         return None
     data = _umbrella_file(gh, name)
@@ -213,9 +193,8 @@ def close_names(name: str, known) -> list[str]:
 
 
 def unknown_roadmap(gh, name: str | None) -> str | None:
-    """Why `name`, a --roadmap-only value, cannot be used: it names neither a roadmap area, an
-    umbrella, nor a valid comma-separated list of roadmap areas. None when it does, when it is unset,
-    all areas or auto, or when the lists cannot be read.
+    """Why `name`, a --roadmap-only value, cannot be used: it names neither a roadmap area nor an
+    umbrella. None when it does, when it is unset, all areas or auto, or when the lists cannot be read.
 
     A worker must not run with such a name: the authoring agent tends to guess the roadmap meant and
     label its pull requests with that one, while open-PR backpressure and the scoped survey count
@@ -224,34 +203,16 @@ def unknown_roadmap(gh, name: str | None) -> str | None:
         return None
     if is_area_list(name):
         try:
-            requested = parse_area_list(name)
+            entries = parse_area_list(name)
         except Die as error:
             return str(error)
-        areas = roadmap_areas(gh)
-        if not areas:
-            return None
-        missing = [area for area in requested if area not in areas]
-        if not missing:
-            return None
-        fresh = fresh_roadmap_areas(gh)
-        if fresh is None:
-            return None
-        areas = sorted(set(areas) | set(fresh))
-        missing = [area for area in requested if area not in areas]
-        if not missing:
-            return None
-        names = set(umbrella_names(gh) or ())
-        hints = []
-        for item in missing:
-            if item in names:
-                hints.append(f"{item!r} is an umbrella, not a roadmap area")
-            elif close := close_names(item, areas):
-                hints.append(f"{item!r} (did you mean {' or '.join(close)}?)")
-            else:
-                hints.append(repr(item))
-        return (
-            f"--roadmap-only {name!r} has invalid roadmap area(s): {', '.join(hints)}; see the directories of {ROADMAP}"
-        )
+        nested = set(umbrella_names(gh) or ()) - set(roadmap_areas(gh))
+        for entry in entries:
+            if entry in nested:
+                return f"--roadmap-only {name!r}: {entry} is an umbrella; a list takes only roadmap areas"
+            if problem := unknown_roadmap(gh, entry):
+                return problem
+        return None
     areas = roadmap_areas(gh)
     if not areas or name in areas:
         return None
@@ -261,12 +222,12 @@ def unknown_roadmap(gh, name: str | None) -> str | None:
     # The lists above may come from a snapshot up to an hour old: confirm a miss against the API, so
     # an area or umbrella merged since is not refused. A miss that cannot be confirmed is let through;
     # every round checks again.
-    fresh = fresh_roadmap_areas(gh)
-    if fresh is None or name in fresh:
+    fresh = gh.api_jq(f"repos/{ROADMAP}/contents/{ROADMAP_DIR}", '.[] | select(.type=="dir") | .name')
+    if fresh is None or name in fresh.splitlines():
         return None
     if is_candidate(name) and gh.api_jq(f"repos/{ROADMAP}/contents/{UMBRELLA_DIR}/{name}.toml", ".type") == "file":
         return None
-    areas = sorted(set(areas) | set(fresh))
+    areas = sorted(set(areas) | set(fresh.splitlines()))
     close = close_names(name, [*areas, *names])
     hint = f"did you mean {' or '.join(close)}?" if close else f"see the directories of {ROADMAP} and its umbrellas/"
     return f"--roadmap-only {name!r} names no roadmap area or umbrella in {ROADMAP}; {hint}"
@@ -294,10 +255,10 @@ def display_umbrella(gh) -> UmbrellaRound | None:
 
 
 def umbrella_prompt(scope: UmbrellaRound | None, area: str, *, assigned: bool = False) -> str:
-    """The roadmap prompt's umbrella sentences, or "" outside a named umbrella round. They follow the
-    sentence naming the assigned roadmap; the section preference applies only to a drawn area, not to
-    an item a target list assigned."""
-    if scope is None or scope.umbrella.ad_hoc:
+    """The roadmap prompt's umbrella sentences, or "" for a plain area or area list. They follow the sentence
+    naming the assigned roadmap; the section preference applies only to a drawn area, not to an item a
+    target list assigned."""
+    if scope is None or is_area_list(scope.umbrella.name):
         return ""
     umbrella = scope.umbrella
     text = (
