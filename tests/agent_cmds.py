@@ -49,7 +49,7 @@ check(
         "-c",
         "show_raw_agent_reasoning=false",
         "-c",
-        "background_terminal_max_timeout=14400000",
+        "background_terminal_max_timeout=3600000",
         "--sandbox",
         "danger-full-access",
         "--skip-git-repo-check",
@@ -83,11 +83,38 @@ for name, prompt in (("argv", P), ("stdin", "x" * (tc.agents.PROMPT_ARGV_LIMIT +
             "-c",
             "show_raw_agent_reasoning=false",
             "-c",
-            "background_terminal_max_timeout=14400000",
+            "background_terminal_max_timeout=3600000",
             "thread-1",
             P if name == "argv" else "-",
         ],
     )
+
+# The wait follows the smaller of the command limit and the remaining round time.
+for command_limit, remaining, expected in ((3600, 7200, 3600000), (3600, 1800, 1800000), (900, 7200, 900000)):
+    with (
+        patch.dict(
+            os.environ,
+            {"TAUCETI_ROUND_DEADLINE": str(1700000000 + remaining), "TAUCETI_SHELL_LIMIT_SECONDS": str(command_limit)},
+        ),
+        patch.object(tc.agents.time, "time", return_value=1700000000.0),
+    ):
+        a, budget_env = tc.host_agent_argv(P, "codex")
+        texts = []
+        for helper in ("0", "1"):
+            with patch.dict(os.environ, {"TAUCETI_VERIFY_HELPER": helper}):
+                texts.append(tc.agents.local_verification("ordinary"))
+        inner = tc.agent_inner_cmd("codex")
+    check(
+        f"codex wait with limit={command_limit}, remaining={remaining}",
+        next((arg for arg in a if arg.startswith("background_terminal_max_timeout=")), None),
+        f"background_terminal_max_timeout={expected}",
+    )
+    check("codex environment has the same budget", budget_env["BASH_MAX_TIMEOUT_MS"], str(expected))
+    assert f"background_terminal_max_timeout={expected}" in inner, inner
+    for text in texts:
+        assert f'`write_stdin` with `chars=""` and `yield_time_ms={expected}`' in text, text
+        assert f"call `wait` with that `cell_id` and `yield_time_ms={expected}`" in text, text
+
 
 a, env = tc.host_agent_argv(P, "claude")
 check(
@@ -533,7 +560,7 @@ check(
     tc.agent_inner_cmd("codex"),
     "env OPENAI_API_KEY= ANTHROPIC_API_KEY= codex exec --json --model gpt-6.2-sol "
     "-c 'model_reasoning_effort=\"high\"' -c 'model_reasoning_summary=\"detailed\"' "
-    "-c show_raw_agent_reasoning=false -c background_terminal_max_timeout=14400000 "
+    "-c show_raw_agent_reasoning=false -c background_terminal_max_timeout=3600000 "
     "--sandbox danger-full-access --skip-git-repo-check "
     '"$(cat /opt/round/prompt.txt)"',
 )

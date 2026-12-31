@@ -3264,6 +3264,12 @@ class Providers(Fixture):
         call = self.agent_calls()[0]
         self.assertEqual(call["agent"], "codex")
         profile = repair.codex_profile()
+        wait_args = [arg for arg in call["argv"] if arg.startswith("background_terminal_max_timeout=")]
+        self.assertEqual(len(wait_args), 1)
+        wait_ms = int(wait_args[0].split("=", 1)[1])
+        budget_ms = int(call["env"]["BASH_MAX_TIMEOUT_MS"])
+        self.assertLessEqual(abs(wait_ms - budget_ms), 5000)
+        self.assertLessEqual(wait_ms, repair.SHELL_LIMIT_SECONDS * 1000)
         self.assertEqual(
             call["argv"],
             [
@@ -3278,7 +3284,7 @@ class Providers(Fixture):
                 "-c",
                 "show_raw_agent_reasoning=false",
                 "-c",
-                "background_terminal_max_timeout=14400000",
+                f"background_terminal_max_timeout={wait_ms}",
                 "--sandbox",
                 "danger-full-access",
                 "--skip-git-repo-check",

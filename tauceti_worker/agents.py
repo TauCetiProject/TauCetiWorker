@@ -1182,9 +1182,11 @@ def local_verification(policy: str, bubble: bool = False) -> str:
     """The shared verification rules and scope recipe every authoring/repair prompt embeds."""
     if policy not in {"ordinary", "full-lint", "lint-repair", "bump"}:
         raise Die(f"unknown local verification scope policy {policy!r}")
+    wait_ms = _codex_terminal_wait_ms()
     codex_wait = (
         "If Codex returns an execution session ID, wait on that session using "
-        f'`write_stdin` with `chars=""` and `yield_time_ms={CODEX_TERMINAL_WAIT_MS}` until it exits.'
+        f'`write_stdin` with `chars=""` and `yield_time_ms={wait_ms}` until it exits. '
+        f"If `exec` returns a cell ID, call `wait` with that `cell_id` and `yield_time_ms={wait_ms}`."
     )
     if os.environ.get("TAUCETI_VERIFY_HELPER", "0") != "1":
         python = "/usr/bin/python3" if bubble else sys.executable
@@ -1503,8 +1505,6 @@ def fetch_git_source(url: str, dir: Path) -> bool:
 # hour of the round rather than all of it. Launchers set TAUCETI_SHELL_LIMIT_SECONDS to choose
 # another budget; it never exceeds the round's remaining time.
 DEFAULT_SHELL_LIMIT_SECONDS = 3600
-# Bound how long Codex waits for command output without changing the command deadline.
-CODEX_TERMINAL_WAIT_MS = 14_400_000
 
 
 def _foreground_shell_env(deadline: float, limit_seconds: float | None = None) -> dict[str, str]:
@@ -1523,6 +1523,12 @@ def _foreground_shell_env(deadline: float, limit_seconds: float | None = None) -
         "BASH_MAX_TIMEOUT_MS": str(timeout_ms),
         "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
     }
+
+
+def _codex_terminal_wait_ms() -> str:
+    """Codex waits at most the smaller of the command limit and the time left in the round."""
+    deadline = float(os.environ.get("TAUCETI_ROUND_DEADLINE") or time.time() + 7200)
+    return _foreground_shell_env(deadline)["BASH_MAX_TIMEOUT_MS"]
 
 
 # Claude Code's Bash startup file (``CLAUDE_ENV_FILE``) for unattended agents: it keeps every command's
@@ -1603,7 +1609,7 @@ def _codex_config_args(profile: AuthoringProfile) -> list[str]:
     command line and does not restore them from the session, so a resumed turn gets the same ones."""
     args = ["-c", f'model_reasoning_effort="{profile.effort}"'] if profile.effort else []
     args += ["-c", 'model_reasoning_summary="detailed"', "-c", "show_raw_agent_reasoning=false"]
-    return [*args, "-c", f"background_terminal_max_timeout={CODEX_TERMINAL_WAIT_MS}"]
+    return [*args, "-c", f"background_terminal_max_timeout={_codex_terminal_wait_ms()}"]
 
 
 def host_agent_argv(
@@ -3730,7 +3736,7 @@ def agent_inner_cmd(profile: AuthoringProfile | str) -> str:
         return (
             f"env OPENAI_API_KEY= ANTHROPIC_API_KEY= codex exec --json --model "
             f"{shlex.quote(profile.model)}{effort} -c {summary} -c {raw_reasoning} "
-            f"-c background_terminal_max_timeout={CODEX_TERMINAL_WAIT_MS} "
+            f"-c background_terminal_max_timeout={_codex_terminal_wait_ms()} "
             '--sandbox danger-full-access --skip-git-repo-check "$(cat /opt/round/prompt.txt)"'
         )
     if profile.provider == "agy":

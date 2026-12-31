@@ -315,9 +315,16 @@ def main():
     for helper in ("0", "1"):
         with patch.dict(os.environ, TAUCETI_VERIFY_HELPER=helper, TAUCETI_SELF_TESTED="1"):
             text = tc.agents.local_verification("ordinary")
+            with patch.dict(os.environ, {"TAUCETI_ROUND_DEADLINE": "", "TAUCETI_SHELL_LIMIT_SECONDS": "1200"}):
+                text = tc.agents.local_verification("ordinary")
+            wait_ms = "1200000"
             check(
-                f"Codex helper={helper}: long-poll the existing session",
-                '`write_stdin` with `chars=""` and `yield_time_ms=14400000`' in text,
+                f"Codex helper={helper}: long-poll the existing session within the command budget",
+                f'`write_stdin` with `chars=""` and `yield_time_ms={wait_ms}`' in text,
+            )
+            check(
+                f"Codex helper={helper}: wait on a yielded exec cell",
+                f"If `exec` returns a cell ID, call `wait` with that `cell_id` and `yield_time_ms={wait_ms}`" in text,
             )
             check(
                 f"self-tested helper={helper}: label the PR after verification",
