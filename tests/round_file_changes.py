@@ -202,6 +202,7 @@ class Rounds:
             ):
                 stack.enter_context(patch.object(work, name, value))
             stack.enter_context(patch.object(tc.agents, "CHECKOUT_URL", str(self.origin)))
+            stack.enter_context(patch("tauceti_worker.round_worktrees.FETCH_INTERVAL", 0))
             stack.enter_context(patch("tauceti_worker.claude_api.api_mode", return_value=False))
             stack.enter_context(
                 patch("tauceti_worker.claude_api.api_context", side_effect=lambda *_a, **_k: contextlib.nullcontext())
@@ -223,7 +224,7 @@ class Rounds:
         committed = halves["committed"]
         if committed and re.match(r"\d+ files? changed", committed[-1]):
             committed.pop()  # git's summary line
-        return committed and sorted(committed), halves["uncommitted"]
+        return committed and sorted(committed), halves["uncommitted"] and sorted(halves["uncommitted"])
 
 
 def dispatched_rounds(root: Path, worktrees: str):
@@ -287,6 +288,55 @@ def dispatched_rounds(root: Path, worktrees: str):
         ["shared.txt | conflict"],
     )
     expect("a clean rebase onto main", rounds.round("rebase", ["rebase -q origin/main"], pr=8), None)
+
+    # A round that ends in the middle of a rebase: HEAD lacks the PR's commits not replayed yet.
+    rounds.play(rounds.origin, ["checkout -qB pr-7 main", {"first.txt": "1\n"}, *commit])
+    rounds.play(rounds.origin, [{"shared.txt": "pr\n", "later.txt": "2\n"}, *commit, "checkout -q main"])
+    rounds.main_gains({"shared.txt": "main again\n"})
+
+    def expect_note(present):
+        noted = "  a rebase is still in progress: files committed this round are not listed" in lines
+        check(f"{mode}: ...and {'says' if present else 'does not say'} that a rebase is in progress", noted is present)
+
+    stopped = ["later.txt", "shared.txt"]
+    expect("a rebase left at a conflict", rounds.round("rebase", ["rebase -q origin/main"], pr=7), None, stopped)
+    expect_note(True)
+    expect(
+        "the next round, whatever is left of that rebase",
+        rounds.round("fix", [{"next.txt": "n\n"}, *commit], pr=8),
+        ["next.txt"],
+    )
+    expect_note(False)
+    expect(
+        "a rebase with the apply backend left at a conflict",
+        rounds.round("rebase", ["rebase --quit", "rebase -q --apply origin/main"], pr=7),
+        None,
+        stopped,
+    )
+    expect_note(True)
+    patches = str(root / "patches")
+    export = ("format-patch", "-q", "-2", "--numbered-files", "-o", patches, "origin/pr-7")
+    expect(
+        "patches applied up to a conflict",
+        rounds.round(
+            "fix",
+            ["rebase --quit", "checkout -q --detach", export, ("am", "-q", "-3", f"{patches}/1", f"{patches}/2")],
+            pr=8,
+        ),
+        ["first.txt"],
+        stopped,
+    )
+    expect_note(False)
+
+    # The branch the worker authors against need not be main.
+    rounds.play(rounds.origin, ["checkout -qb develop", {"develop.txt": "d\n"}, *commit, "checkout -q main"])
+    rounds.env["TAUCETI_BASE_BRANCH"] = "develop"
+    expect(
+        "a merge of another base branch",
+        rounds.round("fix", ["merge -q --no-edit origin/develop", {"f.txt": "f\n"}, *commit], pr=8),
+        ["f.txt"],
+    )
+    del rounds.env["TAUCETI_BASE_BRANCH"]
 
     # Conflicts of structure leave no markers in git's merged tree, or a file under a made-up name there.
     text = "".join(f"{n}\n" for n in range(20))
