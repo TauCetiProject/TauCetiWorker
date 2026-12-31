@@ -405,10 +405,20 @@ and 24 rounds for the first pass, and a page or two a round afterwards.
   past a page that was read whole and is written before the round reads anything
   else, so a failed page or an interrupted round costs at most its own pages. A
   page that cannot be read does not end the round.
-- Any update moves a pull request to the end, ahead of the cursor, so none is
-  skipped, and one that lands or is edited after it was passed comes up again.
-  Rows updated in the last 10 minutes are read again by the next round. The pass
-  has no finished state: once it reaches the end, it follows what changes.
+- Any update moves a pull request to the end, ahead of the cursor, so one that
+  lands or is edited after it was passed comes up again. Rows updated in the last
+  10 minutes are read again by the next round. The pass has no finished state:
+  once it reaches the end, it follows what changes.
+- An update while the pages are read does not make the pass skip another pull
+  request. GitHub's cursor is a place in the order of updates, which does not
+  move. Forgejo's is a time, and a second that fills a page is read by page
+  number: an update to a row already read moves the rows after it up, some
+  onto a page already read. So the cursor of such a second also names the last row
+  read, and after each further page the one before it is read again (a second
+  request for each of these pages). Until that page still ends with the last row
+  read, the cursor does not leave the second: reading goes on after the rows now
+  on that page, or from the start of the second if the last row read is not
+  among them.
 - A merged pull request or possible queue closure whose marker names a section
   is noted in `found` by number, unless the kept row already names all its
   sections. So a landing kept with the wrong section is noted when its marker is

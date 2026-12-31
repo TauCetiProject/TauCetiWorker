@@ -8,6 +8,7 @@ import copy
 import sys
 import unittest
 from datetime import datetime
+from itertools import combinations
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -327,44 +328,117 @@ class NativeAdapter(unittest.TestCase):
         with self.assertRaises(SourceUnavailable):
             self.source(None).target_queue_landed(7, "release/next")
 
-    def test_closed_pull_requests_are_read_on_by_time_and_within_a_second_by_page(self):
+    AT = staticmethod("2026-12-01T00:00:{:02}Z".format)
+    BEFORE = datetime.fromisoformat("2026-12-01T00:00:30+00:00").timestamp()
+
+    def issue_index(self, rows, moves=()):
+        """A source whose issue index holds the closed pull requests `rows`, and the pages asked of it.
+        For each (n, number) of `moves`, that pull request is updated after the n-th page was answered."""
         from urllib.parse import parse_qs, urlsplit
 
-        from tauceti_tools.forge import PAGE_SIZE, ForgeError
-
-        from tauceti_worker.config import SourceUnavailable
-
-        at = "2026-12-01T00:00:{:02}Z".format
-        rows = [{"number": n, "title": "x", "body": "", "pull_request": {"merged": True}} for n in range(1, 141)]
-        for row in rows:  # 9 rows, then 130 in one second, then one too recent to pass
-            row["updated_at"] = at(1 if row["number"] < 10 else 2 if row["number"] < 140 else 50)
-        rows[0].update(title="[Merged by Bors] - x", pull_request={"merged": False})
-        rows[1]["pull_request"] = {"merged": False}
-        source = self.source([])
+        source, asked = self.source([]), []
+        rows = {row["number"]: dict(row) for row in rows}
 
         def index(method, path):
             query = {k: v[0] for k, v in parse_qs(urlsplit(path).query).items()}
             self.assertEqual((query["type"], query["state"], query["sort"]), ("pulls", "closed", "leastupdate"))
-            size, start = int(query["limit"]), (int(query["page"]) - 1) * int(query["limit"])
-            return [r for r in rows if r["updated_at"] >= query.get("since", "")][start : start + size]
+            size, page, since = int(query["limit"]), int(query["page"]), query.get("since", "")
+            asked.append((since, page))
+            found = sorted(rows.values(), key=lambda r: (r["updated_at"], r["number"]))
+            found = [dict(r) for r in found if r["updated_at"] >= since][(page - 1) * size : page * size]
+            for n, number in moves:
+                if n == len(asked):
+                    rows[number]["updated_at"] = self.AT(50)  # too recent to pass
+            return found
 
         source.api.request.side_effect = index
-        before = datetime.fromisoformat("2026-12-01T00:00:30+00:00").timestamp()
-        seen, cursor, more, cursors = [], None, True, []
+        return source, asked
+
+    def closed(self, number, second, **fields):
+        fields = {"title": "x", "body": "", "pull_request": {"merged": True}, **fields}
+        return {"number": number, "updated_at": self.AT(second), **fields}
+
+    def read_on(self, source, cursor=None):
+        """The rows read from `cursor` until there is no more to read, and the cursor after each page."""
+        found, cursors, more = [], [], True
         while more:
-            found, cursor, more = source.closed_prs_after(cursor, before=before)
-            seen += [(d["number"], d["state"]) for d in found]
+            rows, cursor, more = source.closed_prs_after(cursor, before=self.BEFORE)
+            found += rows
             cursors.append(cursor)
+        return found, cursors
+
+    def test_closed_pull_requests_are_read_on_by_time_and_within_a_second_by_page(self):
+        from tauceti_tools.forge import PAGE_SIZE, ForgeError
+
+        from tauceti_worker.config import SourceUnavailable
+
+        at = self.AT
+        # 9 rows, then 130 in one second, then one too recent to pass
+        rows = [self.closed(n, 1 if n < 10 else 2 if n < 140 else 50) for n in range(1, 141)]
+        rows[0].update(title="[Merged by Bors] - x", pull_request={"merged": False})
+        rows[1]["pull_request"] = {"merged": False}
+        source, asked = self.issue_index(rows)
+        found, cursors = self.read_on(source)
         self.assertEqual(PAGE_SIZE, 50)
-        self.assertEqual(cursors, [at(2), f"{at(2)} 2", f"{at(2)} 3", at(2)])
-        self.assertEqual({n for n, _ in seen}, set(range(1, 141)) - {2})
-        self.assertIn((1, "CLOSED"), seen)
+        self.assertEqual(cursors, [at(2), f"{at(2)} 2 59", f"{at(2)} 3 109", at(2)])
+        # Each later page of the second is followed by the one before it.
+        self.assertEqual(asked, [("", 1), *((at(2), page) for page in (1, 2, 1, 3, 2))])
+        self.assertEqual({d["number"] for d in found}, set(range(1, 141)) - {2})
+        self.assertIn((1, "CLOSED"), {(d["number"], d["state"]) for d in found})
         # The last second comes up again, with the same times: no update.
-        found, _, _ = source.closed_prs_after(cursor, before=before)
+        found, _, _ = source.closed_prs_after(at(2), before=self.BEFORE)
         self.assertEqual({(d["number"], d["updatedAt"]) for d in found}, {(n, at(2)) for n in range(10, 60)})
         source.api.request.side_effect = ForgeError("down", status=502)
-        with self.assertRaises(SourceUnavailable):
-            source.closed_prs_after(cursor, before=before)
+        for cursor in (at(2), f"{at(2)} 2 59"):
+            with self.assertRaises(SourceUnavailable):
+                source.closed_prs_after(cursor, before=self.BEFORE)
+
+    def test_rows_that_move_onto_a_page_already_read_keep_the_cursor_within_their_second(self):
+        at = self.AT
+        rows = [self.closed(n, 1) for n in range(1, 131)] + [self.closed(131, 2)]
+        for moves, following in (
+            ([(2, 7)], f"{at(1)} 2 51"),  # one moves up: on from where the last row read is now
+            ([(3, 7)], f"{at(1)} 2 51"),  # the same between a page and the check of the one before it
+            ([(2, n) for n in range(1, 50)], f"{at(1)} 2 99"),
+            ([(2, 50)], at(1)),  # the last row read is gone, or more than a page moved: from the start
+            ([(2, n) for n in range(1, 51)], at(1)),
+        ):
+            source, asked = self.issue_index(rows, moves)
+            found, cursors = self.read_on(source)
+            self.assertEqual(cursors[:3], [at(1), f"{at(1)} 2 50", following])
+            self.assertEqual(asked[:4], [("", 1), (at(1), 1), (at(1), 2), (at(1), 1)])
+            self.assertEqual({d["number"] for d in found}, set(range(1, 132)))
+            self.assertEqual(cursors[-1], at(2))
+
+    def test_no_row_is_passed_unread_whichever_are_updated_while_their_second_is_read(self):
+        rows = [self.closed(n, 1) for n in range(1, 9)] + [self.closed(9, 2)]
+        updates = [(n, number) for n in range(1, 9) for number in range(1, 9)]
+        with patch("tauceti_tools.forge.PAGE_SIZE", 3):
+            for moves in [(), *combinations(updates, 1), *combinations(updates, 2)]:
+                source, _ = self.issue_index(rows, moves)
+                found, cursors = self.read_on(source)
+                self.assertEqual({d["number"] for d in found}, set(range(1, 10)), moves)
+                self.assertEqual(cursors[-1], self.AT(2), moves)
+
+    def test_a_landing_that_moves_onto_a_page_already_read_is_found(self):
+        import json
+        import tempfile
+
+        from tauceti_worker import audit_queue, audit_round
+        from tauceti_worker.targets import content_base
+
+        marker = {"focus": "Alg", "id": "Alg.1.1", "fp": "a" * 64, "fp_rule": 1}
+        body = f"<!--tauceti-target:v1 {json.dumps(marker)}-->"
+        source, _ = self.issue_index([self.closed(n, 1 if n < 52 else 2, body=body) for n in range(1, 53)], [(2, 1)])
+        source.open_prs, source.merged_prs = Mock(return_value=[]), Mock(return_value=[])
+        view = {"state": "MERGED", "baseRefName": content_base(), "title": "x", "body": body}
+        view["mergeCommit"] = {"oid": SHA}
+        source.pr_view = lambda number, fields: {"number": number, **view}
+        section = audit_queue.Section("Alg.1.1", "Alg", "a" * 64, 1, False)
+        with tempfile.TemporaryDirectory() as root:
+            for _ in range(2):  # 40 reads a round
+                found = audit_round.landings(source, [section], Path(root) / "landings.json")
+        self.assertEqual({fact["number"] for fact in found if fact["verified"]}, set(range(1, 53)))
 
 
 if __name__ == "__main__":

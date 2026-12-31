@@ -202,9 +202,13 @@ class ForgejoWorkerSource(ForgejoReadSource):
 
     def closed_prs_after(self, cursor, *, before):
         """`GitHub.closed_prs_after` on this source, from the issue index, whose rows name no base branch.
-        The cursor is a time and, for a second that fills a page, the page within it. The index's `since`
-        includes that second, so its rows come up again in every later read. Raises SourceUnavailable
-        when the page cannot be read."""
+        The cursor is a time and, for a second that fills a page, the page within it and the number of the
+        last row read before that page. The index's `since` includes that second, so its rows come up again
+        in every later read. An update to a row already read moves the rows after it up, some onto a page
+        already read, so the page before is read again after each such page. If the last row read no
+        longer ends it, the cursor stays within the second: after what is on that page now, or at the
+        start of the second when that row is not on it. Raises SourceUnavailable when a page cannot be
+        read."""
         import urllib.parse
 
         from tauceti_tools.forge import PAGE_SIZE
@@ -212,10 +216,11 @@ class ForgejoWorkerSource(ForgejoReadSource):
         from .config import SourceUnavailable
         from .github import BORS_MERGED_PREFIX, _parse_iso8601
 
-        since, _, page = (cursor or "").partition(" ")
+        since, *place = (cursor or "").split(" ")
+        page, last = map(int, place) if len(place) == 2 else (1, 0)
 
-        def fetch():
-            query = {"type": "pulls", "state": "closed", "sort": "leastupdate", "limit": PAGE_SIZE, "page": page or 1}
+        def turn(page):
+            query = {"type": "pulls", "state": "closed", "sort": "leastupdate", "limit": PAGE_SIZE, "page": page}
             if since:
                 query["since"] = since
             path = f"repos/{self.repository.name}/issues?{urllib.parse.urlencode(query)}"
@@ -233,20 +238,25 @@ class ForgejoWorkerSource(ForgejoReadSource):
                 }
                 for r in batch
             ]
-            updated = [r["updated_at"] for r in batch]
-            settled = [at for at in updated if _parse_iso8601(at) < before]
-            return {"rows": rows, "settled": settled, "full": len(batch) >= PAGE_SIZE}
+            return rows, [(d["number"], d["updatedAt"]) for d in rows if _parse_iso8601(d["updatedAt"]) < before]
+
+        def fetch():
+            # The page before comes second, so that it also shows an update made between the two reads.
+            return turn(page), turn(page - 1) if page > 1 else ([], [])
 
         result = self._read("closed_prs_after", [cursor], fetch, cacheable=False)
         if result is None:
             raise SourceUnavailable("Forgejo closed pull request index is unavailable")
-        rows, settled = result["rows"], result["settled"]
-        more = result["full"] and len(settled) == len(rows)
-        if more and settled[-1] == since:
-            following = f"{since} {int(page or 1) + 1}"
+        (rows, settled), (again, preceding) = result
+        more = len(rows) >= PAGE_SIZE and len(settled) == len(rows)
+        preceding = [number for number, _ in preceding]
+        if page > 1 and preceding[-1:] != [last]:
+            following, more = f"{since} {page} {preceding[-1]}" if last in preceding else since, True
+        elif more and settled[-1][1] == since:
+            following = f"{since} {page + 1} {settled[-1][0]}"
         else:
-            following = settled[-1] if settled else since or None
-        landed = [d for d in rows if d["state"] == "MERGED" or d["title"].startswith(BORS_MERGED_PREFIX)]
+            following = settled[-1][1] if settled else since or None
+        landed = [d for d in again + rows if d["state"] == "MERGED" or d["title"].startswith(BORS_MERGED_PREFIX)]
         return landed, following, more
 
     def target_queue_landed(self, number, branch):
