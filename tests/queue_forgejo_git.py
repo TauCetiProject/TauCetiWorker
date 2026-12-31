@@ -496,7 +496,7 @@ class SourceGit(unittest.TestCase):
                         present[ref] = sha
             return subprocess.CompletedProcess([], 0, b"commit\n" if args[0] == "cat-file" else b"", b"")
 
-        def refs(repo, wanted):
+        def refs(repo, wanted, **_kw):
             return {ref: present.get(ref) for ref in wanted}
 
         with (
@@ -529,7 +529,7 @@ class SourceGit(unittest.TestCase):
         with (
             patch.object(self.source, "_git", side_effect=git),
             patch.object(
-                self.source, "_remote_refs", side_effect=lambda repo, wanted: {r: present.get(r) for r in wanted}
+                self.source, "_remote_refs", side_effect=lambda repo, wanted, **_kw: {r: present.get(r) for r in wanted}
             ),
             self.assertRaises(AmbiguousWrite),
         ):
@@ -573,7 +573,7 @@ class SourceGit(unittest.TestCase):
                 return subprocess.CompletedProcess([], 1, "\n".join(lines).encode(), b"")
             return subprocess.CompletedProcess([], 128, b"", b"error: RPC failed; HTTP 504")
 
-        def refs(repo, wanted):
+        def refs(repo, wanted, **_kw):
             answer = listings[self.reads] if self.reads < len(listings) else None
             self.reads += 1
             if answer == "fail":
@@ -654,16 +654,108 @@ class SourceGit(unittest.TestCase):
         self.assertEqual((self.pushes, self.reads), ([2], 2))
 
     def test_the_continuation_stops_when_its_time_budget_is_spent(self):
-        ticks = iter(range(0, 10_000, 100))
+        now = [0.0]
+        seen_push_timeouts = []
+        seen_read_timeouts = []
+        updates = self._updates(75)
+        real = self.source._git
+
+        def git(*args, **kwargs):
+            if args[0] == "check-ref-format":
+                return real(*args, **kwargs)
+            if args[0] != "push":
+                return subprocess.CompletedProcess([], 0, b"commit\n" if args[0] == "cat-file" else b"", b"")
+            seen_push_timeouts.append(kwargs.get("timeout"))
+            if len(seen_push_timeouts) > 1:
+                now[0] += 120.0
+            return subprocess.CompletedProcess([], 128, b"", b"error: RPC failed; HTTP 504")
+
+        def refs(repo, wanted, *, timeout=None):
+            seen_read_timeouts.append(timeout)
+            if len(seen_read_timeouts) == 1:
+                return dict.fromkeys(wanted)
+            now[0] += 50.0
+            raise ForgeError("Forgejo request failed: HTTP 504", status=504)
+
         with (
-            patch("tauceti_queue.forgejo_git.time.monotonic", side_effect=lambda: next(ticks)),
+            patch("tauceti_queue.forgejo_git.time.monotonic", side_effect=lambda: now[0]),
+            patch.object(self.source, "_git", side_effect=git),
+            patch.object(self.source, "_remote_refs", side_effect=refs),
             self.assertRaisesRegex(AmbiguousWrite, "refused or its outcome is uncertain"),
         ):
-            # The first cut starts the clock at 0; the checks before groups 2 to 7 read 100 to 600,
-            # and 600 is the end of the 600 s budget, so the seventh and eighth groups wait for the
-            # dispatch retry; a failed confirming read is not repeated past the budget either.
-            self._retention(self._updates(75), ["cut"] * 8, [None, "fail"])
-        self.assertEqual((self.pushes, self.reads), ([10] * 6, 2))
+            self.source.update_refs("team/Math", updates, continue_past_unknown=True)
+        # First cut sets deadline=600; 5 more pushes charge 120s each -> now=600; no 7th push or late read starts.
+        self.assertEqual(len(seen_push_timeouts), 6)
+        self.assertEqual(seen_push_timeouts[1:], [600.0, 480.0, 360.0, 240.0, 120.0])
+        self.assertEqual(seen_read_timeouts, [None])
+
+    def test_http_auth_refusals_stop_later_pushes_as_rejected(self):
+        url = b"https://git.example.org/team/Math.git"
+        cases = [
+            (b"fatal: Authentication failed for '" + url + b"'", "HTTP 401"),
+            (b"error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403", "HTTP 403"),
+            (b"fatal: unable to access '" + url + b"': The requested URL returned error: 403", "HTTP 403"),
+            (b"fatal: unable to access '" + url + b"': The requested URL returned error: 401", "HTTP 401"),
+        ]
+        for stderr, expected_label in cases:
+            updates = self._updates(25)
+            pushes = []
+            real = self.source._git
+
+            def git(*args, _stderr=stderr, _pushes=pushes, _real=real, **kwargs):
+                if args[0] == "check-ref-format":
+                    return _real(*args, **kwargs)
+                if args[0] != "push":
+                    return subprocess.CompletedProcess([], 0, b"commit\n" if args[0] == "cat-file" else b"", b"")
+                _pushes.append(args)
+                return subprocess.CompletedProcess([], 128, b"", _stderr)
+
+            with (
+                patch.object(self.source, "_git", side_effect=git),
+                patch.object(
+                    self.source, "_remote_refs", side_effect=lambda repo, wanted, **_kw: dict.fromkeys(wanted)
+                ),
+                self.assertRaisesRegex(AmbiguousWrite, rf"\({expected_label}\)$"),
+            ):
+                self.source.update_refs("team/Math", updates, continue_past_unknown=True)
+            self.assertEqual(len(pushes), 1, f"expected refusal {expected_label} to stop after 1 group")
+
+    def test_continuation_deadline_bounds_lock_push_and_reconciliation(self):
+        now = [0.0]
+        read_timeouts = []
+        push_timeouts = []
+        updates = self._updates(25)
+        real = self.source._git
+
+        def git(*args, **kwargs):
+            if args[0] == "check-ref-format":
+                return real(*args, **kwargs)
+            if args[0] != "push":
+                return subprocess.CompletedProcess([], 0, b"commit\n" if args[0] == "cat-file" else b"", b"")
+            push_timeouts.append(kwargs.get("timeout"))
+            if len(push_timeouts) == 1:
+                return subprocess.CompletedProcess([], 128, b"", b"error: RPC failed; HTTP 504")
+            now[0] += 550.0
+            return subprocess.CompletedProcess([], 128, b"", b"error: RPC failed; HTTP 504")
+
+        def refs(repo, wanted, *, timeout=None):
+            read_timeouts.append(timeout)
+            if len(read_timeouts) == 1:
+                return dict.fromkeys(wanted)
+            now[0] += 60.0
+            raise ForgeError("Forgejo request failed: HTTP 504", status=504)
+
+        with (
+            patch("tauceti_queue.forgejo_git.time.monotonic", side_effect=lambda: now[0]),
+            patch.object(self.source, "_git", side_effect=git),
+            patch.object(self.source, "_remote_refs", side_effect=refs),
+            self.assertRaises(AmbiguousWrite),
+        ):
+            self.source.update_refs("team/Math", updates, continue_past_unknown=True)
+        # Group 2 had 600s left, took 550s -> Group 3 gets bounded to 50s (and takes 550s -> now=1100 > 600).
+        # Reconciliation read does not start after the deadline.
+        self.assertEqual(push_timeouts, [None, 600.0, 50.0])
+        self.assertEqual(read_timeouts, [None])
 
     def test_a_failed_read_after_complete_retention_pushes_is_read_again(self):
         updates = self._updates(2)

@@ -52,10 +52,13 @@ RETAIN_OBSERVATIONS = 2
 # fixed labels reach the journal, never Git's own text, which can quote the repository URL.
 PUSH_CAUSES = (
     (re.compile(rb"HTTP (\d{3})"), None),
+    (re.compile(rb"The requested URL returned error: (\d{3})"), None),
+    (re.compile(rb"Authentication failed", re.I), "HTTP 401"),
     (re.compile(rb"timed? ?out", re.I), "timeout"),
     (re.compile(rb"early EOF|unexpected disconnect|the remote end hung up", re.I), "disconnect"),
     (re.compile(rb"Could not resolve host|Connection refused|Failed to connect", re.I), "connect failed"),
 )
+HTTP_REFUSALS = frozenset({"HTTP 401", "HTTP 403"})
 
 
 def push_cause(result):
@@ -134,7 +137,15 @@ class ForgejoGitSource:
         env["GIT_CONFIG_COUNT"] = str(len(urls) + 1)
         return env
 
-    def _git(self, *args, write=False, check=True, urls=()):
+    def _git(self, *args, write=False, check=True, urls=(), timeout=None):
+        effective_timeout = self.timeout if timeout is None else min(self.timeout, timeout)
+        if effective_timeout <= 0:
+            error = AmbiguousWrite if write else ForgeError
+            raise error(
+                "source Git transport failed; reconcile before retrying publication"
+                if write
+                else "source Git operation failed"
+            )
         process = None
 
         def stop():
@@ -160,7 +171,7 @@ class ForgejoGitSource:
                 stderr=subprocess.PIPE,
                 start_new_session=True,
             )
-            stdout, stderr = process.communicate(timeout=self.timeout)
+            stdout, stderr = process.communicate(timeout=effective_timeout)
             result = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
         except (OSError, subprocess.TimeoutExpired):
             stop()
@@ -227,7 +238,7 @@ class ForgejoGitSource:
         ref = self._ref(ref if ref.startswith("refs/") else "refs/" + ref)
         return self._remote_refs(repo, [ref])[ref]
 
-    def _remote_refs(self, repo, refs):
+    def _remote_refs(self, repo, refs, *, timeout=None):
         """Observe the remote tips of exact refs with one `git ls-remote`, `None` for an absent ref.
 
         On 11 Dec 2026 the Forgejo refs API took 22 to 59 s (typically about 35 s) to list
@@ -244,7 +255,7 @@ class ForgejoGitSource:
             raise ValueError("source ref lookup needs bounded distinct refs")
         heads = ["--heads"] if all(ref.startswith("refs/heads/") for ref in remote) else []
         self._bound(repo)
-        listing = self._git("ls-remote", *heads, self.repository.clone_url, *remote).stdout
+        listing = self._git("ls-remote", *heads, self.repository.clone_url, *remote, timeout=timeout).stdout
         found = dict.fromkeys(refs)
         for line in listing.splitlines():
             try:
@@ -329,25 +340,40 @@ class ForgejoGitSource:
         ref = self._ref(ref)
         return self._sha(self._git("rev-parse", "--verify", ref + "^{commit}").stdout.decode("ascii").strip())
 
-    def _push_group(self, group):
+    def _push_group(self, group, *, deadline=None):
         """Push one atomic group of absent-leased refs. Returns the outcome, "accepted", "rejected"
-        when the porcelain output reports a definitive refusal of the group, or "unknown" (a
-        transport error, an HTTP 5xx such as the proxy's 504, a timeout or an early disconnect),
-        and a short fixed label for a failure's cause (`push_cause`), None on acceptance."""
+        when the porcelain output or HTTP 401/403 diagnostics report a definitive refusal of the group,
+        or "unknown" (a transport error, an HTTP 5xx such as the proxy's 504, a timeout or an early
+        disconnect), and a short fixed label for a failure's cause (`push_cause`), None on acceptance."""
+        timeout = None
+        if deadline is not None:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                return "unknown", "timeout"
+            if not self._lock.acquire(timeout=timeout):
+                return "unknown", "timeout"
+        else:
+            self._lock.acquire()
         try:
-            with self._lock:
-                result = self._git(
-                    "push",
-                    "--atomic",
-                    "--porcelain",
-                    *(f"--force-with-lease={ref}:" for ref, _ in group),
-                    self.repository.clone_url,
-                    *(f"{sha}:{ref}" for ref, sha in group),
-                    write=True,
-                    check=False,
-                )
+            if deadline is not None:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    return "unknown", "timeout"
+            result = self._git(
+                "push",
+                "--atomic",
+                "--porcelain",
+                *(f"--force-with-lease={ref}:" for ref, _ in group),
+                self.repository.clone_url,
+                *(f"{sha}:{ref}" for ref, sha in group),
+                write=True,
+                check=False,
+                timeout=timeout,
+            )
         except AmbiguousWrite:
             return "unknown", "transport failure or timeout"
+        finally:
+            self._lock.release()
         if result.returncode == 0:
             return "accepted", None
         refs = {ref.encode("utf-8") for ref, _ in group}
@@ -360,7 +386,10 @@ class ForgejoGitSource:
                 and fields[2].startswith((b"[rejected]", b"[remote rejected]"))
             ):
                 return "rejected", "rejected"
-        return "unknown", push_cause(result)
+        cause = push_cause(result)
+        if cause in HTTP_REFUSALS:
+            return "rejected", cause
+        return "unknown", cause
 
     def update_refs(self, repo, updates, *, continue_past_unknown=False):
         """Create immutable retained refs in atomic groups of `RETAIN_PUSH_REFS`; an existing
@@ -393,41 +422,54 @@ class ForgejoGitSource:
                 pending.append((ref, sha))
         if not pending:
             return  # every ref already names its expected commit; nothing to push or re-read
-        failed, since = False, None
+        failed, deadline = False, None
         causes = []
 
-        def within_budget():
-            return since is None or time.monotonic() - since < RETAIN_CONTINUE_SECONDS
+        def remaining():
+            return None if deadline is None else deadline - time.monotonic()
 
         for start in range(0, len(pending), RETAIN_PUSH_REFS):
             # The source lock is held per push, not across the groups, so admission fetches and
             # other source reads are not held up for the whole retention. The refs are unique to
             # their request and leased as absent, so pushing past a group whose outcome is unknown
             # is what a retry would do; the final observation settles the full set either way.
-            if since is not None and not (continue_past_unknown and within_budget()):
-                break
-            outcome, cause = self._push_group(pending[start : start + RETAIN_PUSH_REFS])
+            if deadline is not None:
+                if not continue_past_unknown:
+                    break
+                rem = remaining()
+                if rem <= 0:
+                    break
+            outcome, cause = self._push_group(
+                pending[start : start + RETAIN_PUSH_REFS],
+                deadline=deadline if continue_past_unknown else None,
+            )
             if cause:
                 causes.append(cause)
             if outcome == "accepted":
                 continue
             failed = True
-            since = time.monotonic() if since is None else since
+            if deadline is None:
+                deadline = time.monotonic() + RETAIN_CONTINUE_SECONDS
             # A refusal is definitive, and a connection that never opened sent nothing, so later
             # groups would meet the same unreachable server.
             if outcome == "rejected" or cause == "connect failed":
                 break
         # A lost acknowledgement or another controller creating identical refs is settled
         # only by observing the exact complete target set.
-        for read in range(RETAIN_OBSERVATIONS if continue_past_unknown else 1):
-            if read and not within_budget():
-                break
+        for _read in range(RETAIN_OBSERVATIONS if continue_past_unknown else 1):
+            read_timeout = None
+            if continue_past_unknown and deadline is not None:
+                read_timeout = remaining()
+                if read_timeout <= 0:
+                    break
             try:
-                if self._remote_refs(repo, [ref for ref, _ in normalized]) == dict(normalized):
+                kwargs = {"timeout": read_timeout} if read_timeout is not None else {}
+                if self._remote_refs(repo, [ref for ref, _ in normalized], **kwargs) == dict(normalized):
                     return
                 break  # a complete listing that differs is an answer, not a failed read
             except (ForgeError, ValueError):
-                since = time.monotonic() if since is None else since
+                if deadline is None:
+                    deadline = time.monotonic() + RETAIN_CONTINUE_SECONDS
         if failed:
             causes = ", ".join(dict.fromkeys(causes))
             raise AmbiguousWrite(
