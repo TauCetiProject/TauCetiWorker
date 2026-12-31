@@ -11,6 +11,7 @@ import gzip
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -355,10 +356,24 @@ class Rules(Fixture):
         directory.mkdir(exist_ok=True)
         (directory / "rule-2.toml").write_text(text)
 
-    def due(self, landings=(), records=(), ledger=None):
+    def converter(self, lines, whole):
+        """What TauCetiRoadmap's `convert_fingerprints.py --write` does with `lines` where the text of
+        Alg.1.1 at R1 has the rule 1 fingerprint `whole`: it checks every digit given against the text's
+        and writes 12 of them. Returns the lines it refuses."""
+        refused, entries = [], []
+        for line in lines:
+            m = re.fullmatch(r"(\S+)\s+([0-9a-f]{12,64})\s+([0-9a-f]{40})", line)
+            if m and m[1] == "Alg.1.1" and whole.startswith(m[2]) and m[3] == R1:
+                entries.append(CONVERSION.replace(OLD, m[2][:12]).replace("o1/l1", "o2/l1"))
+            else:
+                refused.append(line)
+        self.convert("\n".join(entries))
+        return refused
+
+    def inputs(self, landings=(), records=(), ledger=None):
         self.write_assessments(records)
         rows, _ = aq.read_classifications(self.roadmap)
-        data = aq.Inputs(
+        return aq.Inputs(
             now=5000,
             assessments=aq.read_assessments(self.roadmap),
             classifications=rows,
@@ -367,7 +382,9 @@ class Rules(Fixture):
             revisions=dict(POSITIONS),
             base="main",
         )
-        unread = []
+
+    def due(self, landings=(), records=(), ledger=None):
+        data, unread = self.inputs(landings, records, ledger), []
         chosen, _ = aq.sections([parse_targets(self.GOAL)], self.roadmap)
         return [(e["key"], e["reason"]) for e in aq.entries(chosen, data, unread)], unread
 
@@ -411,14 +428,60 @@ class Rules(Fixture):
         confirms = assessment("a3", "Alg.1.1", "confirms", [("marker", "43")], revision=R4, fp_rule=2)
         self.assertEqual(self.due(landed, [both, rejects, confirms]), ([], []))
 
+    def test_a_conversion_checks_every_digit_a_record_gives(self):
+        whole = OLD + "1" * 52
+        evidence = {"declarations": [{"name": "Lib.thm", "in": "TauCeti"}], "coverage": "Lib.thm is the section."}
+
+        def credit(fp):
+            pair = cr.Pair.checked("Alg", "Alg.1.1", 1, fp)
+            data = cr.credit_record(
+                pair, repository="org/lib", revision=R2, evidence=evidence, author="writer", roadmap_sha=R1, now=1000
+            )
+            confirmed = cr.confirmation_record("a" * 40, "reader", now=1100)
+            return {"ledger": {pair: cr.Chain("b" * 40, (cr.Record("a" * 40, data), cr.Record("b" * 40, confirmed)))}}
+
+        def marker(fp):
+            return {"landings": [{**pull(7, "Alg.1.1", fp=fp, roadmap_sha=R1), "reviewer": "reader"}]}
+
+        def judged(fp):
+            confirms = assessment("a1", "Alg.1.1", "confirms", [("marker", "7")], fp=fp)
+            return {"landings": [pull(7, "Alg.1.1", rule=2, ctx="o2/l1")], "records": [confirms]}
+
+        def status(given):
+            section = next(s for s in aq.sections([parse_targets(self.GOAL)], self.roadmap)[0] if s.key == "Alg.1.1")
+            return aq.state_of(section, self.inputs(**given))[0].status
+
+        for record in (credit, marker, judged):
+            for fp in (OLD + "0" * 52, whole[:-1] + "0", OLD, whole[:13], whole):
+                with self.subTest(record=record.__name__, fp=fp):
+                    self.convert("")
+                    given, line = record(fp), f"Alg.1.1 {fp} {R1}"
+                    before = status(given)
+                    self.assertNotEqual(before, "done")
+                    self.assertEqual(self.due(**given)[1], [line])
+                    right = whole.startswith(fp)
+                    self.assertEqual(self.converter([line], whole), [] if right else [line])
+                    self.assertEqual(status(given), "done" if right else before)
+                    self.assertEqual(self.due(**given)[1], [] if right else [line])
+
+    def test_records_alike_in_the_shown_digits_alone_are_each_named(self):
+        fps = [OLD, OLD + "0" * 52, OLD + "1" * 52]
+        landed = [pull(n, "Alg.1.1", fp=fp, roadmap_sha=R1) for n, fp in enumerate((*fps, OLD), 7)]
+        self.assertEqual(self.due(landed)[1], [f"Alg.1.1 {fp} {R1}" for fp in fps])
+
+    def test_an_assessment_without_12_to_64_digits_of_a_fingerprint_is_refused(self):
+        for fp in ("b" * 11, OLD + "0" * 53, OLD + "x", f"{OLD} {R1}\n"):
+            with self.subTest(fp=fp), self.assertRaisesRegex(aq.AuditQueueError, "fingerprint"):
+                self.due(records=[assessment("a1", "Alg.1.1", "confirms", [("marker", "7")], fp=fp)])
+
     def test_credits_and_unreadable_chains_of_rule_1_are_named(self):
-        pair = cr.Pair("Alg", "Alg.1.1", 1, OTHER)
+        pair = cr.Pair("Alg", "Alg.1.1", 1, OTHER + "0" * 52)
         evidence = {"declarations": [{"name": "Lib.thm", "in": "TauCeti"}], "coverage": "Lib.thm is the section."}
         data = cr.credit_record(
             pair, repository="org/lib", revision=R2, evidence=evidence, author="writer", roadmap_sha=R1, now=1000
         )
         credit, broken = cr.Record("a" * 40, data), cr.Record("b" * 40, {"unreadable": "not JSON"})
-        landed, named = [pull(50, "Alg.1.1", rule=2)], [f"Alg.1.1 {OTHER} {R1}"]
+        landed, named = [pull(50, "Alg.1.1", rule=2)], [f"Alg.1.1 {pair.fp} {R1}"]
         for records in ((credit,), (credit, broken)):
             ledger = {pair: cr.Chain(records[-1].oid, records)}
             self.assertEqual(self.due(ledger=ledger), ([("Alg.1.1", "unconverted-record")], named))
