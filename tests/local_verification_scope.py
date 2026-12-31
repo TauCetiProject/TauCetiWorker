@@ -314,7 +314,6 @@ def main():
 
     for helper in ("0", "1"):
         with patch.dict(os.environ, TAUCETI_VERIFY_HELPER=helper, TAUCETI_SELF_TESTED="1"):
-            text = tc.agents.local_verification("ordinary")
             with patch.dict(os.environ, {"TAUCETI_ROUND_DEADLINE": "", "TAUCETI_SHELL_LIMIT_SECONDS": "1200"}):
                 text = tc.agents.local_verification("ordinary")
             wait_ms = "1200000"
