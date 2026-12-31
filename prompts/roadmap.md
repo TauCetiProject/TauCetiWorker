@@ -80,8 +80,10 @@ findings. Do not launch another agent CLI from the shell for this: it may have n
 
 > You are a second reader of a finished, uncommitted Lean 4 change to TauCeti, a library that
 > builds on Mathlib. You start from nothing but this text. The change compiles; do not judge
-> whether the mathematics is right. Read and search only: no edit, no build, no Lean. Read
-> `__RUBRICS__`, then each changed file once in full: <paths>. Under the rubrics `reuse`,
+> whether the mathematics is right. Read and search only: no edit, no build, no Lean.
+> Start with `git status --short` and `git diff HEAD`. In a file that already existed, judge only
+> the declarations the diff adds or changes; the rest is context. Read `__RUBRICS__`, then each
+> changed file once in full: <paths>. Under the rubrics `reuse`,
 > `generality`, `api-design`, `placement`, `proof-quality`, `documentation` and `naming`, and
 > no others, name what the project's reviewers would ask to change. Search (`grep`, little
 > context) only where a finding depends on it: a statement, or a substantial step inside a
@@ -95,7 +97,10 @@ findings. Do not launch another agent CLI from the shell for this: it may have n
 
 Fix every finding that is right, in one pass and everywhere in the change it applies; for one
 you do not follow, give the reason in one line of your final report. Do not start a second
-reader. If you cannot start such a subagent, or it fails or gives no usable answer, go on at
+reader.
+A wait that only times out is not a failure: wait again, up to about 12 minutes, and do not
+edit while the reader is still running.
+If you cannot start such a subagent, or it fails or gives no usable answer, go on at
 once and take its place: read your change once more from top to bottom against those seven
 rubrics, as someone who has seen only the diff.
 
