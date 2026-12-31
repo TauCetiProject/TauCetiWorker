@@ -50,9 +50,9 @@ repair of a bump PR. No fleet account gains write access.
   refuses main's lakefile copied without merging its history, which the attestation would reject.
 - The PR is read again right before the push, so a hold or close during the checks stops it. The
   push is `GitHubAdapter.fast_forward_leased`: descent and the live branch are checked again and
-  the push carries the expected old value, so only the exact head the worker started from advances.
-  One push per PR runs at a time. A replay of a push that already landed is answered 200 with
-  `already: true`.
+  the push carries the expected old value, so only the exact head the worker started from, or last
+  pushed in the same round, advances. One push per PR runs at a time. A replay of a push that
+  already landed is answered 200 with `already: true`.
 
 The bump PR still needs its build, `bump-guard` and AI review before the queue lands it. TauCeti
 runs PR code only under `pull_request_target`, so a push to a bump branch exposes no secrets.

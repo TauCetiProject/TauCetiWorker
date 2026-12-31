@@ -6,7 +6,8 @@ clone for the service's content clone. The fake adapter fetches and pushes with 
 history and tree check runs on real objects. Covered: a TauCeti/ repair is pushed as a fast-forward;
 merging main is accepted; workflow, pin, root and symlink changes, rewrites, other branches, other
 callers, other sources, held or human PRs and moved heads are refused with the right code; a replay
-is reported without a push; the temporary refs are removed; the HTTP route maps the outcomes.
+is reported without a push; the temporary refs are removed; the HTTP route maps the outcomes; and
+scripts/git-safe-push, run against that route, repeats a push of its own only as a check.
 """
 
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
@@ -28,6 +29,7 @@ sys.path.insert(0, str(REPO / "tests"))
 from tauceti_queue import bump_push, server  # noqa: E402
 from tauceti_queue.ports import FastForwardResult  # noqa: E402
 
+SAFE_PUSH = REPO / "scripts/git-safe-push"
 TAUCETI = "TauCetiProject/TauCeti"
 BRANCH = "bump-mathlib/" + "c" * 40
 GIT_ENV = {
@@ -319,9 +321,8 @@ class BumpPushTest(unittest.TestCase):
             with self.assertRaises(error, msg=str(changes)):
                 self.service.submit(login, self.body(tip, **changes))
 
-    def test_the_route(self):
-        tip = commit(self.work, {"TauCeti/A.lean": "b\n"}, "repair")
-        self.stage(tip)
+    def serve(self):
+        """The real HTTP server with this fixture's adapter; returns (controller, httpd)."""
         self.adapter.user_for_token = lambda token: {"ghp_fleet": ("tauceti-ai-for-science", 1)}.get(token)
         self.adapter.repository_admin = lambda login, repo=None: False
         config = server.ServerConfig(
@@ -338,6 +339,12 @@ class BumpPushTest(unittest.TestCase):
         server.serve_in_thread(httpd)
         self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)
+        return controller, httpd
+
+    def test_the_route(self):
+        tip = commit(self.work, {"TauCeti/A.lean": "b\n"}, "repair")
+        self.stage(tip)
+        controller, httpd = self.serve()
 
         def post(body, token="ghp_fleet"):
             connection = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=30)
@@ -363,6 +370,64 @@ class BumpPushTest(unittest.TestCase):
         plain = server.create_server(controller, server.ServerConfig(b"s", {1: TAUCETI}, self.adapter, port=0))
         self.assertIsNone(plain.bump_push)
         plain.server_close()
+
+    def wrapper(self):
+        """A bump round's git-safe-push, pushing this checkout's HEAD through the real route."""
+        _controller, httpd = self.serve()
+
+        def live_pull(path, tolerate=()):
+            # GitHub's PR head follows the branch; a deleted branch leaves the PR at its last head.
+            self.adapter.pull["head"]["sha"] = self.live() or self.adapter.pull["head"]["sha"]
+            return self.adapter.get_json(path, tolerate)
+
+        self.adapter.client.get_json = staticmethod(live_pull)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("TAUCETI_PUSH_", "TAUCETI_CLAIM_"))}
+        env |= GIT_ENV | {
+            "GH_TOKEN": "ghp_fleet",
+            "no_proxy": "127.0.0.1",
+            "TAUCETI_PUSH_REF": BRANCH,
+            "TAUCETI_PUSH_EXPECT": self.head,
+            "TAUCETI_PUSH_REMOTE": f"https://github.com/{TAUCETI}",
+            "TAUCETI_PUSH_SCOPE": "round-1",
+            "TAUCETI_PUSH_SERVICE": f"http://127.0.0.1:{httpd.server_address[1]}",
+            "TAUCETI_PUSH_STAGING": str(self.tmp / "fork.git"),
+            "TAUCETI_PUSH_STAGING_REPOSITORY": "tauceti-ai-for-science/TauCeti",
+            "TAUCETI_PUSH_PR": "7",
+            "TAUCETI_PUSH_REPOSITORY": TAUCETI,
+        }
+        return lambda: subprocess.run([str(SAFE_PUSH)], cwd=self.work, env=env, capture_output=True, text=True)
+
+    def live(self):
+        return self.adapter.ref_sha(TAUCETI, f"heads/{BRANCH}")
+
+    def test_the_wrapper_may_repeat_a_push_that_landed(self):
+        push = self.wrapper()
+        for number, text in enumerate(("b\n", "c\n"), 1):
+            tip = commit(self.work, {"TauCeti/A.lean": text}, "repair")
+            for attempt in ("push", "replay", "second replay"):
+                with self.subTest(number=number, attempt=attempt):
+                    result = push()
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.live(), tip)
+                    self.assertEqual(len(self.adapter.pushes), number, "a replay writes nothing")
+
+    def test_a_replay_through_the_wrapper_notices_a_moved_branch(self):
+        push = self.wrapper()
+        own = commit(self.work, {"TauCeti/A.lean": "b\n"}, "repair")
+        self.assertEqual(push().returncode, 0)
+        git(self.work, "checkout", "-q", "-b", "other")
+        foreign = commit(self.work, {"TauCeti/A.lean": "theirs\n"}, "someone else")
+        git(self.work, "checkout", "-q", "bump")
+        origin = str(self.adapter.origin)
+        for name, source in (("foreign", foreign), ("reset to the starting head", self.head), ("deleted", "")):
+            with self.subTest(name):
+                git(self.work, "push", "-q", "-f", origin, f"{own}:refs/heads/{BRANCH}")
+                self.assertEqual(push().returncode, 0)
+                git(self.work, "push", "-q", "-f", origin, f"{source}:refs/heads/{BRANCH}")
+                result = push()
+                self.assertEqual(result.returncode, 78, result.stderr)
+                self.assertEqual(self.live(), source or None)
+                self.assertEqual(len(self.adapter.pushes), 1)
 
 
 if __name__ == "__main__":
