@@ -225,7 +225,7 @@ class ListingRoadmap(Roadmap):
     def publish(self, clone, branch, title, body, login):
         url = super().publish(clone, branch, title, body, login)
         commit = git("rev-parse", "HEAD", cwd=clone)
-        self.open_areas[branch.rpartition("/")[2]] = pull(len(self.published), login, time.time(), commit)
+        self.open_areas[branch.rpartition("/")[2]] = [pull(len(self.published), login, time.time(), commit)]
         return url
 
 
@@ -572,7 +572,7 @@ class Round(unittest.TestCase):
             self.run_round(["GOOD"])
         self.assertIn("Alg.1.1 (another worker is auditing Alg)", " ".join(str(c.args[0]) for c in log.call_args_list))
         Claim.busy = set()
-        self.roadmap.open_areas = {"Alg": pull(7)}
+        self.roadmap.open_areas = {"Alg": [pull(7)]}
         Claim.busy = set()
         with self.assertRaisesRegex(NoProgress, "nothing to audit among 2"):
             self.run_round([])
@@ -684,11 +684,11 @@ class Round(unittest.TestCase):
     def test_audits_of_this_accounts_other_workers_count_while_their_pull_requests_are_open(self):
         os.environ["TAUCETI_AUDITS_PER_DAY"] = "1"
         now = time.time()
-        self.roadmap.open_areas = {"Num": pull(9, "Auditor", now - 60)}
+        self.roadmap.open_areas = {"Num": [pull(9, "Auditor", now - 60)]}
         with self.assertRaisesRegex(NoProgress, "no audits left today"):
             self.run_round([])
         for other in (pull(9, "someone", now), pull(9, "auditor", now - 2 * aq.DAY_S)):
-            self.assertEqual(ar.spent_elsewhere({"Num": other}, self.tmp, "auditor", now), 0)
+            self.assertEqual(ar.spent_elsewhere({"Num": [other]}, self.tmp, "auditor", now), 0)
 
     def test_an_open_audit_on_a_branch_named_like_a_local_one_counts_unless_it_is_that_one(self):
         self.roadmap = ListingRoadmap(str(self.remote))
@@ -697,7 +697,7 @@ class Round(unittest.TestCase):
         self.assertEqual(ar.local_branches(clone), ["assess/1234567/Alg"])
         self.assertEqual(ar.spent_elsewhere(self.roadmap.open_areas, clone, "auditor", now), 0)
         # Another worker's audit of the area at the same revision, opened once this one had merged.
-        self.assertEqual(ar.spent_elsewhere({"Alg": pull(2, "auditor", now)}, clone, "auditor", now), 1)
+        self.assertEqual(ar.spent_elsewhere({"Alg": [pull(2, "auditor", now)]}, clone, "auditor", now), 1)
 
     def second_area(self):
         """Add the roadmap Num, whose section Num.1.1 has a landed marker, to the goal."""
@@ -993,6 +993,124 @@ class Round(unittest.TestCase):
         self.assertEqual(self.titles(), ["Assess Num.1.1 at 1234567", "Assess Alg.1.2 at 1234567"])
         self.assertEqual(judged, ["Alg.1.2", "Num.1.1"])
 
+    def test_a_round_that_cannot_resume_an_assessment_does_not_build_on_its_branch(self):
+        self.second_area()
+        self.roadmap = ListingRoadmap(str(self.remote))
+        self.roadmap.fail = "push failed"
+        with self.assertRaises(Die):
+            self.run_round(["GOOD"])
+        self.roadmap.fail = ""
+        held, unrenewed = ar._held, []
+
+        def held_from_then_on(claim):
+            if not unrenewed and isinstance(claim, ar._Reservation):
+                unrenewed.append(claim)
+                return False
+            return held(claim)
+
+        with patch.object(ar, "_held", held_from_then_on):
+            self.run_round(["GOOD"])
+        self.assertEqual(self.titles(), ["Assess Num.1.1 at 1234567"])
+        clone = ar.clone_dir(self.worker.cfg)
+        self.assertEqual(git("log", "--format=%s", "origin/main..HEAD", cwd=clone), "Assess Num.1.1 at 1234567")
+        self.run_round([])
+        self.assertEqual(self.titles(), ["Assess Num.1.1 at 1234567", "Assess Alg.1.2 at 1234567"])
+        self.assertEqual(git("log", "--format=%s", "origin/main..HEAD", cwd=clone), "Assess Alg.1.2 at 1234567")
+
+    def test_an_area_with_an_unpublished_assessment_does_not_starve_the_queue(self):
+        # Ten due sections of Alg come before Num.1.1; the candidate limit is ten.
+        self.second_area()
+        for n in range(1, 9):
+            body = marker_body(f"Alg.2.{n}")
+            self.source.merged_rows.append({"number": 30 + n, "state": "MERGED", "baseRefName": "main", "body": body})
+        self.roadmap.fail = "push failed"
+        with self.assertRaises(Die):
+            self.run_round(["GOOD"])
+        self.roadmap.fail, Claim.lapse = "", "audit-area/Alg"
+        with patch.object(ar, "log") as log:
+            rc, _ = self.run_round(["GOOD"])
+        self.assertEqual((rc, self.titles()), (0, ["Assess Num.1.1 at 1234567"]))
+        lines = [str(c.args[0]) for c in log.call_args_list]
+        self.assertIn("audit: the unpublished assessment of Alg waits: its lease or its audit slot lapsed", lines)
+        self.assertTrue(any(line.startswith("audit: 11 section(s) due, 1 auditable now") for line in lines), lines)
+        (skips,) = [line for line in lines if line.startswith("audit: skipped")]
+        self.assertTrue(skips.startswith("audit: skipped 10: Alg."), skips)
+        self.assertIn("(this worker's last audit of Alg is not published yet)", skips)
+        # The reservation refuses the area too.
+        cfg = self.worker.cfg
+        self.assertEqual(
+            ar._reserve(cfg, self.roadmap, ar.clone_dir(cfg), "auditor", ["Alg"]),
+            (None, ["this worker's last audit of Alg is not published yet"]),
+        )
+
+    def land_another(self, answers=("GOOD",)):
+        """Another worker audits an entry, and its pull request merges."""
+        me, self.worker = self.worker, self.another_worker()
+        try:
+            self.run_round(list(answers))
+            git("push", "-q", str(self.remote), "HEAD:main", cwd=ar.clone_dir(self.worker.cfg))
+        finally:
+            self.worker, self.roadmap.open_areas = me, {}
+
+    def test_a_section_assessed_while_the_queue_was_built_is_not_audited_again(self):
+        self.roadmap = ListingRoadmap(str(self.remote))
+        read, landed = self.source.open_prs, []
+
+        def open_prs():
+            if not landed:
+                landed.append(True)
+                self.land_another()
+            return read()
+
+        with patch.object(self.source, "open_prs", open_prs):
+            with self.assertRaisesRegex(NoProgress, "nothing to audit"):
+                self.run_round([])
+        self.assertEqual(len(self.titles()), 1)
+
+    def test_an_assessment_is_not_published_once_another_of_its_area_landed(self):
+        self.roadmap = ListingRoadmap(str(self.remote))
+        work = self.tmp / "landing"
+
+        def model(cwd, prompt, profile, logdir, **_):
+            Path(re.search(r"to the file `([^`]+)`", prompt).group(1)).write_text("GOOD")
+            git("clone", "-q", str(self.remote), str(work))
+            with open(work / "TauCetiRoadmap" / "Alg" / "ASSESSMENTS.md", "a") as records:
+                records.write("\nanother\n")
+            git("add", "-A", cwd=work)
+            git("commit", "-q", "-m", "another", cwd=work)
+            git("push", "-q", "origin", "main", cwd=work)
+            return 0
+
+        with patch.object(agents, "run_agent_host", model):
+            with self.assertRaisesRegex(NoProgress, "another assessment of Alg landed since"):
+                ar.do_audit(self.worker, None, None, SimpleNamespace(work_model="claude"), False, roadmap=self.roadmap)
+        self.assertEqual(self.titles(), [])
+        self.assertEqual(ar.local_branches(ar.clone_dir(self.worker.cfg)), [])
+        self.assertEqual(list(ar._pending_dir(self.worker.cfg).glob("*")), [])
+
+    def test_another_accounts_pull_request_does_not_hide_an_audit_under_way(self):
+        os.environ["TAUCETI_AUDITS_PER_DAY"] = "1"
+        self.second_area()
+        self.roadmap = ListingRoadmap(str(self.remote))
+        run = SimpleNamespace(work_model="claude")
+
+        def model(cwd, prompt, profile, logdir, **_):
+            Path(re.search(r"to the file `([^`]+)`", prompt).group(1)).write_text("GOOD")
+            self.roadmap.open_areas["Alg"] = [pull(77, "someone", time.time())]
+            with self.assertRaisesRegex(NoProgress, "no audits left today .*under way: Alg"):
+                ar.do_audit(self.another_worker(), None, None, run, False, roadmap=self.roadmap)
+            del self.roadmap.open_areas["Alg"]
+            return 0
+
+        with patch.object(agents, "run_agent_host", model):
+            ar.do_audit(self.worker, None, None, run, False, roadmap=self.roadmap)
+        self.assertEqual(self.titles(), ["Assess Alg.1.2 at 1234567"])
+
+    def test_every_open_pull_request_of_an_area_is_counted(self):
+        now = time.time()
+        rows = {"Alg": [pull(5, "someone", now), pull(9, "auditor", now)]}
+        self.assertEqual(ar.spent_elsewhere(rows, self.tmp, "auditor", now), 1)
+
     def test_a_slot_renewed_while_the_slots_are_listed_counts(self):
         """claim.sh reads the leases after it has listed them, so the term it read may be over by the end
         though the holder renewed the lease in time."""
@@ -1148,7 +1266,7 @@ class Round(unittest.TestCase):
         self.assertEqual(chosen(), "Alg.1.2")
         clone, (made,) = ar.clone_dir(self.worker.cfg), self.roadmap.published
         # Its pull request is open: the whole roadmap waits.
-        self.roadmap.open_areas = {"Alg": pull(1)}
+        self.roadmap.open_areas = {"Alg": [pull(1)]}
         with self.assertRaisesRegex(NoProgress, "nothing to audit"):
             self.run_round([])
 
@@ -1799,7 +1917,7 @@ class Choosing(unittest.TestCase):
         self.assertIsNone(ar.skip_reason(self.entry(("credit", "d" * 40)), ctx, now))
         self.assertIn("not in the claims clone", ar.skip_reason(self.entry(("credit", "f" * 40)), ctx, now))
         self.assertEqual(
-            ar.skip_reason(self.entry(("marker", "1")), self.ctx(open_areas={"Alg": pull(7)}), now),
+            ar.skip_reason(self.entry(("marker", "1")), self.ctx(open_areas={"Alg": [pull(7)]}), now),
             "an assessment pull request for Alg is open (#7)",
         )
         # A malformed chain with readable evidence is audited on that evidence, without its chains.
@@ -2086,7 +2204,9 @@ class Publication(unittest.TestCase):
             {"number": 5, "headRefName": "assess/Num"},
         ]
         with patch.object(roadmap, "_gh", self.gh(rows)):
-            self.assertEqual(roadmap.open_assessments(), {"Alg": pull(3, created=1797724800)})
+            self.assertEqual(
+                roadmap.open_assessments(), {"Alg": [pull(3, created=1797724800), pull(9, "", commit=None)]}
+            )
         self.assertEqual(
             self.calls,
             [
