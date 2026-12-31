@@ -781,17 +781,48 @@ def explanation(entry: dict, limits: Limits) -> str:
     )
 
 
+class _TurnLockError(Exception):
+    """The compiler lock cannot be opened or is not supported."""
+
+
+def history_times(times: dict[str, float]) -> dict[str, float]:
+    """Leave serialized huge files out of the history on a host at the memory floor: Lake's time for
+    them includes waiting for a turn, and the wrapper writes nothing during that wait."""
+    from tauceti_queue import repair_sandbox
+
+    try:
+        gate = repair_sandbox.pressure_gate()
+    except repair_sandbox.SandboxUnavailable:
+        return times
+    huge = set()
+    for module in times:
+        try:
+            if f"/{path_of(module)}".endswith(gate.HUGE_FILES):
+                huge.add(module)
+        except ValueError:
+            continue
+    if not huge:
+        return times
+    try:
+        floor = gate.memory_limit(gate.memory()[0]) <= gate.MEMORY_FLOOR_PERCENT
+    except (OSError, ValueError):
+        floor = True
+    if not floor:
+        return times
+    return {module: seconds for module, seconds in times.items() if module not in huge}
+
+
 def take_turn(worktree: Path, env: dict, timeout: float, cancel=None) -> int | None:
     """The turn of the compiler wrapper's huge files (``huge_turn`` in ``scripts/tauceti-lean``), taken
     here so that waiting for it is not part of a measured time: a descriptor that holds the lock until it
-    is closed. None when it does not come within ``timeout``, ``cancel`` is set or it cannot be taken."""
+    is closed. None when it does not come within ``timeout``, ``cancel`` is set; raises a lock error when it cannot be taken."""
     from tauceti_queue import repair_sandbox
 
     try:
         lean = repair_sandbox.pressure_gate().unwrapped(repair_sandbox.toolchain_lean(worktree, env))
         descriptor = os.open(lean, os.O_RDONLY | os.O_CLOEXEC)
-    except (OSError, ValueError, KeyError):
-        return None
+    except (OSError, ValueError, KeyError) as error:
+        raise _TurnLockError(str(error)) from error
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline and not (cancel is not None and cancel.is_set()):
         try:
@@ -799,8 +830,9 @@ def take_turn(worktree: Path, env: dict, timeout: float, cancel=None) -> int | N
             return descriptor
         except BlockingIOError:
             time.sleep(0.5)
-        except OSError:
-            break
+        except OSError as error:
+            os.close(descriptor)
+            raise _TurnLockError(str(error)) from error
     os.close(descriptor)
     return None
 
@@ -825,7 +857,20 @@ def time_alone(
         return None
     if not f"/{path_of(module)}".endswith(gate.HUGE_FILES):
         return _time_run(worktree, env, lake, module, timeout, log, cancel)
-    turn = take_turn(worktree, env, timeout, cancel)
+    try:
+        floor = gate.memory_limit(gate.memory()[0]) <= gate.MEMORY_FLOOR_PERCENT
+    except (OSError, ValueError):
+        floor = False  # the compiler wrapper also compiles without a turn when memory cannot be read
+    if not floor:
+        if cancel is not None and cancel.is_set():
+            return None
+        return _time_run(worktree, env, lake, module, timeout, log, cancel)
+    try:
+        turn = take_turn(worktree, env, timeout, cancel)
+    except _TurnLockError:
+        if cancel is not None and cancel.is_set():
+            return None
+        return _time_run(worktree, env, lake, module, timeout, log, cancel)
     if turn is None:
         return None
     try:
@@ -990,7 +1035,7 @@ class Tracker:
                 self.measurements.append(measured)
                 build.update(factor=round(measured.factor, 3), references=measured.references)
             if recording:
-                build["recorded"] = self.history.record(times, tree)
+                build["recorded"] = self.history.record(history_times(times), tree)
             self.record["builds"].append(build)
         except FAILURES as error:
             self.record["error"] = f"{type(error).__name__}: {error}"
@@ -1139,7 +1184,7 @@ def backfill(clone: Path, roots: list[Path], *, out=sys.stdout) -> int:
             times = parse_times(text)
             if len(times) < HISTORY_MIN_BUILT or not re.search(r"^Build completed successfully", text, re.MULTILINE):
                 continue  # small, or not green: only green prepare-sized builds feed the history
-            count = history.record(times, tree_of(clone, tip.strip(), imports), now=log.stat().st_mtime)
+            count = history.record(history_times(times), tree_of(clone, tip.strip(), imports), now=log.stat().st_mtime)
         except FAILURES as error:
             print(f"{log}: skipped ({type(error).__name__}: {error})", file=out)
             continue

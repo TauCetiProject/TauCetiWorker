@@ -488,6 +488,32 @@ class LeanPressure(unittest.TestCase):
             finally:
                 os.close(holder)
 
+    def test_a_change_of_turn_restarts_the_wait(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(gate, "memory", return_value=self.FLOOR_HOST):
+            lean = Path(directory) / "lean"
+            lean.write_bytes(b"compiler")
+            holder = os.open(lean, os.O_RDONLY)
+            try:
+                gate.fcntl.flock(holder, gate.fcntl.LOCK_EX)
+                clock = [0.0]
+
+                def sleep(seconds):
+                    clock[0] += gate.HUGE_WAIT_SECONDS * 0.6
+
+                holders = iter(["10", "20", "30", "30", "30", "30", "30"])
+                with (
+                    patch.object(gate.time, "monotonic", side_effect=lambda: clock[0]),
+                    patch.object(gate.time, "sleep", side_effect=sleep) as sleep_mock,
+                    patch.object(gate, "huge_turn_holder", side_effect=lambda descriptor: next(holders)),
+                ):
+                    self.assertIsNone(gate.huge_turn(lean, [self.HUGE]))
+                self.assertEqual(sleep_mock.call_count, 4)
+                self.assertEqual(
+                    gate.huge_turn_holder(holder), str(os.getpid()) if os.path.exists("/proc/locks") else None
+                )
+            finally:
+                os.close(holder)
+
     def test_missing_telemetry_does_not_start_lean(self):
         with (
             patch.object(gate, "real_lean", return_value=Path("/real/lean")),

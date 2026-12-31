@@ -333,6 +333,23 @@ def take_slot():
         time.sleep(random.uniform(0.2, 1.0))
 
 
+def huge_turn_holder(descriptor):
+    """The current Linux flock holder of this file, or None when it cannot be determined."""
+    try:
+        info = os.fstat(descriptor)
+        wanted = (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
+        with open("/proc/locks", encoding="ascii", errors="replace") as locks:
+            for line in locks:
+                fields = line.split()
+                if len(fields) >= 6 and fields[1] == "FLOCK":
+                    major, minor, inode = fields[5].split(":")
+                    if (int(major, 16), int(minor, 16), int(inode)) == wanted:
+                        return fields[4]
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
 def huge_turn(lean, args):
     """On a host at the memory floor, let the files of HUGE_FILES compile one after another.
 
@@ -354,12 +371,25 @@ def huge_turn(lean, args):
     except (OSError, ValueError):
         return None
     deadline = time.monotonic() + HUGE_WAIT_SECONDS
+    holder = None
+    retry = False
     while True:
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            if time.monotonic() < deadline:
+            current = huge_turn_holder(descriptor)
+            now = time.monotonic()
+            if current is not None:
+                # While different compilers keep taking the turn, the holder is making progress.
+                if holder is not None and current != holder:
+                    deadline = now + HUGE_WAIT_SECONDS
+                holder = current
+            if now < deadline:
                 pause(random.uniform(1, 5), "ram")
+                continue
+            if not retry:
+                # Try once more before starting without the turn.
+                retry = True
                 continue
         except OSError:
             pass

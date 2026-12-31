@@ -847,6 +847,19 @@ gate.huge_turn(Path(sys.argv[2]), [sys.argv[4]])
         sandbox = patch.object(repair_sandbox, "sandboxed_lake", self.sandboxed_lake)
         sandbox.start()
         self.addCleanup(sandbox.stop)
+        original_gate = repair_sandbox.pressure_gate
+        test = self
+        self.floor_host = True
+
+        def pressure_gate():
+            gate = original_gate()
+            size = 16 if test.floor_host else 64
+            gate.memory = lambda: (size * 1024**3, size * 1024**3)
+            return gate
+
+        gate_patch = patch.object(repair_sandbox, "pressure_gate", pressure_gate)
+        gate_patch.start()
+        self.addCleanup(gate_patch.stop)
 
     def sandboxed_lake(self, argv, worktree, env, *, extra_env=None):
         self.extra.append(extra_env)
@@ -884,8 +897,53 @@ gate.huge_turn(Path(sys.argv[2]), [sys.argv[4]])
         finally:
             os.close(holder)
         self.lean.unlink()
-        self.assertIsNone(self.time_alone(self.HUGE, 60), "no compiler to lock")
-        self.assertEqual(self.extra, [], "nothing was started")
+        self.assertIsNotNone(
+            self.time_alone(self.HUGE, 60), "a compiler that cannot be locked is measured without a turn"
+        )
+        self.assertEqual(self.extra, [None])
+
+    def test_a_host_above_the_floor_measures_without_a_turn(self):
+        holder = self.hold()
+        try:
+            self.floor_host = False
+            with patch.object(mt, "take_turn", side_effect=AssertionError("took a turn above the floor")):
+                self.assertIsNotNone(self.time_alone(self.HUGE, 60))
+            self.assertEqual(self.extra, [None])
+        finally:
+            os.close(holder)
+
+    def test_a_lock_error_measures_without_a_turn(self):
+        with patch.object(mt.fcntl, "flock", side_effect=OSError("locks are not supported here")):
+            self.assertIsNotNone(self.time_alone(self.HUGE, 60))
+            cancelled = threading.Event()
+            cancelled.set()
+            self.assertIsNone(self.time_alone(self.HUGE, 60, cancelled))
+        self.assertEqual(self.extra, [None])
+
+    def test_floor_builds_do_not_record_serialized_modules(self):
+        path = mt.path_of(self.HUGE)
+        revision = commit(self.repo, "add huge file", {path: "theorem huge : True := trivial" + chr(10)})
+        times = {f"TauCeti.Old{i}": 20.0 for i in range(30)}
+        times[self.HUGE] = 300.0
+        tree = self.tree(revision)
+        keys = [(module, tree.key(module)) for module in (self.HUGE, "TauCeti.Old1")]
+        with patch.object(mt, "HISTORY_MIN_BUILT", 10):
+            tracker = mt.Tracker(self.repo, self.base, None, judging=False)
+            self.observe(tracker, times, revision)
+            self.assertEqual(tracker.record["builds"][-1]["recorded"], 30)
+            root = self.tmp / "repair"
+            logs = root / "tasks" / "7" / "logs"
+            logs.mkdir(parents=True)
+            (logs / "stream-build.log").write_text(log_of(times, done=True))
+            sh(self.repo, "update-ref", "refs/tauceti-queue/task/7/input", revision)
+            self.assertEqual(mt.backfill(self.repo, [root], out=io.StringIO()), 1)
+            found = self.history.baselines(keys)
+            self.assertNotIn(keys[0], found)
+            self.assertEqual(found[keys[1]], (20.0, 2))
+            self.floor_host = False
+            self.assertEqual(mt.history_times(times), times)
+            self.observe(tracker, times, revision)
+            self.assertEqual(self.history.baselines(keys)[keys[0]], (300.0, 1))
 
     def test_other_modules_are_measured_without_a_turn(self):
         holder = self.hold()
