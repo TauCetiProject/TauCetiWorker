@@ -466,6 +466,8 @@ class Candidate:
     )  # current claimed-PR baseline; never persisted
     # A roadmap round's finding that its item is already in the library (credit_findings.Finding).
     credit_finding: object | None = field(default=None, repr=False, compare=False)
+    # The checkout's HEAD once this round had prepared it, before its agent started.
+    round_base: str | None = field(default=None, repr=False, compare=False)
     target_assignment: tuple[Path, str] | None = field(default=None, repr=False, compare=False)
 
 

@@ -398,7 +398,7 @@ def _checkout_head_branch(co, p: PRInfo, head: str, branch: str) -> subprocess.C
         result = subprocess.run(step, cwd=co, capture_output=True, text=True, timeout=600)
         if result.returncode:
             return result
-    log(f"  #{p.number}: GitHub has no refs/pull/{p.number}/head; checked out its head branch instead")
+    log(f"  #{p.number}: refs/pull/{p.number}/head is missing or behind; checked out the head branch instead")
     return result
 
 
@@ -1328,7 +1328,7 @@ MAX_UNAVAILABLE_SOURCES = 3
 
 
 def _checkout_head(cfg: Config) -> str | None:
-    """The checkout's HEAD before a round, or None when there is nothing to compare against."""
+    """The checkout's current HEAD, or None when it cannot be read."""
     try:
         p = subprocess.run(
             ["git", "-C", str(cfg.checkout), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30
@@ -1365,26 +1365,71 @@ def log_round_file_changes(cfg: Config, pre_head: str | None) -> None:
     already knows exactly, so ask it.
 
     Both halves matter. A round that finished normally has committed and pushed, so its work is in
-    `pre..HEAD` and the tree is clean; a round that died mid-edit left the tree dirty and committed
+    commits and the tree is clean; a round that died mid-edit left the tree dirty and committed
     nothing. Reporting only one of the two would miss whichever case actually occurred.
+
+    `pre_head` is HEAD once the round had prepared its checkout, or None when it never did, and then
+    nothing is said about commits. When the round merged a newer main or rebased onto one, HEAD is
+    compared with git's own merge of `pre_head` and that main, so main's files are not listed. When that
+    merge has conflicts its tree cannot be compared line by line: a file one side deleted is in it
+    without markers, and one displaced by a directory or moved along with a renamed one is under a
+    path of git's own. The files are then listed without line counts, every conflicted one included,
+    however the round resolved it, and only under paths that `pre_head`, main or HEAD has.
 
     Best effort throughout: this is a log line. Any git failure is silently nothing rather than an
     error on a round that may well have succeeded."""
 
-    def git(*args) -> str:
+    def git(*args, ok=(0,)) -> str:
         try:
-            p = subprocess.run(["git", "-C", str(cfg.checkout), *args], capture_output=True, text=True, timeout=60)
+            p = subprocess.run(
+                ["git", "-C", str(cfg.checkout), *args],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=60,
+            )
         except (OSError, subprocess.SubprocessError):
             return ""
-        return p.stdout if p.returncode == 0 else ""
+        return p.stdout if p.returncode in ok else ""
 
-    committed = git("diff", "--stat", f"{pre_head}..HEAD") if pre_head else ""
+    def names(*args) -> set[str]:
+        return set(git(*args).split("\0")) - {""}
+
+    trunk = "refs/remotes/origin/" + os.environ.get("TAUCETI_BASE_BRANCH", "main")
+    base, unmerged, conflicts = pre_head, [], []
+    main = git("merge-base", "HEAD", trunk).strip() if pre_head else ""
+    if main and main == git("rev-parse", "HEAD").strip():
+        base = None  # HEAD is a commit of main: nothing of the round's is on it
+    elif main and git("merge-base", pre_head, main).strip() != main:
+        # Exit 1 is a merge with conflicts. After the merged tree come the unmerged paths, an empty
+        # field, and for each message its number of paths, the paths, its type and its text.
+        merged = git("merge-tree", "--write-tree", "--name-only", "-z", pre_head, main, ok=(0, 1))
+        base, *fields = merged.split("\0")
+        while fields and fields[0]:
+            unmerged.append(fields.pop(0))
+        fields = fields[1:]
+        while fields and fields[0].isdecimal():
+            end = int(fields[0]) + 1
+            conflicts += [(kind, fields[1:end]) for kind in fields[end : end + 1] if kind.startswith("CONFLICT")]
+            fields = fields[end + 2 :]
+    if unmerged or conflicts:
+        real = set().union(*(names("ls-tree", "-r", "-z", "--name-only", rev) for rev in (pre_head, main, "HEAD")))
+        marked = set(unmerged)
+        for kind, paths in conflicts:
+            if real.isdisjoint(set(paths) & set(unmerged)):
+                # Its unmerged path, if any, is git's own: the message also names the files it stands for.
+                marked.update(paths)
+                if "split" in kind and paths:  # it names only the directory whose new files have no clear place
+                    marked |= names("ls-tree", "-r", "-z", "--name-only", base, paths[0] + "/")
+        changed = names("diff", "--name-only", "--no-renames", "-z", base, "HEAD")
+        lines = [path + " | conflict" * (path in marked) for path in sorted((changed | marked) & real)]
+        count = len(lines)
+    else:
+        lines = [ln for ln in git("diff", "--stat", base, "HEAD").splitlines() if ln.strip()] if base else []
+        count = len(lines) - 1  # the last line is git's summary
     dirty = [ln for ln in git("status", "--porcelain").splitlines() if ln.strip()]
-    if not committed.strip() and not dirty:
-        return
-    if committed.strip():
-        lines = [ln for ln in committed.splitlines() if ln.strip()]
-        log(f"  files committed this round ({len(lines) - 1} changed):")
+    if lines:
+        log(f"  files committed this round ({count} changed):")
         for ln in lines[:_MAX_CHANGED_FILES]:
             log(f"    {ln.strip()}")
         if len(lines) > _MAX_CHANGED_FILES:
@@ -2275,7 +2320,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         pre["require_push"] = getattr(c, "final_resolution", False) or any(
             p.number == c.pr and getattr(p, "automatic_bump", False) for p in sv.open_prs
         )
-    pre_head = _checkout_head(w.cfg) if (stage in FILE_CHANGE_STAGES and not bubble) else None
+    c.round_base = None  # the stage sets it once its checkout is ready
     # Receipts this round's agent left are at least this new (see self_tested_label).
     round_started = time.time()
     # Fresh candidate/claim reads can exhaust a bucket after the initial dispatch preflight.
@@ -2319,7 +2364,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
                 p.number == c.pr and getattr(p, "automatic_bump", False) for p in sv.open_prs
             )
     if stage in FILE_CHANGE_STAGES and not bubble:
-        log_round_file_changes(w.cfg, pre_head)
+        log_round_file_changes(w.cfg, c.round_base)
     # A model round that exits 0 but leaves no mark on GitHub did no real work. Usually benign: another
     # worker pushed the branch first and safe-push declined rather than clobber, or the agent chose not
     # to act. Surface it as no-progress (so the loop backs off) but say so plainly and point at the log.
@@ -3246,11 +3291,22 @@ def _do_fixlike(
         if (
             label in {"fix", "rebase", "fix-ci"} or label == "bump" and getattr(c, "bump_integration_failure", False)
         ) and (rev.returncode or checked != head):
-            log(f"  {label} #{pr}: checkout no longer matches the selected head — selecting other work")
-            return decline_repair()
+            from .worker_sources import current
+
+            # GitHub can leave refs/pull/<pr>/head at an earlier push for hours. Declining would then
+            # repeat every round, so ask the head branch itself before giving the repair up.
+            behind = current() is None and not rev.returncode
+            if not behind or _checkout_head_branch(co, p, head, unique[1] if unique else p.head_ref).returncode:
+                log(
+                    f"  {label} #{pr}: checkout {checked[:12]} no longer matches the selected head {head[:12]} "
+                    "— selecting other work"
+                )
+                return decline_repair()
+            checked = head
         if foreign:
             os.environ["TAUCETI_VERIFY_BASE"] = foreign
         os.environ["TAUCETI_PUSH_EXPECT"] = checked  # CAS against what we actually checked out
+        c.round_base = checked
         log(f"  {label} #{pr}: checked out @ {checked[:12]}")
         from .live_use import rev as _rev
 
@@ -5411,6 +5467,7 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
         raise Die(f"fetch {REVIEW} failed")
     bundle = stage_rubrics(refs / "review", refs / "rubrics")
     os.environ["TAUCETI_REQUIRE_TARGET_MARKER"] = "1"
+    os.environ["TAUCETI_ROADMAP_CHECKOUT"] = str(refs / "roadmap")
     roadmap_dir_name = os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap")
     roadmap_sha = roadmap_head(refs / "roadmap")
     core = core_rule(only, refs / "roadmap" / roadmap_dir_name)
@@ -5540,6 +5597,7 @@ other contributors' claims, or the hard rules of the repo.
         return rc
     if not prepare_checkout(w.cfg, work="roadmap", roadmap=only or None):
         raise Die("checkout failed")
+    c.round_base = _checkout_head(w.cfg)
     prompt = fill_prompt(
         HERE / "prompts" / "roadmap.md",
         ONLY=only,
