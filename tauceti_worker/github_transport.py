@@ -1994,6 +1994,9 @@ def proxy_readonly(args):
         if methods:
             return methods[-1].upper() in ("GET", "HEAD", "OPTIONS")
         return not any(a in ("-f", "-F", "--field", "--raw-field") for a in args)
+    # `gh run watch` polls a workflow run and reports its result.
+    if args[:2] == ["run", "watch"]:
+        return True
     return len(args) > 1 and args[1] in ("list", "view", "status", "checks", "diff", "search")
 
 

@@ -97,8 +97,30 @@ with (
         assert outbox.drain(env) == []
         assert not legacy_search.exists() and legacy_search.with_suffix(".failed").exists()
         replay.assert_not_called()
-    for local in (["gh", "pr", "checkout", "15467", "--force"], ["gh", "repo", "clone", "org/repo"]):
-        assert outbox.prepare(local, env, tmp) is None
+    for local in (
+        ["gh", "pr", "checkout", "15467", "--force"],
+        ["gh", "repo", "clone", "org/repo"],
+        ["gh", "run", "download", "7", "--repo", "org/repo", "--dir", "logs"],
+        ["gh", "release", "download", "v1", "--repo", "org/repo"],
+        ["gh", "run", "watch", "7", "--repo", "org/repo", "--interval", "25", "--exit-status"],
+    ):
+        assert outbox.prepare(local, env, tmp) is None, local
+    # Commands that change a run still are publications.
+    for action in ("rerun", "cancel"):
+        intent = outbox.prepare(["gh", "run", action, "7", "--repo", "org/repo"], env, tmp)
+        assert intent.exists(), action
+        intent.unlink()
+    # An interrupted watch or download retained by an older proxy is archived, never replayed.
+    for name, legacy_argv in (
+        ("legacy-watch", ["run", "watch", "7", "--repo", "org/repo", "--interval", "25", "--exit-status"]),
+        ("legacy-download", ["run", "download", "7", "--repo", "org/repo"]),
+    ):
+        legacy_read = outbox.directory(env) / f"{name}.json"
+        tr.atomic(legacy_read, {"argv": legacy_argv, "cwd": tmp, "status": "sending"})
+        with patch.object(tr, "execute") as replay:
+            assert outbox.drain(env) == [], name
+            assert not legacy_read.exists() and legacy_read.with_suffix(".failed").exists(), name
+            replay.assert_not_called()
     # A label edit is idempotent: a denied one fails to the agent instead of blocking the PR.
     for labels in (
         ["gh", "pr", "edit", "9", "--repo", "org/repo", "--add-label", "self-tested"],

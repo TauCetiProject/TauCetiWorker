@@ -46,8 +46,8 @@ def _flag(args, *flags):
 
 
 def local_operation(args):
-    """Commands that modify a local checkout but publish nothing to GitHub."""
-    return args[:2] in (["pr", "checkout"], ["repo", "clone"])
+    """Commands that write local files (a checkout, a clone, a download) but publish nothing to GitHub."""
+    return tuple(args[:2]) in tr.LOCAL_READS
 
 
 def label_edit(args):
@@ -919,8 +919,8 @@ def drain(env=None):
                 remaining.append(path.stem)
                 continue
             if local_operation(value["argv"]) or tr.proxy_readonly(value["argv"]):
-                # Recover entries created by older proxies. Read-only queries
-                # and local checkouts cannot have an ambiguous publication.
+                # Recover entries created by older proxies. Read-only queries, workflow
+                # watches and local writes cannot have an ambiguous publication.
                 archive(path, value, "Read-only or local operation is not a GitHub publication")
                 continue
             allowed = value.get("status") in ("rejected", "prepared")
