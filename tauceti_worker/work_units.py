@@ -398,7 +398,7 @@ def _checkout_head_branch(co, p: PRInfo, head: str, branch: str) -> subprocess.C
         result = subprocess.run(step, cwd=co, capture_output=True, text=True, timeout=600)
         if result.returncode:
             return result
-    log(f"  #{p.number}: GitHub has no refs/pull/{p.number}/head; checked out its head branch instead")
+    log(f"  #{p.number}: refs/pull/{p.number}/head is missing or behind; checked out the head branch instead")
     return result
 
 
@@ -3244,8 +3244,18 @@ def _do_fixlike(
         if (
             label in {"fix", "rebase", "fix-ci"} or label == "bump" and getattr(c, "bump_integration_failure", False)
         ) and (rev.returncode or checked != head):
-            log(f"  {label} #{pr}: checkout no longer matches the selected head — selecting other work")
-            return decline_repair()
+            from .worker_sources import current
+
+            # GitHub can leave refs/pull/<pr>/head at an earlier push for hours. Declining would then
+            # repeat every round, so ask the head branch itself before giving the repair up.
+            behind = current() is None and not rev.returncode
+            if not behind or _checkout_head_branch(co, p, head, unique[1] if unique else p.head_ref).returncode:
+                log(
+                    f"  {label} #{pr}: checkout {checked[:12]} no longer matches the selected head {head[:12]} "
+                    "— selecting other work"
+                )
+                return decline_repair()
+            checked = head
         if foreign:
             os.environ["TAUCETI_VERIFY_BASE"] = foreign
         os.environ["TAUCETI_PUSH_EXPECT"] = checked  # CAS against what we actually checked out
