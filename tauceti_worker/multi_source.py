@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import json
 import random
 
 from tauceti_tools.forge import ForgeError
 
-from .config import Die, NoProgress, log, roadmap_only
+from .config import CodexAuthoringPaused, Die, NoProgress, log, roadmap_only
 from .constants import AUTO_STAGES
 from .review_state import ReviewState
 from .survey import Counters, Survey, priority_note, survey
@@ -291,6 +292,29 @@ def deferred_activation(worker):
         worker.source_activation = previous
 
 
+def _continue_after_codex_pause(fn):
+    @functools.wraps(fn)
+    def wrapped(w, opts, *args, **kwargs):
+        from .config import ClaimCollision
+        from .work_units import NoEligibleWork, RoundOpts
+
+        outer = isinstance(opts, RoundOpts) and opts.codex_authoring_pauses is None
+        if outer:
+            opts.codex_authoring_pauses = []
+        try:
+            return fn(w, opts, *args, **kwargs)
+        except (NoEligibleWork, ClaimCollision):
+            if pauses := getattr(opts, "codex_authoring_pauses", None):
+                raise CodexAuthoringPaused(pauses[0]) from None
+            raise
+        finally:
+            if outer:
+                opts.codex_authoring_pauses = None
+
+    return wrapped
+
+
+@_continue_after_codex_pause
 def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
     """One round across both sources. `priority_only` offers only the landing tier that leads
     everywhere (automatic bump work and priority-labelled reviews) and never authors."""
@@ -311,7 +335,7 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
         # for the other slots. Offer the leading tier across every area first, then the focus.
         try:
             return run_round(w, opts, use_fleet_focus=False, priority_only=True)
-        except (ClaimCollision, NoEligibleWork) as error:
+        except (ClaimCollision, NoEligibleWork, CodexAuthoringPaused) as error:
             # Nothing claimable there. Outages and pauses (an unavailable source after the round's
             # cutoff, an admission wait) propagate as they would from any round.
             log(f"Fleet roadmap focus: no claimable priority work outside the focus ({type(error).__name__})")
@@ -491,11 +515,18 @@ def run_round(w, opts, *, use_fleet_focus=True, priority_only=False):
             # and the live profile from the forge for every worker of a host at once.
             with deferred_activation(worker):
                 return ordinary_round(worker, selected, prepared_survey=result)
-        except (ClaimCollision, GitHubUnavailable, SourceUnavailable, NoEligibleWork, ForgeError) as error:
+        except (
+            ClaimCollision,
+            GitHubUnavailable,
+            SourceUnavailable,
+            NoEligibleWork,
+            ForgeError,
+            CodexAuthoringPaused,
+        ) as error:
             if isinstance(error, GitHubUnavailable):
                 waits.append(error)
             collisions |= isinstance(error, ClaimCollision)
-            if not isinstance(error, (ClaimCollision, NoEligibleWork)):
+            if not isinstance(error, (ClaimCollision, NoEligibleWork, CodexAuthoringPaused)):
                 execution_failed.add(name)
             log(f"{name}: selected work deferred ({type(error).__name__}); checking the other source")
             continue
@@ -600,6 +631,7 @@ def display_survey(cfg, gh, *, progress=None):
             "bump",
             "lint-repair",
             "progress",
+            "audit",
             "overlap-scan",
             "overlap-fix",
         ):

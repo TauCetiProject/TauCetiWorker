@@ -68,9 +68,119 @@ elif [[ "$REQUIRE_MARKER" == "1" ]]; then
 It lets other agents and the dup-sweeper recognize which roadmap target this PR authors."
 fi
 
-# 3) A roadmap report in the body is checked, but never blocks the PR: a malformed marker is only
-#    reported back, so the agent can fix it with `gh pr edit` (docs/roadmap-reports.md).
+# 3) When the PR body carries a standalone `Roadmap:` line, verify its attribution matches
+#    TauCetiTools' roadmap_label.py classifier (preventing `roadmap/Unknown`):
+#    - Malformed or conflicting `Roadmap:` lines are always rejected.
+#    - When the roadmap checkout is available (TAUCETI_ROADMAP_CHECKOUT or /opt/roadmap), filter
+#      all declared, consumer, target-marker, and cited area names through the canonical active and
+#      Completed roadmap directories so nested sub-roadmaps and non-roadmap paths never false-reject.
 body="$(pr_body_from_args "$@")"
+if [[ -n "$body" ]] && command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$body" | python3 -c '
+import json, os, re, sys
+from pathlib import Path
+
+body = sys.stdin.read()
+
+def active_lines(text):
+    fence = None
+    for line in text.splitlines():
+        s = line.lstrip()
+        m = s[:3]
+        if m in {"```", "~~~"}:
+            fence = m if fence is None else (None if fence == m else fence)
+            continue
+        if fence is None and not s.startswith(">"):
+            yield line
+
+def canonical_areas():
+    raw = os.environ.get("TAUCETI_ROADMAP_CHECKOUT") or ("/opt/roadmap" if Path("/opt/roadmap").is_dir() else "")
+    if not raw:
+        return None
+    root = Path(raw)
+    if not root.is_dir():
+        return None
+    active_name = os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap")
+    inner = root / active_name
+    if not inner.is_dir():
+        return {p.name for p in root.iterdir() if p.is_dir() and (p / "README.md").is_file()}
+    bases = [inner]
+    completed = root / "Completed"
+    if completed.is_dir():
+        bases.append(completed)
+    return {
+        p.name
+        for base in bases
+        for p in base.iterdir()
+        if p.is_dir() and (p / "README.md").is_file()
+    }
+
+areas = canonical_areas()
+declared_present, declared_vals, invalid, consumers = False, set(), False, set()
+for line in active_lines(body):
+    if re.match(r"^Roadmap\s*:", line):
+        declared_present = True
+        m = re.fullmatch(r"Roadmap:\s*(\S+)\s*", line)
+        if m is None:
+            invalid = True
+        else:
+            val = m.group(1)
+            if val != "none" and areas is not None and val not in areas:
+                invalid = True
+            else:
+                declared_vals.add(val)
+    else:
+        cm = re.fullmatch(r"Consumer roadmap:\s*(\S+)\s*", line)
+        if cm and (areas is None or cm.group(1) in areas):
+            consumers.add(cm.group(1))
+
+if declared_present and (invalid or len(declared_vals) != 1):
+    vals = sorted(declared_vals) or ["invalid"]
+    sys.stderr.write(
+        "gh-safe-pr-create: PR body has an invalid, malformed, or conflicting Roadmap: line "
+        f"({vals}). Use one standalone `Roadmap: <Area>` line naming a canonical roadmap directory.\n"
+    )
+    sys.exit(1)
+
+if len(declared_vals) == 1 and areas is not None:
+    declared = next(iter(declared_vals))
+    indirect = set()
+    for m in re.finditer(r"<!--tauceti-target:v1 (\{[^}]*\})-->", body):
+        try:
+            focus = json.loads(m.group(1)).get("focus")
+        except (json.JSONDecodeError, AttributeError):
+            continue
+        if isinstance(focus, str) and focus in areas:
+            indirect.add(focus)
+    for m in re.finditer(r"TauCetiRoadmap/([A-Za-z0-9]+)", body):
+        if m.group(1) in areas:
+            indirect.add(m.group(1))
+    for m in re.finditer(r"\b([A-Za-z0-9]+)/(?:README\.md|Suggested\.lean)", body):
+        if m.group(1) in areas:
+            indirect.add(m.group(1))
+    if declared == "none":
+        if indirect:
+            sys.stderr.write(
+                "gh-safe-pr-create: PR body declares `Roadmap: none` but cites canonical roadmap(s) "
+                f"{sorted(indirect)} (which causes roadmap/Unknown).\n"
+            )
+            sys.exit(1)
+    else:
+        extra = sorted(indirect - consumers - {declared})
+        if extra:
+            lines = "\n".join(f"  Consumer roadmap: {a}" for a in extra)
+            sys.stderr.write(
+                f"gh-safe-pr-create: PR body declares `Roadmap: {declared}` but also cites "
+                f"{extra} without a matching `Consumer roadmap:` line (which causes roadmap/Unknown).\n"
+                f"Add a standalone line for each extra cited roadmap:\n{lines}\n"
+                "or remove the extra `<Area>/README.md` path citations from the prose.\n"
+            )
+            sys.exit(1)
+' || exit 1
+fi
+
+# 4) A roadmap report in the body is checked, but never blocks the PR: a malformed marker is only
+#    reported back, so the agent can fix it with `gh pr edit` (docs/roadmap-reports.md).
 if [[ "$body" == *"<!--tauceti-roadmap-report:"* ]]; then
     check="$(dirname "$0")/roadmap-report-check"
     if [[ -x "$check" ]] && ! printf '%s' "$body" | "$check" >&2; then

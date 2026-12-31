@@ -544,6 +544,10 @@ def same_account_access_recheck():
                 tc.quota.Quota(cfg).codex_account_fingerprint(),
                 login,
             )
+            check("renewed credentials end the login pause", authoring_paused(cfg, cached), False)
+            # A later login refusal under the renewed credential lasts until a fresh probe succeeds.
+            tc.agents.note_codex_round_rejection(cfg, profile, selected, refusal)
+            check("the later refusal pauses the renewed credential", authoring_paused(cfg, cached), True)
             now += 11
             refreshed = tc.resolve_codex_model_access(cfg, profile)
             models = [call.args[0][call.args[0].index("--model") + 1] for call in probe.call_args_list]

@@ -130,6 +130,7 @@ RUN_STDLIB=(
   claims_repo.py
   codex_account.py
   claude_fallback.py
+  codex_authoring_pause.py
   codex_fallback.py
   grok_agent.py
   contest_claim.py
@@ -228,6 +229,7 @@ RUN_STDLIB=(
   queue_server.py
   queue_bump_push.py
   bump_push_routing.py
+  safe_push_own_head.py
   queue_eligibility.py
   queue_diagnostics.py
   queue_controller.py
@@ -340,6 +342,7 @@ RUN_STDLIB=(
   target_list.py
   credits.py
   audit_queue.py
+  audit_round.py
   goal_state.py
   roadmap_reports.py
   target_landings.py

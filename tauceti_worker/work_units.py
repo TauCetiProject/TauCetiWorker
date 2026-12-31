@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import hashlib
 import json
 import math
@@ -72,6 +73,7 @@ from .agents import (
 from .config import (
     BranchLeaseUnavailable,
     ClaimCollision,
+    CodexAuthoringPaused,
     Config,
     Die,
     GitHubUnavailable,
@@ -104,6 +106,8 @@ from .config import (
 )
 from .constants import (
     AGENT_NAMES,
+    AUDIT_ATTEMPT_KEY,
+    AUDIT_ERROR_KEY,
     AUTO_STAGES,
     CLAIM_TTL_S,
     CONTEST_CLAIM_TTL,
@@ -234,6 +238,11 @@ def want(only: list[str], task: str, source=None) -> bool:
             return False
     if task == "security-audit":
         return task in only
+    if task == "audit":
+        from .config import audits_enabled
+
+        # Named explicitly, the survey says why it is off rather than finding nothing to do.
+        return task in only if only else audits_enabled()
     if task == "review" and ((not only) or task in only):
         from .github import signs_scoreboards
 
@@ -393,7 +402,7 @@ def _checkout_head_branch(co, p: PRInfo, head: str, branch: str) -> subprocess.C
         result = subprocess.run(step, cwd=co, capture_output=True, text=True, timeout=600)
         if result.returncode:
             return result
-    log(f"  #{p.number}: GitHub has no refs/pull/{p.number}/head; checked out its head branch instead")
+    log(f"  #{p.number}: refs/pull/{p.number}/head is missing or behind; checked out the head branch instead")
     return result
 
 
@@ -480,6 +489,8 @@ class RoundOpts:
     # later tiers skip their branch work (and go on to reviews) even when no pause could be recorded.
     failed_branch_leases: set = dataclass_field(default_factory=set)
     defer_codex_access: bool = False
+    # Reasons authoring candidates were declined this round, shared by every source and tier.
+    codex_authoring_pauses: list | None = dataclass_field(default=None, repr=False)
 
     @property
     def agent_name(self) -> str:
@@ -833,6 +844,31 @@ def random_umbrella_area(w, umbrella: UmbrellaRound) -> str:
     return area
 
 
+def _decline_paused_codex(opts, error: CodexAuthoringPaused) -> None:
+    """During selection, decline a paused Codex candidate so that reviews and other work can still run."""
+    pauses = getattr(opts, "codex_authoring_pauses", None)
+    if pauses is None:
+        raise error
+    if not pauses:
+        log(f"{error}; selecting other work")
+    pauses.append(str(error))
+
+
+def _track_codex_pause(fn):
+    @functools.wraps(fn)
+    def wrapped(w, opts, *args, **kwargs):
+        if not isinstance(opts, RoundOpts) or opts.codex_authoring_pauses is not None:
+            return fn(w, opts, *args, **kwargs)
+        opts.codex_authoring_pauses = []
+        try:
+            return fn(w, opts, *args, **kwargs)
+        finally:
+            opts.codex_authoring_pauses = None
+
+    return wrapped
+
+
+@_track_codex_pause
 def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_survey=None) -> int:
     from .worker_sources import enabled
 
@@ -1247,11 +1283,15 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
                 reason = "account authoring limit reached" if at_limit() else "open PR count incomplete"
                 log(f"Fleet roadmap focus: {reason}; selecting global maintenance")
                 return run_round(w, opts, use_fleet_focus=False)
+            if pauses := getattr(opts, "codex_authoring_pauses", None):
+                raise CodexAuthoringPaused(pauses[0])
             if claim_collision or w.selection_changed:
                 reason = "at the PR limit" if at_limit() else "while the open PR count is incomplete"
                 raise ClaimCollision(f"authoring paused {reason}; available maintenance is claimed by peers")
             from .account_pressure import authoring_wait
 
+            if pauses := getattr(opts, "codex_authoring_pauses", None):
+                raise CodexAuthoringPaused(pauses[0])
             complete = getattr(sv, "open_count_complete", True)
             raise NoProgress(authoring_wait(sv.n_mine_open, sv.max_open_prs, complete=complete))
         if global_pick:
@@ -1268,6 +1308,8 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             return rc
 
     scope = f"--only={','.join(opts.only) or '(all)'}"
+    if pauses := getattr(opts, "codex_authoring_pauses", None):
+        raise CodexAuthoringPaused(pauses[0])
     if targets:
         # focus_prs explains every target it left with no candidate, but a target whose candidate was
         # OFFERED to dispatch and turned down (a peer holds its claim, or progress's fresh re-check
@@ -1283,10 +1325,11 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
     # A focused progress worker otherwise throws away the survey's useful suppression reason here
     # and the manager can only display the generic fallback below. Keep unrestricted auto mode quiet:
     # progress is commonly not due there and roadmap/review contention can legitimately fall through.
-    if opts.only and "progress" in opts.only and sv.progress.suppressed:
-        reason = sv.progress.suppressed[0].reason
-        if reason:
-            raise NoProgress(f"progress: {reason}")
+    for stage in ("progress", "audit"):
+        if opts.only and stage in opts.only and sv.kind(stage).suppressed:
+            reason = sv.kind(stage).suppressed[0].reason
+            if reason:
+                raise NoProgress(f"{stage}: {reason}")
     for stage in ("overlap-fix", "overlap-scan"):
         if stage in opts.only and sv.kind(stage).suppressed:
             raise NoProgress(f"{stage}: {sv.kind(stage).suppressed[0].reason}")
@@ -1323,7 +1366,7 @@ MAX_UNAVAILABLE_SOURCES = 3
 
 
 def _checkout_head(cfg: Config) -> str | None:
-    """The checkout's HEAD before a round, or None when there is nothing to compare against."""
+    """The checkout's current HEAD, or None when it cannot be read."""
     try:
         p = subprocess.run(
             ["git", "-C", str(cfg.checkout), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30
@@ -1360,26 +1403,71 @@ def log_round_file_changes(cfg: Config, pre_head: str | None) -> None:
     already knows exactly, so ask it.
 
     Both halves matter. A round that finished normally has committed and pushed, so its work is in
-    `pre..HEAD` and the tree is clean; a round that died mid-edit left the tree dirty and committed
+    commits and the tree is clean; a round that died mid-edit left the tree dirty and committed
     nothing. Reporting only one of the two would miss whichever case actually occurred.
+
+    `pre_head` is HEAD once the round had prepared its checkout, or None when it never did, and then
+    nothing is said about commits. When the round merged a newer main or rebased onto one, HEAD is
+    compared with git's own merge of `pre_head` and that main, so main's files are not listed. When that
+    merge has conflicts its tree cannot be compared line by line: a file one side deleted is in it
+    without markers, and one displaced by a directory or moved along with a renamed one is under a
+    path of git's own. The files are then listed without line counts, every conflicted one included,
+    however the round resolved it, and only under paths that `pre_head`, main or HEAD has.
 
     Best effort throughout: this is a log line. Any git failure is silently nothing rather than an
     error on a round that may well have succeeded."""
 
-    def git(*args) -> str:
+    def git(*args, ok=(0,)) -> str:
         try:
-            p = subprocess.run(["git", "-C", str(cfg.checkout), *args], capture_output=True, text=True, timeout=60)
+            p = subprocess.run(
+                ["git", "-C", str(cfg.checkout), *args],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=60,
+            )
         except (OSError, subprocess.SubprocessError):
             return ""
-        return p.stdout if p.returncode == 0 else ""
+        return p.stdout if p.returncode in ok else ""
 
-    committed = git("diff", "--stat", f"{pre_head}..HEAD") if pre_head else ""
+    def names(*args) -> set[str]:
+        return set(git(*args).split("\0")) - {""}
+
+    trunk = "refs/remotes/origin/" + os.environ.get("TAUCETI_BASE_BRANCH", "main")
+    base, unmerged, conflicts = pre_head, [], []
+    main = git("merge-base", "HEAD", trunk).strip() if pre_head else ""
+    if main and main == git("rev-parse", "HEAD").strip():
+        base = None  # HEAD is a commit of main: nothing of the round's is on it
+    elif main and git("merge-base", pre_head, main).strip() != main:
+        # Exit 1 is a merge with conflicts. After the merged tree come the unmerged paths, an empty
+        # field, and for each message its number of paths, the paths, its type and its text.
+        merged = git("merge-tree", "--write-tree", "--name-only", "-z", pre_head, main, ok=(0, 1))
+        base, *fields = merged.split("\0")
+        while fields and fields[0]:
+            unmerged.append(fields.pop(0))
+        fields = fields[1:]
+        while fields and fields[0].isdecimal():
+            end = int(fields[0]) + 1
+            conflicts += [(kind, fields[1:end]) for kind in fields[end : end + 1] if kind.startswith("CONFLICT")]
+            fields = fields[end + 2 :]
+    if unmerged or conflicts:
+        real = set().union(*(names("ls-tree", "-r", "-z", "--name-only", rev) for rev in (pre_head, main, "HEAD")))
+        marked = set(unmerged)
+        for kind, paths in conflicts:
+            if real.isdisjoint(set(paths) & set(unmerged)):
+                # Its unmerged path, if any, is git's own: the message also names the files it stands for.
+                marked.update(paths)
+                if "split" in kind and paths:  # it names only the directory whose new files have no clear place
+                    marked |= names("ls-tree", "-r", "-z", "--name-only", base, paths[0] + "/")
+        changed = names("diff", "--name-only", "--no-renames", "-z", base, "HEAD")
+        lines = [path + " | conflict" * (path in marked) for path in sorted((changed | marked) & real)]
+        count = len(lines)
+    else:
+        lines = [ln for ln in git("diff", "--stat", base, "HEAD").splitlines() if ln.strip()] if base else []
+        count = len(lines) - 1  # the last line is git's summary
     dirty = [ln for ln in git("status", "--porcelain").splitlines() if ln.strip()]
-    if not committed.strip() and not dirty:
-        return
-    if committed.strip():
-        lines = [ln for ln in committed.splitlines() if ln.strip()]
-        log(f"  files committed this round ({len(lines) - 1} changed):")
+    if lines:
+        log(f"  files committed this round ({count} changed):")
         for ln in lines[:_MAX_CHANGED_FILES]:
             log(f"    {ln.strip()}")
         if len(lines) > _MAX_CHANGED_FILES:
@@ -1677,7 +1765,7 @@ def _selected_pr_matches(stage: str, c: Candidate, live, *, explicit=False) -> b
 def _still_actionable(stage: str, w: Worker, sv: Survey, c: Candidate, *, explicit=False) -> bool | None:
     from tauceti_tools.forge import GITHUB, RepositoryRef
 
-    if not c.pr and stage in ("roadmap",):
+    if not c.pr and stage in ("roadmap", "audit"):
         return True  # no pull request to re-read or to authorize on any source
     source_repository = getattr(c, "source_repository", None)
     if source_repository is not None:
@@ -1926,9 +2014,11 @@ def _run_github_stage(stage, fn, w, sv, c, opts, bubble):
         "bump": (f"bump-{pr}-{head}", f"bump-pr-{pr}"),
         "lint-repair": (f"lint-repair-{pr}-{head}", f"lint-repair-pr-{pr}"),
         "progress": (PROGRESS_ERROR_KEY,),
+        "audit": (AUDIT_ERROR_KEY,),
     }.get(stage, ())
     before = {key: w.counters.read(key) for key in keys}
-    admission_keys = (*keys, "progress-attempt-ts") if stage == "progress" else keys
+    attempt = {"progress": "progress-attempt-ts", "audit": AUDIT_ATTEMPT_KEY}.get(stage)
+    admission_keys = (*keys, attempt) if attempt else keys
     admission_before = {key: w.counters.read(key) for key in admission_keys}
     foreign_receipt = (
         w.cfg.state / f"rebase-foreign-launch-{pr}.json"
@@ -2208,11 +2298,15 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     if os.environ.get("TAUCETI_FLEET_ADMISSION_FILE") and (reason := admission_reason(w.cfg.wid)):
         raise admission_failure(reason, state="waiting-capacity")
     if profile and profile.provider == "codex":
-        if stage in ("progress", "overlap-scan"):
-            # These stages can publish verified retained results without an authoring model.
-            opts = replace(opts, defer_codex_access=True)
-        else:
-            _prepare_codex_authoring(w.cfg, opts)
+        try:
+            if stage in ("progress", "overlap-scan"):
+                # These stages can publish verified retained results without an authoring model.
+                opts = replace(opts, defer_codex_access=True)
+            else:
+                _prepare_codex_authoring(w.cfg, opts)
+        except CodexAuthoringPaused as error:
+            _decline_paused_codex(opts, error)
+            return None
     if profile and profile.provider == "claude" and profile.fallback_models:
         opts.authoring_profile = resolve_claude_model_access(w.cfg, profile)
         opts.claude_default_profile = profile
@@ -2238,6 +2332,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         "bump": do_bump,
         "lint-repair": do_lint_repair,
         "progress": do_progress,
+        "audit": do_audit,
         "roadmap": do_roadmap,
         "overlap-scan": do_overlap_scan,
         "overlap-fix": do_overlap_fix,
@@ -2251,6 +2346,8 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         what = roadmap_round_target(sv, c)
     elif stage == "progress":
         what = c.reason or "roadmap progress report"
+    elif stage == "audit":
+        what = c.reason or "section audit"
     else:
         what = c.reason or (c.head[:12] if c.head else "")
     if stage == "review":
@@ -2274,7 +2371,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         pre["require_push"] = getattr(c, "final_resolution", False) or any(
             p.number == c.pr and getattr(p, "automatic_bump", False) for p in sv.open_prs
         )
-    pre_head = _checkout_head(w.cfg) if (stage in FILE_CHANGE_STAGES and not bubble) else None
+    c.round_base = None  # the stage sets it once its checkout is ready
     # Receipts this round's agent left are at least this new (see self_tested_label).
     round_started = time.time()
     # Fresh candidate/claim reads can exhaust a bucket after the initial dispatch preflight.
@@ -2305,8 +2402,14 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         claude_default = getattr(opts, "claude_default_profile", None) if profile else None
         if codex_profile is not None or claude_default is not None:
             take_last_agent_run()  # a refusal left by an earlier run is not this round's
+        deferred_pause = None
         try:
             rc = _run_github_stage(stage, fn, w, sv, c, opts, bubble)
+        except CodexAuthoringPaused as error:
+            if getattr(opts, "codex_authoring_pauses", None) is None:
+                raise
+            deferred_pause = error
+            rc = None
         finally:
             last_run = take_last_agent_run()
             if codex_profile is not None:
@@ -2315,6 +2418,9 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
                 )
             if claude_default is not None:
                 note_claude_round_rejection(w.cfg, claude_default, opts.authoring_profile, last_run)
+    if deferred_pause is not None:
+        _decline_paused_codex(opts, deferred_pause)
+        return None
     if c.pr and stage in FILE_CHANGE_STAGES:
         pre = c.progress
         if pre is not None:
@@ -2322,7 +2428,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
                 p.number == c.pr and getattr(p, "automatic_bump", False) for p in sv.open_prs
             )
     if stage in FILE_CHANGE_STAGES and not bubble:
-        log_round_file_changes(w.cfg, pre_head)
+        log_round_file_changes(w.cfg, c.round_base)
     # A model round that exits 0 but leaves no mark on GitHub did no real work. Usually benign: another
     # worker pushed the branch first and safe-push declined rather than clobber, or the agent chose not
     # to act. Surface it as no-progress (so the loop backs off) but say so plainly and point at the log.
@@ -2402,6 +2508,12 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
 
 
 # --- the work units (each runs on the host by default, or in bubble with --bubble) ---
+
+
+def do_audit(w, sv, c, opts, bubble):
+    from .audit_round import do_audit as run
+
+    return run(w, sv, c, opts, bubble)
 
 
 def do_overlap_scan(w, sv, c, opts, bubble):
@@ -3245,11 +3357,22 @@ def _do_fixlike(
         if (
             label in {"fix", "rebase", "fix-ci"} or label == "bump" and getattr(c, "bump_integration_failure", False)
         ) and (rev.returncode or checked != head):
-            log(f"  {label} #{pr}: checkout no longer matches the selected head — selecting other work")
-            return decline_repair()
+            from .worker_sources import current
+
+            # GitHub can leave refs/pull/<pr>/head at an earlier push for hours. Declining would then
+            # repeat every round, so ask the head branch itself before giving the repair up.
+            behind = current() is None and not rev.returncode
+            if not behind or _checkout_head_branch(co, p, head, unique[1] if unique else p.head_ref).returncode:
+                log(
+                    f"  {label} #{pr}: checkout {checked[:12]} no longer matches the selected head {head[:12]} "
+                    "— selecting other work"
+                )
+                return decline_repair()
+            checked = head
         if foreign:
             os.environ["TAUCETI_VERIFY_BASE"] = foreign
         os.environ["TAUCETI_PUSH_EXPECT"] = checked  # CAS against what we actually checked out
+        c.round_base = checked
         log(f"  {label} #{pr}: checked out @ {checked[:12]}")
         from .live_use import rev as _rev
 
@@ -3781,21 +3904,23 @@ class _ProgressClaim:
             env = {**env, "CLAIM_DETAIL": report}
         return _claim_call([CLAIM_SH, *args], env=env, timeout=RENEW_TIMEOUT_S, text=text, cancel=self.stopping)
 
-    def acquire(self, key: str) -> int:
-        """claim.sh's verdict, asked every time. A lease in `held` is renewed, never taken anew: one
-        that lapsed and is another worker's, or was that worker's and is released, is lost and dropped."""
+    def acquire(self, key: str, ttl: int | None = None) -> int:
+        """claim.sh's verdict, asked every time; the lease runs for `ttl` seconds (default CLAIM_TTL_S).
+        A lease in `held` is renewed, never taken anew: one that lapsed and is another worker's, or
+        was that worker's and is released, is lost and dropped."""
         if key == "progress" and key not in self.held and self.host_lock and not self.host_lock.take():
             return 1  # a sibling on this host is choosing
+        ttl = ttl or CLAIM_TTL_S
         # claim.sh's lease runs from the whole second (`date +%s`) it was asked in or later, and is
         # over from its last second on, for peers as here: count from the whole second asked in.
         asked = math.floor(time.time())
-        rc = self._run("renew" if key in self.held else "acquire", key, str(CLAIM_TTL_S)).returncode
+        rc = self._run("renew" if key in self.held else "acquire", key, str(ttl)).returncode
         if rc == 0:
             if key not in self.held:
                 self.held.append(key)
             elif time.time() >= self.until.get(key, math.inf):
                 self.lapsed = True  # renewed, but perhaps only after its term ran out
-            self.until[key] = asked + CLAIM_TTL_S
+            self.until[key] = asked + ttl
         elif rc == 1 and key in self.held:
             self.held.remove(key)
             self.until.pop(key, None)
@@ -4953,6 +5078,18 @@ class _SharedGitHubReads:
         with shared_github_environment():
             return self.gh.target_queue_landed(number, branch)
 
+    def target_queue_landing(self, number, branch):
+        from .worker_sources import shared_github_environment
+
+        with shared_github_environment():
+            return self.gh.target_queue_landing(number, branch)
+
+    def pr_view(self, number, fields):
+        from .worker_sources import shared_github_environment
+
+        with shared_github_environment():
+            return self.gh.pr_view(number, fields)
+
 
 def _target_reads(source):
     from .worker_sources import current
@@ -5361,6 +5498,7 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
         raise Die(f"fetch {REVIEW} failed")
     bundle = stage_rubrics(refs / "review", refs / "rubrics")
     os.environ["TAUCETI_REQUIRE_TARGET_MARKER"] = "1"
+    os.environ["TAUCETI_ROADMAP_CHECKOUT"] = str(refs / "roadmap")
     roadmap_dir_name = os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap")
     roadmap_sha = roadmap_head(refs / "roadmap")
     core = core_rule(only, refs / "roadmap" / roadmap_dir_name)
@@ -5490,6 +5628,7 @@ other contributors' claims, or the hard rules of the repo.
         return rc
     if not prepare_checkout(w.cfg, work="roadmap", roadmap=only or None):
         raise Die("checkout failed")
+    c.round_base = _checkout_head(w.cfg)
     prompt = fill_prompt(
         HERE / "prompts" / "roadmap.md",
         ONLY=only,

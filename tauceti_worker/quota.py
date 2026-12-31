@@ -2530,6 +2530,18 @@ class Quota:
             + f"\n\n{isolated}"
         )
 
+    def codex_credential_fingerprint(self) -> str | None:
+        """A hash identifying the exact Codex credential, which changes with a new login to the same account."""
+        auth = self._codex_creds()
+        if not isinstance(auth, dict):
+            return None
+        tokens = auth.get("tokens")
+        tokens = tokens if isinstance(tokens, dict) else {}
+        parts = [tokens.get("access_token"), tokens.get("refresh_token"), auth.get("OPENAI_API_KEY")]
+        if not any(parts):
+            return None
+        return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:16]
+
     def codex_account_fingerprint(self) -> str | None:
         """Stable, non-secret cache identity for the Codex account currently used by this worker."""
         auth = self._codex_creds() or {}
