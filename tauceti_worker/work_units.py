@@ -1396,14 +1396,30 @@ def log_round_file_changes(cfg: Config, pre_head: str | None) -> None:
     def names(*args) -> set[str]:
         return set(git(*args).split("\0")) - {""}
 
+    def state(name) -> list[str]:
+        """The lines of a file in git's own directory, none when it is absent."""
+        path = cfg.checkout / git("rev-parse", "--git-path", name).strip()
+        try:
+            return path.read_text(errors="replace").splitlines()
+        except OSError:
+            return []
+
     trunk = "refs/remotes/origin/" + os.environ.get("TAUCETI_BASE_BRANCH", "main")
     base, unmerged, conflicts = pre_head, [], []
     main = git("merge-base", "HEAD", trunk).strip() if pre_head else ""
     # A rebase detaches HEAD; on a branch, its state is left from an earlier round. `git am` also uses
     # rebase-apply, without the `rebasing` file, but only adds commits to HEAD, so those can be listed.
-    state = ("rev-parse", "--git-path", "rebase-merge", "--git-path", "rebase-apply/rebasing")
-    rebasing = bool(pre_head and not git("symbolic-ref", "-q", "HEAD")) and any(
-        os.path.exists(cfg.checkout / path) for path in git(*state).splitlines()
+    # The state stays until `git rebase --continue`, which a round that commits its last resolution
+    # itself never runs: the rebase is unfinished only with changes to commit or commits to replay.
+    paths = ("rev-parse", "--git-path", "rebase-merge", "--git-path", "rebase-apply/rebasing")
+    rebasing = (
+        bool(pre_head and not git("symbolic-ref", "-q", "HEAD"))
+        and any(os.path.exists(cfg.checkout / path) for path in git(*paths).splitlines())
+        and (
+            bool(git("status", "--porcelain", "-uno").strip())
+            or any(ln.strip() and not ln.startswith("#") for ln in state("rebase-merge/git-rebase-todo"))
+            or state("rebase-apply/next") != state("rebase-apply/last")
+        )
     )
     if rebasing:
         base = None

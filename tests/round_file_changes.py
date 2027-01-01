@@ -314,6 +314,25 @@ def dispatched_rounds(root: Path, worktrees: str):
         stopped,
     )
     expect_note(True)
+
+    # Git keeps the rebase's state until `git rebase --continue`, also when HEAD is already complete.
+    committed = [{"shared.txt": "both\n"}, "add -A", "commit -qm resolved"]
+    give_up = [("reset", "-q", "--hard", rounds.head(7)), "merge -q --no-edit origin/main"]
+    for backend in ("--merge", "--apply"):
+        start = ["rebase --quit", f"rebase -q {backend} origin/main"]
+        for name, steps in (
+            ("finished with a commit", [*start, *committed]),
+            ("given up for a merge of main", [*start, *give_up, *committed]),
+        ):
+            expect(f"a rebase {backend} {name}", rounds.round("rebase", steps, pr=7), ["shared.txt | conflict"])
+            expect_note(False)
+    rounds.play(rounds.origin, ["checkout -q pr-7", {"last.txt": "3\n"}, *commit, "checkout -q main"])
+    for backend in ("--merge", "--apply"):
+        steps = ["rebase --quit", f"rebase -q {backend} origin/main", *committed]
+        expect(f"a rebase {backend} with a commit left to replay", rounds.round("rebase", steps, pr=7), None)
+        expect_note(True)
+    rounds.play(rounds.origin, ["checkout -q pr-7", "reset -q --hard HEAD~1", "checkout -q main"])
+
     patches = str(root / "patches")
     export = ("format-patch", "-q", "-2", "--numbered-files", "-o", patches, "origin/pr-7")
     expect(
