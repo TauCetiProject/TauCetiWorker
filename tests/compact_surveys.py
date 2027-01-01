@@ -216,7 +216,12 @@ with tempfile.TemporaryDirectory() as tmp:
                 "body": "Roadmap: Topology\nConsumer roadmap: PDE",
             }
         raw[3]["mergeable"] = "CONFLICTING"
-        raw[4]["body"] = "```text\nConsumer roadmap: PDE\n```\n> Consumer roadmap: PDE"
+        raw[4]["body"] = (
+            "````markdown\n```\nConsumer roadmap: PDE\n```\n"
+            "````not a closing fence\nConsumer roadmap: PDE\n`````\n"
+            "> Consumer roadmap: PDE\nConsumer roadmap: Algebra\n"
+        )
+        assert mod.consumer_roadmaps(raw[4]["body"]) == ("Algebra",)
         projected = [
             {
                 **row,

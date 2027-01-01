@@ -561,7 +561,7 @@ def initialize(cfg, sha: str):
     return 0
 
 
-def survey_overlaps(cfg, gh, sv, *, repair=True):
+def survey_overlaps(cfg, gh, sv, *, repair=True, progress=None):
     """Read-only and TTL-cached; dispatch repeats live checks under its lease."""
     from .survey import Candidate
 
@@ -571,6 +571,8 @@ def survey_overlaps(cfg, gh, sv, *, repair=True):
             sv.overlap_scan.suppressed.append(Candidate(0, "", reason))
             sv.overlap_fix.suppressed.append(Candidate(0, "", reason))
             return
+        if progress is not None:
+            progress("checking overlap cursor")
         state = state_for(cfg)
         oid, cursor = shared_read(["overlap_cursor", CLAIMS], state.cursor, ttl=120)
         if not oid:
@@ -578,6 +580,8 @@ def survey_overlaps(cfg, gh, sv, *, repair=True):
                 Candidate(0, "", "initialize with tauceti overlap init --mathlib-commit " + FIRST_PIN)
             )
             return
+        if progress is not None:
+            progress("updating overlap mirror")
         _, _, pin = sources()
         if can_push(TAUCETI) is not True:
             sv.overlap_scan.suppressed.append(
@@ -589,6 +593,8 @@ def survey_overlaps(cfg, gh, sv, *, repair=True):
             sv.overlap_scan.suppressed.append(Candidate(0, cursor, "caught up to pinned Mathlib"))
         if not repair:
             return
+        if progress is not None:
+            progress("checking overlap issues")
         rows = issues(gh)
         prs = overlap_prs(gh)
         holders: dict[str, list[dict]] = {}
@@ -662,7 +668,7 @@ def make_packet(repo, tauceti, tc_sha, pin, cursor, commits, work):
 
 
 def do_scan(w, sv, c, opts, bubble):
-    from .agents import fill_prompt, host_agent_argv, run_agent_proc
+    from .agents import fill_prompt, host_agent_argv, run_agent_proc, validate_host_agent_credentials
     from .work_units import _effective_authoring_profile
 
     require_shared()
@@ -718,6 +724,7 @@ def do_scan(w, sv, c, opts, bubble):
         (work / "prompt.md").write_text(prompt)
         profile = _effective_authoring_profile(opts)
         argv, env = host_agent_argv(prompt, profile)
+        validate_host_agent_credentials(profile, env)
         log(
             f"overlap-scan: {len(commits)} commits, {packet['changed_bytes']} patch bytes, {cursor[:12]}..{commits[-1][:12]}"
         )

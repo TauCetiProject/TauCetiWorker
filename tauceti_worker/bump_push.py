@@ -41,7 +41,7 @@ class Unavailable(Exception):
 # Appended to every routed bump round's prompt: the service accepts only descendants of the head.
 PROMPT = (
     "\nPushes to this bump branch go through the queue service, which accepts only commits that descend "
-    "from the branch head you started from, and files outside `TauCeti/` that match the branch or current "
+    "from the head you started from or last pushed, and files outside `TauCeti/` that match the branch or current "
     "main. When you integrate main, use `git merge origin/main`, never `git rebase`; this overrides any "
     "earlier statement that rebasing is fine. Do not change the pins, `.github/`, the lakefile or any file "
     "outside `TauCeti/` yourself.\n"

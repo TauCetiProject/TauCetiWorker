@@ -9,6 +9,9 @@
 #     expected = <oid>  → succeeds iff the remote branch still equals the oid we observed at checkout
 #     expected = ""     → create-only (succeeds iff the branch does not exist) — for authoring
 #
+# A later push of the same round expects the commit its own last confirmed push put there instead. The
+# branch must be at exactly that commit; how it got there is not checked (a reset back to it passes).
+#
 # If a claim is in play, it is re-checked/renewed immediately before the push and the push FAILS CLOSED
 # if the lease was lost (someone took over). The claim is [COOP] (avoids duplicate work); the branch CAS
 # is what actually protects the write.
@@ -17,6 +20,8 @@
 #   TAUCETI_PUSH_REF     destination branch on the head repo (or pass as $1)
 #   TAUCETI_PUSH_EXPECT  observed remote head oid; empty/unset ⇒ create-only (new branch)
 #   TAUCETI_PUSH_REMOTE  git remote or URL to push to (default: origin)
+#   TAUCETI_PUSH_SCOPE   optional id unique to this round; without it a second push is refused
+#   TAUCETI_PUSH_OID     optional commit to push instead of HEAD; the caller then tracks EXPECT itself
 #   TAUCETI_CLAIM_KEY    optional claim key to verify/renew before pushing
 #   TAUCETI_CLAIM_REPO   repository containing that claim (default: claim.sh's normal selection)
 #   TAUCETI_CLAIM_SH     path to claim.sh (default: alongside this script)
@@ -27,7 +32,7 @@
 # service URL), TAUCETI_PUSH_STAGING and TAUCETI_PUSH_STAGING_REPOSITORY (this account's own fork),
 # TAUCETI_PUSH_PR and TAUCETI_PUSH_REPOSITORY. The commit is then staged on the fork at
 # tauceti-bump-push/<pr> and the service fast-forwards the bump branch with its App, from exactly
-# TAUCETI_PUSH_EXPECT, after its own checks. The exit codes keep their meaning.
+# the expected head, after its own checks. The exit codes keep their meaning.
 set -uo pipefail
 
 # 77 means permission refusal; 78 is stale-head rejection; 79 is server policy;
@@ -65,7 +70,17 @@ claim() {
 [[ -n "$REF" ]] || die "no destination branch (set TAUCETI_PUSH_REF or pass it as an argument)"
 
 # 1) Lease check (fail closed if we no longer hold the claim someone may have taken over).
-if [[ -n "$CLAIM_KEY" && -x "$CLAIM_SH" ]]; then
+if [[ -n "${TAUCETI_IMPORT_REPAIR:-}" ]]; then
+    [[ -n "$CLAIM_KEY" && -x "$CLAIM_SH" ]] && claim holds "$CLAIM_KEY" \
+        || die "import repair requires a live branch lease"
+    # The checkout and claim store can have different URL rewrite rules.
+    # Resolve a literal-URL probe here, without inheriting origin.pushurl.
+    probe="tauceti-import-$$-$RANDOM"
+    # Some Git versions omit command-line-only remotes from remote get-url.
+    resolved=$(LC_ALL=C git -c "remote.$probe.url=$REMOTE" remote -v |
+        awk -v name="$probe" '$1 == name && $NF == "(push)" {print}') \
+        && [[ "$resolved" == "$probe"$'\t'"$REMOTE (push)" ]] || die "import repair destination was rewritten"
+elif [[ -n "$CLAIM_KEY" && -x "$CLAIM_SH" ]]; then
     if ! claim holds "$CLAIM_KEY"; then
         claim renew "$CLAIM_KEY" >/dev/null 2>&1 \
             || die "lease '$CLAIM_KEY' lost (another agent took over) — refusing to push"
@@ -75,8 +90,26 @@ fi
 # 2) Branch-level CAS push. expected="" ⇒ create-only; else must still equal the observed oid.
 # Resolve HEAD once: the oid pushed is the oid later recorded as published, even if HEAD moves.
 OID="$(git rev-parse --verify "${TAUCETI_PUSH_OID:-HEAD}^{commit}")" || infra_die "publication does not name a commit"
+if [[ -n "${TAUCETI_IMPORT_REPAIR:-}" ]]; then
+    "${TAUCETI_IMPORT_PYTHON:-}" -I "${TAUCETI_IMPORT_CHECK:-}" "$REF" "$EXPECT" "$REMOTE" "$OID" \
+        && claim holds "$CLAIM_KEY" || die "import repair authorization or lease no longer valid"
+fi
 DEST="$REF"
 [[ "$DEST" == refs/* ]] || DEST="refs/heads/$REF"
+# This round's last confirmed push replaces the head it started from. The record's name binds it to the
+# scope, destination and starting head. Not used without a scope, which would leave no round to bind to;
+# for an import repair, authorized for its one exact head only; or when the caller names the commit
+# (TAUCETI_PUSH_OID): the queue's repair task reuses its scope and keeps its own expected head.
+OWN_PUSH="" OWN_HEAD=""
+if [[ -n "${TAUCETI_PUSH_SCOPE:-}" && -z "${TAUCETI_IMPORT_REPAIR:-}${TAUCETI_PUSH_OID:-}" ]]; then
+    KEY="$(printf '%s\n' "$REMOTE" "$DEST" "$EXPECT" | git hash-object --stdin)" || infra_die "cannot name the push record"
+    OWN_PUSH="refs/tauceti/own-push/$TAUCETI_PUSH_SCOPE/$KEY"
+    # show-ref reads this exact ref; rev-parse would fall back to a tag or branch of the same name.
+    if OWN_HEAD="$(git show-ref --verify --hash "$OWN_PUSH" 2>/dev/null)" &&
+       [[ "$(git cat-file -t "$OWN_HEAD" 2>/dev/null)" == commit ]]; then
+        EXPECT="$OWN_HEAD"
+    fi
+fi
 echo "git-safe-push: $REMOTE ${OID:0:12}:$REF (--force-with-lease=$REF:${EXPECT:-<create-only>})" >&2
 PUSH_STATUS="$(mktemp)" || infra_die "cannot record push status"
 trap 'rm -f "$PUSH_STATUS"' EXIT
@@ -94,6 +127,11 @@ if ! git rev-parse --verify "$PENDING" >/dev/null 2>&1; then
 fi
 git update-ref "$ATTEMPT_REF" "$ATTEMPT" || infra_die "cannot retain push attempt"
 published() {
+    # Only a push that moved the branch is this round's own; "up to date" may be someone else's commit.
+    if [[ "$CHANGED" == 1 && -n "$OWN_PUSH" ]]; then
+        git update-ref "$OWN_PUSH" "$OID" 2>/dev/null ||
+            echo "git-safe-push: pushed, but could not record it; another push in this round will be refused" >&2
+    fi
     # Local publication evidence: checkout preparation treats commits reachable from
     # refs/tauceti/published/* as published, so pushed work is not mistaken for unfinished source.
     if { [[ "$CHANGED" == 0 ]] || git update-ref "refs/tauceti/published/scope/$SCOPE/${REF#refs/heads/}" "$OID" 2>/dev/null; } &&
@@ -129,16 +167,24 @@ if [[ -n "${TAUCETI_PUSH_SERVICE:-}" ]]; then
     [[ -n "$TOKEN" ]] || infra_die "no GitHub token to authenticate to the bump push service"
     RESPONSE="$(mktemp)" || infra_die "cannot record the service response"
     trap 'rm -f "$PUSH_STATUS" "$RESPONSE"' EXIT
+    # Repeating this round's last push only checks that the branch is still there. The service refuses
+    # expected = tip, and the starting head would let it push over a reset, so name no commit at all.
+    FROM="$EXPECT"
+    [[ "$OWN_HEAD" != "$OID" ]] || FROM="0000000000000000000000000000000000000000"
     BODY="$(printf '{"repository":"%s","pr":%s,"ref":"%s","expected":"%s","tip":"%s","source_repository":"%s","source_ref":"%s"}' \
-        "$REPOSITORY" "$PR" "$BRANCH" "$EXPECT" "$OID" "$STAGING_REPOSITORY" "$SOURCE_REF")"
-    echo "git-safe-push: asking ${TAUCETI_PUSH_SERVICE%/} to advance $BRANCH ${EXPECT:0:12}..${OID:0:12}" >&2
+        "$REPOSITORY" "$PR" "$BRANCH" "$FROM" "$OID" "$STAGING_REPOSITORY" "$SOURCE_REF")"
+    echo "git-safe-push: asking ${TAUCETI_PUSH_SERVICE%/} to advance $BRANCH ${FROM:0:12}..${OID:0:12}" >&2
     # The token reaches curl through its configuration on stdin, never the command line.
     HTTP="$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -sS --max-time 900 -K - \
         -H 'Content-Type: application/json' --data-binary "$BODY" -o "$RESPONSE" -w '%{http_code}' \
         "${TAUCETI_PUSH_SERVICE%/}/bump-push")" || HTTP="${HTTP:-000}"
     DETAIL="$(head -c 2000 "$RESPONSE" 2>/dev/null)"
     case "$HTTP" in
-        200) echo "$DETAIL" >&2; CHANGED=1; published ;;
+        200)
+            echo "$DETAIL" >&2
+            # "already": the branch was at this commit before the request, perhaps by someone else's push.
+            if ! grep -q '"pushed"' "$RESPONSE" || grep -q '"already"' "$RESPONSE"; then OWN_PUSH=""; fi
+            CHANGED=1; published ;;
         409) refused 78 "stale destination ($DETAIL); re-integrate before another push" ;;
         400|403|404|422) refused 79 "the bump push service refused this push: $DETAIL" ;;
         401) refused 77 "the bump push service did not accept this account's token: $DETAIL" ;;

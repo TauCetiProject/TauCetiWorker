@@ -79,8 +79,11 @@ transitively imports an edit of has the same source and imported outputs as at t
 its trace matches the published map and the whole-library build restores it without running Lean;
 what that build compiles is the changed modules and their importers, which is the set above (Lake's
 early cutoff narrows both identically). The changed modules come from the scope calculation, so new
-and untracked files are in; the importers come from the `import` headers of every file Lake's
-`TauCeti.*` glob finds, plus the root module `TauCeti` when it imports one of them. If the published
+and untracked files are in; deleted or renamed library modules (under the ordinary policy with no
+pin, lakefile or non-inventory changes) also stay lazy, seeding the reverse-import walk so every
+surviving module that still imports a deleted module is built and catches the dangling import. The
+importers come from the `import` headers of every file Lake's `TauCeti.*` glob finds, plus the root
+module `TauCeti` when it imports one of them. If the published
 revision is older than the merge base, the whole-library build also recompiles main's own modules
 that changed in between; the change cannot affect those. The axiom and lint phases read only the
 changed modules' artifacts, which this build leaves in place; modules named with `--lint-modules`
@@ -92,7 +95,8 @@ so only the changed modules can change it. It runs after a reused build too, and
 the phase `scoped`.
 
 The whole-library build runs instead, after the same map fetch, when the scope is `full` or `unknown`
-(pins, lakefile, toolchain, policy, deletions, missing history), when a header cannot be read
+for reasons beyond ordinary library module deletions (pins, lakefile, toolchain, non-inventory Lean
+files, broad policy, missing history), when a header cannot be read
 (guillemet names) or a tracked source is missing from the checkout (a sparse clone cannot name its
 importers), when the set would not fit one command line, when module-system is requested and the
 installed Tools cannot scope it (their `module-system --help` does not list `--scoped`; the
@@ -107,8 +111,8 @@ has no `tauceti-public` service, `cache-fetch` after three transfer failures, or
 challenge waits (`LAKE_CACHE_CHALLENGE_BACKOFF`, default `60 120 240` seconds, as `lake-cache-get.sh`)
 are used up. Once the map is fetched, Lake treats an artifact download that fails or is challenged as
 a miss: it compiles the module and `--iofail` stays quiet, so the verdict stays sound and costs
-compile time. The receipt's `phases.build.lazy` records the mode and reason, changed and importer
-counts, the revision the map came from, and the modules Lake `built` and `fetched`;
+compile time. The receipt's `phases.build.lazy` records the mode and reason, changed, deleted and
+importer counts, the revision the map came from, and the modules Lake `built` and `fetched`;
 `built_outside` lists modules compiled outside the set, which also appear when the published revision
 predates the merge base. A download that hangs is not abandoned by Lake, so a lazy build whose log is
 silent for `TAUCETI_VERIFY_LAZY_IDLE_S` seconds (default 1800, `0` for never) is stopped as

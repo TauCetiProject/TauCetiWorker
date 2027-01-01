@@ -216,6 +216,87 @@ def unreadable_namespace_is_an_error_not_an_absent_claim():
             assert "unexpected push error" not in result.stderr, (verb, result.stderr)
 
 
+def list_claims_with_explicit_bare_repository():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        remote = root / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+        env = {
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_CONFIG_COUNT": "3",
+            "GIT_CONFIG_KEY_0": f"url.{remote}.insteadOf",
+            "GIT_CONFIG_VALUE_0": "https://github.com/fixture/claims",
+            "GIT_CONFIG_KEY_1": "protocol.file.allow",
+            "GIT_CONFIG_VALUE_1": "always",
+            "GIT_CONFIG_KEY_2": "safe.bareRepository",
+            "GIT_CONFIG_VALUE_2": "explicit",
+            "CLAIM_REPO": "fixture/claims",
+            "CLAIM_GITDIR": str(root / "scratch.git"),
+            "TAUCETI_WORKER_ID": "fixture-worker",
+        }
+        env.pop("TAUCETI_SOURCE_BINDING", None)
+
+        def claim(*args):
+            return subprocess.run(
+                [REPO / "scripts/claim.sh", *args], env=env, capture_output=True, text=True, timeout=20
+            )
+
+        result = claim("list")
+        assert result.returncode == 0 and result.stdout == "", (result.returncode, result.stderr)
+        result = claim("acquire", "author/fixture/one", "1500")
+        assert result.returncode == 0, (result.returncode, result.stderr)
+        result = claim("list", "author")
+        assert result.returncode == 0 and result.stdout.startswith("author/fixture/one\t"), result
+        assert claim("list", "nothing").stdout == ""
+
+
+def relative_remote_is_resolved_from_the_scratch_repository():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        remote = root / "claims" / "remote.git"
+        caller = root / "elsewhere" / "work"
+        caller.mkdir(parents=True)
+        # What `../remote.git` would name from the caller's directory.
+        wrong = root / "elsewhere" / "remote.git"
+        for path in (remote, wrong):
+            subprocess.run(["git", "init", "-q", "--bare", path], check=True)
+        env = {
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_CONFIG_COUNT": "3",
+            "GIT_CONFIG_KEY_0": "url.../remote.git.insteadOf",
+            "GIT_CONFIG_VALUE_0": "https://github.com/fixture/claims",
+            "GIT_CONFIG_KEY_1": "protocol.file.allow",
+            "GIT_CONFIG_VALUE_1": "always",
+            "GIT_CONFIG_KEY_2": "safe.bareRepository",
+            "GIT_CONFIG_VALUE_2": "explicit",
+            "CLAIM_REPO": "fixture/claims",
+            "CLAIM_GITDIR": str(root / "claims" / "scratch.git"),
+            "TAUCETI_WORKER_ID": "fixture-worker",
+        }
+        env.pop("TAUCETI_SOURCE_BINDING", None)
+
+        def refs(path):
+            command = ["git", "--git-dir", path, "for-each-ref", "--format=%(refname)"]
+            return subprocess.run(command, check=True, capture_output=True, text=True).stdout.split()
+
+        for verb, expected in (("acquire", ["refs/tauceti-claims/author/fixture/one"]), ("release", [])):
+            result = subprocess.run(
+                [REPO / "scripts/claim.sh", verb, "author/fixture/one"],
+                env=env,
+                cwd=caller,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            assert result.returncode == 0, (verb, result.returncode, result.stderr)
+            assert refs(remote) == expected, (verb, refs(remote))
+            assert refs(wrong) == [], (verb, refs(wrong))
+
+
 def simultaneous_claim_creates_select_one_worker():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -266,6 +347,90 @@ def simultaneous_claim_creates_select_one_worker():
         hook.write_text("#!/bin/sh\nexit 1\n")
         rejected = acquire("third", "branch/456")
         assert rejected.returncode == 2, rejected.stderr
+
+
+def acquire_from_shared_scratch(root, after, then):
+    """Acquire branch/123 through the scratch repository root/scratch.git, which another worker is
+    writing. `sleep` only counts, and the call number `after` runs `then`: what the other one does
+    meanwhile. Returns the result, the number of sleeps, and the leases at each remote."""
+    sleeps, shim = root / "sleeps", root / "bin"
+    remotes = {name: root / f"{name}.git" for name in ("claims", "previous")}
+    for remote in remotes.values():
+        subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+    shim.mkdir()
+    sleep = shim / "sleep"
+    sleep.write_text(f'#!/bin/sh\necho >>"{sleeps}"\n[ "$(wc -l <"{sleeps}")" -ne {after} ] || {then}\n')
+    sleep.chmod(0o755)
+    settings = [(f"url.{remote}.insteadOf", f"https://github.com/fixture/{name}") for name, remote in remotes.items()]
+    settings.append(("protocol.file.allow", "always"))
+    env = {
+        **os.environ,
+        "PATH": f"{shim}{os.pathsep}{os.environ['PATH']}",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_CONFIG_COUNT": str(len(settings)),
+        **{f"GIT_CONFIG_KEY_{i}": key for i, (key, _) in enumerate(settings)},
+        **{f"GIT_CONFIG_VALUE_{i}": value for i, (_, value) in enumerate(settings)},
+        "CLAIM_REPO": "fixture/claims",
+        "TAUCETI_WORKER_ID": "second",
+        "CLAIM_GITDIR": str(root / "scratch.git"),
+    }
+    result = subprocess.run(
+        [REPO / "scripts/claim.sh", "acquire", "branch/123", "1500"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    leases = {
+        name: subprocess.run(
+            ["git", "-C", remote, "for-each-ref", "--format=%(refname)"], capture_output=True, text=True, check=True
+        ).stdout.split()
+        for name, remote in remotes.items()
+    }
+    return result, len(sleeps.read_text().splitlines()) if sleeps.exists() else 0, leases
+
+
+def a_half_made_scratch_repository_is_waited_for():
+    """Workers on one host share claim.sh's scratch repository, and one may find its directory before
+    another's `git init` has filled it. It looks ten times, `sleep`ing in between, before it fails. It
+    never takes a repository around that directory for the scratch repository."""
+    for made_after, expected in ((3, (0, 3)), (0, (2, 10))):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scratch, around = root / "scratch.git", "https://github.com/fixture/around"
+            subprocess.run(["git", "init", "-q", root], check=True)
+            subprocess.run(["git", "-C", root, "remote", "add", "origin", around], check=True)
+            scratch.mkdir()
+            result, slept, _ = acquire_from_shared_scratch(root, made_after, f'exec git init -q --bare "{scratch}"')
+            assert (result.returncode, slept) == expected, (made_after, result.returncode, slept, result.stderr)
+            origin = subprocess.run(
+                ["git", "-C", root, "config", "remote.origin.url"], capture_output=True, text=True, check=True
+            )
+            assert origin.stdout.strip() == around, origin.stdout
+
+
+def a_locked_scratch_repository_never_sends_a_claim_to_its_previous_origin():
+    """Another writer can hold the scratch repository's config lock. A claim then waits to correct an
+    origin that names another repository, and fails if it cannot: its peers would not see a lease
+    there. An origin that is already right needs no write."""
+    for origin, freed_after, expected, leases in (
+        ("previous", 0, (2, 10), {"claims": [], "previous": []}),
+        ("previous", 3, (0, 3), {"claims": ["refs/tauceti-claims/branch/123"], "previous": []}),
+        ("claims", 0, (0, 0), {"claims": ["refs/tauceti-claims/branch/123"], "previous": []}),
+    ):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scratch = root / "scratch.git"
+            subprocess.run(["git", "init", "-q", "--bare", scratch], check=True)
+            url = f"https://github.com/fixture/{origin}"
+            subprocess.run(["git", "-C", scratch, "remote", "add", "origin", url], check=True)
+            lock = scratch / "config.lock"
+            lock.touch()
+            result, slept, found = acquire_from_shared_scratch(root, freed_after, f'rm "{lock}"')
+            case = (origin, freed_after, result.returncode, slept, found, result.stderr)
+            assert (result.returncode, slept) == expected, case
+            assert found == leases, case
 
 
 def heartbeat_child_uses_selected_repo():
@@ -706,7 +871,17 @@ fails = sum(
             "an unreadable claim namespace is an error, not an absent claim",
             unreadable_namespace_is_an_error_not_an_absent_claim,
         ),
+        ("list works with safe.bareRepository=explicit", list_claims_with_explicit_bare_repository),
+        (
+            "a relative remote is resolved from the scratch repository",
+            relative_remote_is_resolved_from_the_scratch_repository,
+        ),
         ("simultaneous claim creation has one winner and one collision", simultaneous_claim_creates_select_one_worker),
+        ("a scratch repository another worker is making is waited for", a_half_made_scratch_repository_is_waited_for),
+        (
+            "a locked scratch repository never sends a claim to its previous origin",
+            a_locked_scratch_repository_never_sends_a_claim_to_its_previous_origin,
+        ),
         ("heartbeat child inherits the selected repository", heartbeat_child_uses_selected_repo),
         ("git-safe-push scopes its lease check to the selected repository", safe_push_scopes_claim_repo),
         ("the push and PR wrappers check the claim as its owner", wrappers_check_the_claim_as_its_owner),

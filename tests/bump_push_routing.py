@@ -169,18 +169,19 @@ with tempfile.TemporaryDirectory() as tmp:
         'printf "%s\\n" "$*" >> "$FAKE_CURL_ARGV"\n'
         'cat > "$FAKE_CURL_STDIN"\n'
         'while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift ;; --data-binary) printf "%s" "$2" > "$FAKE_CURL_BODY"; shift ;; esac; shift; done\n'
-        'printf \'{"pushed": true}\' > "$out"\n'
+        'printf "%s" "$FAKE_ANSWER" > "$out"\n'
         'printf "%s" "$FAKE_STATUS"\n'
     )
     (bin_dir / "curl").chmod(0o755)
 
-    def safe_push(status, scope):
+    def safe_push(status, scope, answer='{"pushed": true}'):
         env = {
             **os.environ,
             **GIT_ENV,
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "GH_TOKEN": "ghp_secret_token",
             "FAKE_STATUS": status,
+            "FAKE_ANSWER": answer,
             "FAKE_CURL_ARGV": str(tmp / "argv"),
             "FAKE_CURL_STDIN": str(tmp / "stdin"),
             "FAKE_CURL_BODY": str(tmp / "body"),
@@ -227,6 +228,24 @@ with tempfile.TemporaryDirectory() as tmp:
         "source_repository": "fleet/TauCeti",
         "source_ref": "tauceti-bump-push/9",
     }
+    # "already" may be someone else's push: it is published as before, but not this round's own.
+    for scope, answer in (("already", '{"pushed": true, "already": true}'), ("garbled", "<html>")):
+        assert safe_push("200", scope, answer).returncode == 0
+        assert ref(f"refs/tauceti/published/scope/{scope}/{branch}"), scope
+    # A later push of the same round asks to advance from the round's own first one; a round that
+    # pushed nothing still asks from the head it started from.
+    (work / "a").write_text("3\n")
+    run_git(work, "commit", "-qam", "second repair")
+    for scope, head in (
+        ("stale", expected),
+        ("uncertain", expected),
+        ("already", expected),
+        ("garbled", expected),
+        ("ok", tip),
+    ):
+        assert safe_push("200", scope).returncode == 0
+        body = json.loads((tmp / "body").read_text())
+        assert (body["expected"], body["tip"]) == (head, run_git(work, "rev-parse", "HEAD")), scope
     # An incomplete routing never reaches the service.
     (tmp / "argv").unlink()
     result = subprocess.run(

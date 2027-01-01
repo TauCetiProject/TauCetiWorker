@@ -519,6 +519,69 @@ class SignatureTests(Fixture):
                 s.signature(self.cwd, self.env, closure)
 
 
+class CapabilityProbeTests(unittest.TestCase):
+    """A probe that ran out of time has not answered; a probe that answered is final."""
+
+    def probe(self, *answers):
+        """`capability` with the overlay command answering in turn: `None` runs out of time, a return
+        code answers with the lower left alone, and "poison" answers after writing through to it."""
+        answers, directories, self.limits = list(answers), [], []
+
+        def run(command, **options):
+            upper, lower = Path(command[-2]), Path(command[-1])
+            directories.append(upper.parent)
+            self.limits.append(options["timeout"])
+            self.assertEqual((lower / "probe").read_text(), "shared")
+            self.assertFalse((upper / "probe").exists(), "a retry reused the directory of a killed probe")
+            answer = answers.pop(0)
+            if answer is None:
+                (upper / "probe").write_text("private")  # a killed probe can have got this far
+                raise subprocess.TimeoutExpired(command, options["timeout"])
+            if answer == "poison":
+                (lower / "probe").write_text("poison")
+                return subprocess.CompletedProcess(command, 0, b"", b"")
+            if answer == 0:
+                (upper / "probe").write_text("private")
+            return subprocess.CompletedProcess(command, answer, b"", b"fixture refusal")
+
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(s.platform, "system", return_value="Linux"),
+            patch.object(s.shutil, "which", return_value="/usr/bin/bwrap"),
+            patch.object(s, "overlay_command", return_value=["bwrap"]),
+            patch.object(s.subprocess, "run", side_effect=run),
+        ):
+            ok, reason = s.capability(root)
+            self.assertEqual(os.listdir(root), [], "a probe directory was left behind")
+        self.assertEqual(answers, [], "the probe stopped before its last scripted answer")
+        self.assertEqual(len(set(directories)), len(directories))
+        return ok, reason, len(directories)
+
+    def test_a_probe_that_ran_out_of_time_is_tried_again(self):
+        ok, reason, runs = self.probe(None, 0)
+        self.assertTrue(ok, reason)
+        self.assertEqual(runs, 2)
+
+    def test_a_host_that_never_answers_is_reported_as_busy_not_as_incapable(self):
+        ok, reason, runs = self.probe(*[None] * s.PROBE_TRIES)
+        self.assertFalse(ok)
+        self.assertEqual(self.limits, [s.PROBE_SECONDS] * s.PROBE_TRIES)
+        self.assertIn("too busy", reason)
+        self.assertNotIn("unavailable", reason)
+        self.assertFalse(reason.startswith("isolation failure"))
+
+    def test_an_answer_is_final_also_after_a_timeout(self):
+        for answers, expected in (
+            ([1], "rootless OverlayFS probe failed: fixture refusal"),
+            (["poison"], "isolation failure"),
+            ([None, 1], "rootless OverlayFS probe failed: fixture refusal"),
+        ):
+            ok, reason, runs = self.probe(*answers)
+            self.assertFalse(ok)
+            self.assertEqual(runs, len(answers))
+            self.assertTrue(reason.startswith(expected), reason)
+
+
 class PreparationTimeoutTests(Fixture):
     """A Lean probe timeout under the real view() reaches activity as no progress (tauchonki, 15 Dec)."""
 

@@ -6,6 +6,7 @@ inventory remains read-only; worker_survey adds native review and repair selecti
 
 from __future__ import annotations
 
+import os
 import random
 from dataclasses import asdict, dataclass
 
@@ -14,7 +15,15 @@ from tauceti_tools.forge import Incomplete, RepositoryRef
 from . import net_connect, peer_claims
 from .constants import MERGEABILITY_CHECKS, REFRESH_DEADLINE_S, REFRESH_FAILURE_LIMIT, REFRESH_LOCK_WAIT_S
 from .source_identity import SourceActor, maintains_author
-from .survey import PRInfo, Survey, bucket_status_labels, has_priority_label, priority_labels, roadmap_open_count
+from .survey import (
+    PRInfo,
+    Survey,
+    bucket_status_labels,
+    has_priority_label,
+    own_branch,
+    priority_labels,
+    roadmap_open_count,
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -252,7 +261,7 @@ def inventory_survey(cfg, source, *, roadmap, skip, deep, stages, numbers, count
     result._inventory_fallback_age = fallback.get("age")
     if count_all_roadmaps:
         result._automatic_open_count = roadmap_open_count(
-            [p for p in prs if not p.is_draft and result.authored(p)], "auto", skip
+            [p for p in prs if not p.is_draft and result.authored(p) and own_branch(p)], "auto", skip
         )
     if deep:
         prs = [p for p in prs if (p.number in numbers if numbers else result.covers_inventory(p))]
@@ -266,7 +275,7 @@ def inventory_survey(cfg, source, *, roadmap, skip, deep, stages, numbers, count
             and {label.lower() for label in p.labels} & {"keep", "hold", "wip", "human", "on-hold", "do-not-close"}
         )
     ]
-    result._mine_open_prs = [p for p in nondraft if result.authored(p)]
+    result._mine_open_prs = [p for p in nondraft if result.authored(p) and own_branch(p)]
     result.rescope_roadmap()
     result.n_open_nondraft = len(nondraft)
     result.status_labels, result.n_status_unlabeled = bucket_status_labels(
@@ -408,10 +417,22 @@ def refresh_index(rs, entries):
 
 
 def worker_survey(
-    cfg, source, rs, counters, *, roadmap, skip, deep, stages, numbers, count_all_roadmaps, umbrella=None
+    cfg,
+    source,
+    rs,
+    counters,
+    *,
+    roadmap,
+    skip,
+    deep,
+    stages,
+    numbers,
+    count_all_roadmaps,
+    umbrella=None,
+    progress=None,
 ):
     """Schedule review and owned-branch repair without asserting native CI authority."""
-    from .survey import classify_survey
+    from .survey import _report_progress, classify_survey
 
     result = inventory_survey(
         cfg,
@@ -458,6 +479,8 @@ def worker_survey(
         resolved = {}
         ambiguous = [pr for pr in (_tended(result) if resolve else ()) if pr.mergeable == "UNKNOWN"]
         random.shuffle(ambiguous)
+        if ambiguous:
+            _report_progress(progress, "checking mergeability")
         for pr in ambiguous if numbers else ambiguous[:MERGEABILITY_CHECKS]:
             # Advisory: the workers on this host share one answer per head (`source_mergeability`).
             resolved[pr.number] = resolver(source, cfg.state, pr.number, pr.head_oid, shared=True)
@@ -467,6 +490,7 @@ def worker_survey(
             replace(pr, mergeable=resolved[pr.number]) if pr.number in resolved else pr for pr in result.open_prs
         ]
         if deep and callable(getattr(type(rs), "cache_only", None)):
+            _report_progress(progress, "checking review state")
             result.detail_reads, result.detail_deferred = refresh_index(
                 rs,
                 index_order(
@@ -490,8 +514,17 @@ def worker_survey(
                 supports_external_repair=False,
                 pending=pending,
                 explicit_targets=bool(numbers),
+                progress=progress,
             )
         result.omit_stale_totals()  # classification recounts the totals from every listed row
+    # An audit belongs to no source, so one source offers it: GitHub's survey where the worker has one.
+    if deep and "audit" in stages and os.environ.get("TAUCETI_WORKER_FORGES") == "forgejo":
+        from .audit_round import audit_due
+        from .survey import Candidate
+
+        due, reason = audit_due(cfg, counters)
+        kind = result.kind("audit")
+        (kind.actionable if due else kind.suppressed).append(Candidate(0, "", reason))
     for stage in ("rebase", "review", "fix", "fix-ci", "bump", "lint-repair"):
         kind = result.kind(stage)
         for candidate in kind.actionable + kind.suppressed:
