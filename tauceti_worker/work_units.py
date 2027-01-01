@@ -1410,11 +1410,13 @@ def log_round_file_changes(cfg: Config, pre_head: str | None) -> None:
     # A rebase detaches HEAD; on a branch, its state is left from an earlier round. `git am` also uses
     # rebase-apply, without the `rebasing` file, but only adds commits to HEAD, so those can be listed.
     # The state stays until `git rebase --continue`, which a round that commits its last resolution
-    # itself never runs: the rebase is unfinished only with changes to commit or commits to replay.
+    # itself never runs: the rebase is unfinished only with changes to commit or commits to replay. Nor
+    # is it when HEAD contains `pre_head`, as after giving it up: then no commit of the PR is missing.
     paths = ("rev-parse", "--git-path", "rebase-merge", "--git-path", "rebase-apply/rebasing")
     rebasing = (
         bool(pre_head and not git("symbolic-ref", "-q", "HEAD"))
         and any(os.path.exists(cfg.checkout / path) for path in git(*paths).splitlines())
+        and git("merge-base", pre_head, "HEAD").strip() != pre_head
         and (
             bool(git("status", "--porcelain", "-uno").strip())
             or any(ln.strip() and not ln.startswith("#") for ln in state("rebase-merge/git-rebase-todo"))

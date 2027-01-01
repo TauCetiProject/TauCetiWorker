@@ -302,12 +302,6 @@ def dispatched_rounds(root: Path, worktrees: str):
     expect("a rebase left at a conflict", rounds.round("rebase", ["rebase -q origin/main"], pr=7), None, stopped)
     expect_note(True)
     expect(
-        "the next round, whatever is left of that rebase",
-        rounds.round("fix", [{"next.txt": "n\n"}, *commit], pr=8),
-        ["next.txt"],
-    )
-    expect_note(False)
-    expect(
         "a rebase with the apply backend left at a conflict",
         rounds.round("rebase", ["rebase --quit", "rebase -q --apply origin/main"], pr=7),
         None,
@@ -327,22 +321,40 @@ def dispatched_rounds(root: Path, worktrees: str):
             expect(f"a rebase {backend} {name}", rounds.round("rebase", steps, pr=7), ["shared.txt | conflict"])
             expect_note(False)
     rounds.play(rounds.origin, ["checkout -q pr-7", {"last.txt": "3\n"}, *commit, "checkout -q main"])
+    amend = [{"next.txt": "n\n"}, "add -A", "commit -q --amend --no-edit"]  # HEAD no longer contains the PR's head
     for backend in ("--merge", "--apply"):
-        steps = ["rebase --quit", f"rebase -q {backend} origin/main", *committed]
-        expect(f"a rebase {backend} with a commit left to replay", rounds.round("rebase", steps, pr=7), None)
+        start = ["rebase --quit", f"rebase -q {backend} origin/main"]
+        give_up = [("reset", "-q", "--hard", rounds.head(7)), "merge -q --no-edit origin/main"]
+        expect(
+            f"a rebase {backend} given up with a commit left to replay",
+            rounds.round("rebase", [*start, *give_up, *committed], pr=7),
+            ["shared.txt | conflict"],
+        )
+        expect_note(False)
+        name = f"a rebase {backend} with a commit left to replay"
+        expect(name, rounds.round("rebase", [*start, *committed], pr=7), None)
         expect_note(True)
+        # A clone keeps that rebase's state.
+        expect("the next round, on its own branch", rounds.round("fix", amend, pr=8), ["next.txt"])
+        expect_note(False)
     rounds.play(rounds.origin, ["checkout -q pr-7", "reset -q --hard HEAD~1", "checkout -q main"])
 
     patches = str(root / "patches")
     export = ("format-patch", "-q", "-2", "--numbered-files", "-o", patches, "origin/pr-7")
     expect(
-        "patches applied up to a conflict",
+        "an amended commit with patches applied up to a conflict",
         rounds.round(
             "fix",
-            ["rebase --quit", "checkout -q --detach", export, ("am", "-q", "-3", f"{patches}/1", f"{patches}/2")],
+            [
+                "rebase --quit",
+                "checkout -q --detach",
+                *amend,
+                export,
+                ("am", "-q", "-3", f"{patches}/1", f"{patches}/2"),
+            ],
             pr=8,
         ),
-        ["first.txt"],
+        ["first.txt", "next.txt"],
         stopped,
     )
     expect_note(False)
