@@ -20,7 +20,15 @@ from tauceti_tools.roadmap_labels import label_key
 
 from . import incidents, peer_claims
 from .bump_push import service as bump_push_service
-from .config import Config, log, progress_skip, progress_strategy, roadmap_only, roadmap_skip
+from .config import (
+    Config,
+    log,
+    own_branches,
+    progress_skip,
+    progress_strategy,
+    roadmap_only,
+    roadmap_skip,
+)
 from .config import max_open_prs as configured_max_open_prs
 from .constants import (
     AUTO_STAGES,
@@ -257,8 +265,8 @@ def _file_review_candidate(sv, counters, p, c) -> None:
         reason = f"review errored {c.attempts} times without completing a review"
         sv.review_capped.append(p.number)
         # The fleet's own PRs close at the cap (a model-free unit, dispatch -> _close_review_capped_pr);
-        # anyone else's just get no more review rounds from this host.
-        if owns_pr(sv, p) and counters.read(review_cap_close_key(p.number)) <= time.time():
+        # anyone else's, or one outside TAUCETI_OWN_BRANCHES, just get no more review rounds from this host.
+        if owns_pr(sv, p) and own_branch(p) and counters.read(review_cap_close_key(p.number)) <= time.time():
             sv.reviewable.actionable.append(replace(c, reason=reason, close_at_review_cap=True))
             return
     else:
@@ -435,6 +443,8 @@ class Candidate:
     rebase_budget_key: str = ""  # immutable budget chosen by this survey, including its verified progress epoch
     budget_unread: bool = False  # attempts set to the cap only because the stored count could not be read
     foreign_repair_base: str = ""  # explicit one-PR operator scope; never adds the fork to other stages
+    import_repair: bool = False  # keep ordinary CI on every publication from the import-only route
+    live_conflict: bool = False  # set only by dispatch's fresh check of the selected head
     bump_integration_failure: bool = False
     bump_pending: bool = False  # an automatic bump taken before its build finished
     automatic_bump: bool = False  # the review bot's own bump PR, whose red head has unlimited rounds
@@ -456,6 +466,8 @@ class Candidate:
     )  # current claimed-PR baseline; never persisted
     # A roadmap round's finding that its item is already in the library (credit_findings.Finding).
     credit_finding: object | None = field(default=None, repr=False, compare=False)
+    # The checkout's HEAD once this round had prepared it, before its agent started.
+    round_base: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -490,6 +502,7 @@ class Survey:
     bump: WorkKind = field(default_factory=lambda: WorkKind("bump"))  # broken bump-mathlib PRs
     lint_repair: WorkKind = field(default_factory=lambda: WorkKind("lint-repair"))  # full-lint repair PRs
     progress: WorkKind = field(default_factory=lambda: WorkKind("progress"))  # a roadmap report is due
+    audit: WorkKind = field(default_factory=lambda: WorkKind("audit"))  # a section audit may run
     overlap_scan: WorkKind = field(default_factory=lambda: WorkKind("overlap-scan"))
     overlap_fix: WorkKind = field(default_factory=lambda: WorkKind("overlap-fix"))
     me_login: str = ""
@@ -575,6 +588,7 @@ class Survey:
             "bump": self.bump,
             "lint-repair": self.lint_repair,
             "progress": self.progress,
+            "audit": self.audit,
             "overlap-scan": self.overlap_scan,
             "overlap-fix": self.overlap_fix,
         }[name]
@@ -1021,6 +1035,11 @@ def _umbrella_reader(read_survey, umbrella):
     return read
 
 
+def _report_progress(progress, stage: str) -> None:
+    if progress is not None:
+        progress(stage)
+
+
 def survey(
     cfg: Config,
     gh: GitHub,
@@ -1034,6 +1053,7 @@ def survey(
     count_all_roadmaps=False,
     cached_only=False,
     umbrella=None,
+    progress=None,
 ) -> Survey:
     """Classify relevant open PRs per enabled work-kind, without writes or model work.
 
@@ -1058,7 +1078,7 @@ def survey(
         from .source_survey import inventory_survey, worker_survey
 
         consumer = worker_survey if getattr(gh, "worker_capable", False) is True else inventory_survey
-        runtime = {"rs": rs, "counters": counters} if consumer is worker_survey else {}
+        runtime = {"rs": rs, "counters": counters, "progress": progress} if consumer is worker_survey else {}
         return consumer(
             cfg,
             gh,
@@ -1075,6 +1095,7 @@ def survey(
     if seed := getattr(rs, "seed_survey", None):
         seed()
     try:
+        _report_progress(progress, "surveying open PRs")
         from .github_state import read_survey
 
         if sv.umbrella is not None:
@@ -1124,14 +1145,27 @@ def survey(
         sv.errors.append(str(e))
         return sv
     prs = [PRInfo.from_json(d) for d in raw]
+    own = own_branches()
     if count_all_roadmaps:
-        counts = getattr(compact, "author_counts", None)
-        all_prs = prs if not available else ([] if counts is not None else [PRInfo.from_json(d) for d in gh.open_prs()])
+        # The compact survey's per-author totals carry no branch names, so a branch scope counts
+        # from the open-PR listing.
+        totals = getattr(compact, "author_counts", None)
+        counts = None if own else totals
+        all_prs = prs if not available else []
+        if available and counts is None:
+            try:
+                all_prs = [PRInfo.from_json(d) for d in gh.open_prs()]
+            except GitHubError as e:
+                if not own:
+                    raise
+                # The login's unscoped total bounds the scoped count; with neither, author nothing.
+                counts = {me(): totals.get(me(), 0) if totals is not None else sv.max_open_prs}
+                log(f"Open-PR listing unavailable; bounding the branch-scoped authoring count ({e})")
         sv._automatic_open_count = (
             counts.get(me(), 0)
             if counts is not None
             else roadmap_open_count(
-                [p for p in all_prs if not p.is_draft and p.author == me()], "auto", sv.roadmap_skip
+                [p for p in all_prs if not p.is_draft and p.author == me() and own_branch(p)], "auto", sv.roadmap_skip
             )
         )
     if deep:
@@ -1153,6 +1187,7 @@ def survey(
         compact=compact,
         cached_only=cached_only,
         allow_queue_owned=bool(numbers),
+        progress=progress,
     )
     if deep:
         from .github_transport import event
@@ -1172,6 +1207,12 @@ def survey(
     return sv
 
 
+def own_branch(pr: PRInfo) -> bool:
+    """Whether `TAUCETI_OWN_BRANCHES` leaves this PR's head branch to this worker's maintenance."""
+    own = own_branches()
+    return own is None or own.search(pr.head_ref) is not None
+
+
 def classify_survey(
     cfg,
     gh,
@@ -1187,6 +1228,7 @@ def classify_survey(
     supports_external_repair=True,
     pending=None,
     allow_queue_owned=False,
+    progress=None,
 ):
     """One scheduling policy over normalized inventory and source capabilities.
 
@@ -1214,11 +1256,12 @@ def classify_survey(
     ]
     me_login = sv.me_login or me()
     sv.me_login = me_login
-    mine = [p for p in nondraft if sv.authored(p)]
+    maintained = [p for p in nondraft if own_branch(p)]
+    mine = [p for p in maintained if sv.authored(p)]
     # Tend our own PRs, plus bot PRs hosted on canonical when this identity can push there. Only query
     # that permission while such a bot PR is open; an unknown result skips optional bot work this round.
     bot_on_canonical = bool(enabled & {"rebase", "fix", "fix-ci", "bump", "lint-repair"}) and any(
-        p.author_is_bot and p.head_owner == TAUCETI_OWNER for p in nondraft
+        p.author_is_bot and p.head_owner == TAUCETI_OWNER for p in maintained
     )
     tend_bot = supports_external_repair and bot_on_canonical and can_push(TAUCETI) is True
     # Without push access, automatic bumps can still be tended when the queue service pushes their
@@ -1226,7 +1269,7 @@ def classify_survey(
     tend_bumps = tend_bot or (supports_external_repair and bot_on_canonical and bool(bump_push_service()))
     tended = [
         p
-        for p in nondraft
+        for p in maintained
         if (
             sv.owns(p)
             or (tend_bot and p.author_is_bot and p.head_owner == TAUCETI_OWNER)
@@ -1279,18 +1322,25 @@ def classify_survey(
             and p.mergeable != "CONFLICTING"
             and "needs-rebase" in labels
             and not facts.get(p.number, {}).get("issue_complete")
+            and not isinstance(gh, GitHub)
         ):
             gaps.add(p.number)
             continue
-        handoff = foreign or (
-            p.mergeable != "CONFLICTING"
-            and "needs-rebase" in labels
-            and (
-                p.head_oid in rs._survey_facts[p.number]["rebase_heads"]
-                if getattr(rs, "_survey_facts", {}).get(p.number, {}).get("issue_complete")
-                else gh.rebase_requested(p.number, p.head_oid)
-            )
-        )
+        handoff = foreign
+        pending_handoff = False
+        if not foreign and p.mergeable != "CONFLICTING" and "needs-rebase" in labels:
+            compact = getattr(rs, "_survey_facts", {}).get(p.number, {})
+            handoff = compact.get("issue_complete") and p.head_oid in compact["rebase_heads"]
+            # Old compact records deliberately omit import-specific requests. A negative
+            # generic match cannot rule them out. Planning-only passes may not go online.
+            if not handoff and (not compact.get("issue_complete") or isinstance(gh, GitHub)):
+                if cached_only:
+                    gaps.add(p.number)
+                    # The cache is a scheduling hint only. Dispatch requires a fresh
+                    # exact-head request (or an independently verified Git conflict).
+                    pending_handoff = handoff = True
+                else:
+                    handoff = gh.rebase_requested(p.number, p.head_oid)
         # Healthy tended PRs must be observed too: they replenish the budget
         # before a later main change makes them conflicting again. Test doubles
         # without persistent state retain the legacy counter interface.
@@ -1317,7 +1367,11 @@ def classify_survey(
         if p.mergeable != "CONFLICTING":
             if not handoff:
                 continue
-            reason = "authenticated request for integration repair"
+            reason = (
+                "check integration repair request"
+                if pending_handoff
+                else "authenticated request for integration repair"
+            )
         c = Candidate(p.number, p.head_oid, reason)
         if foreign:
             c.foreign_repair_base = integration
@@ -1375,6 +1429,8 @@ def classify_survey(
         else:
             sv.reviewable.actionable.append(c)
 
+    if deep and enabled & {"review", "fix"}:
+        _report_progress(progress, "checking review state")
     scope = peer_claims.scope_of(gh)
     for p in nondraft if "review" in enabled else []:
         if {label.lower() for label in p.labels} & {"hold", "wip", "human", "on-hold"}:
@@ -1420,6 +1476,17 @@ def classify_survey(
                     partial_history=True,
                 )
                 _file_review_candidate(sv, counters, p, c)
+            elif "awaiting-author" in p.labels:
+                # Its writer waits while an author contest is unanswered, so offer a known one here.
+                # Missing review comments cannot make a reply that was found less real, but only a
+                # complete issue-comment history says which scoreboard is newest and what it answered.
+                covered = facts.get(p.number, {})
+                reply = covered.get("contest") if covered.get("issue_complete") else None
+                if reply and rs.ledger_clean_head(p.number) == p.head_oid:
+                    m = rs.gh_meta(p.number)
+                    through = m.data.get("replies_through")
+                    if isinstance(through, int) and reply["id"] > through:
+                        file_contest(p, reply, m)
             continue
         m = rs.gh_meta(p.number)
         if m.provenance == "deferred":
@@ -1658,14 +1725,24 @@ def classify_survey(
         if not any(u.get("overlap") for u in project.raw.get("upstreams", [])):
             enabled -= {"overlap-scan", "overlap-fix"}
     if deep and "progress" in enabled:
+        _report_progress(progress, "checking roadmap progress")
         due, reason = progress_due(cfg, counters)
         c = Candidate(0, "", reason or "progress report")
         (sv.progress.actionable if due else sv.progress.suppressed).append(c)
+    if deep and "audit" in enabled:
+        from .audit_round import audit_due
+
+        due, reason = audit_due(cfg, counters)
+        (sv.audit.actionable if due else sv.audit.suppressed).append(Candidate(0, "", reason))
 
     if deep and enabled & {"overlap-scan", "overlap-fix"}:
+        _report_progress(progress, "checking overlaps")
         from .overlaps import survey_overlaps
 
-        survey_overlaps(cfg, gh, sv)
+        if progress is not None:
+            survey_overlaps(cfg, gh, sv, progress=progress)
+        else:
+            survey_overlaps(cfg, gh, sv)
     sv.discovery_gaps = len(gaps)
     sv.discovery_gap_prs = sorted(gaps)
     mark_priority_reviews(sv)
@@ -1733,6 +1810,7 @@ LANDING_TIERS = {
     "rebase": 1,
     "lint-repair": 2,
     "progress": 2,
+    "audit": 2,
     "fix-ci": 2,
     "fix": 2,
     "review": 3,

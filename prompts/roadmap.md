@@ -31,9 +31,13 @@ Once you have settled on a target, derive a short stable id for it and claim it 
 - **Target id:** `<slug>` = the target's most identifying phrase (its declaration name if it has one, else the key noun phrase of its statement/docstring), lowercased with every run of non-alphanumeric characters replaced by a single `-`. Keep it short and deterministic — another agent picking the *same* target should produce the *same* slug. Example: "the Galois group of a multiquadratic field is (ℤ/2)ⁿ" → `galois-group-multiquadratic-z2n`.
 - **Claim it:**
   ```
-  "__BIN__/claim.sh" acquire "author/<target-roadmap>/<slug>"
+  "__BIN__/claim.sh" acquire "author/<target-roadmap>/<slug>" __CLAIM_LEASE__
   ```
   Exit `0` = it's yours, proceed. Exit `1` = another agent already holds it — pick a DIFFERENT target and claim that instead. Exit `2` = the claim could not be registered (the worker's claim namespace, shared with other workers or in your fork, is unreachable); stop without building or opening a PR and say so in one line. Every other worker on this host is likely seeing the same error at the same moment, and an unclaimed target is how several of them would author it at once; the worker retries later.
+- **Keep it only while you work on it.** `__CLAIM_LEASE__` is the claim's lifetime in seconds, at least as long as a round can last: nothing renews it, and a shorter one lapses while you build, which lets another worker author the same target. If you give the target up before opening a PR (you switch to another target, or you retreat without a PR), release it at once, so that it is not kept from other workers for hours:
+  ```
+  "__BIN__/claim.sh" release "author/<target-roadmap>/<slug>"
+  ```
 - **Record it in the PR body** (required — the PR will be rejected without it): include the exact line
   ```
   <!--tauceti-target:v1 {"focus":"<target-roadmap>","id":"<slug>"}-->
@@ -102,7 +106,7 @@ You author from **your own fork** of TauCetiProject/TauCeti (`__FORK__/TauCeti`)
   ```
   "__BIN__/gh-safe-pr-create" --repo TauCetiProject/TauCeti --base main --head __FORK__:roadmap/<short-slug>-__WORKERID__ --title "feat: <subject>" --body-file <file>
   ```
-  Do NOT run a raw `gh pr create`. The PR body opens with a paragraph beginning "This PR …" in imperative present, cites the exact roadmap target, includes a standalone `Roadmap: <target-roadmap>` line (using the canonical top-level directory, never `any`), and, after an upstream switch, a standalone `Consumer roadmap: <designated-roadmap>` line plus the explicit dependency edge. When `.github/pull_request_template.md` has a `Quality pass:` block, the body carries it completed, one line per check in the template's format (the block is a line and a list, not a heading). It **includes the `<!--tauceti-target:v1 …-->` marker from the claim step** (the wrapper rejects the PR without it), names any Mathlib infrastructure you vendored (with attribution), has no section headings other than a `### Roadmap report` section, and ends with `🤖 Prepared with __AGENT__`. Title `feat: <subject>`.
+  Do NOT run a raw `gh pr create`. The PR body opens with a paragraph beginning "This PR …" in imperative present, cites the exact roadmap target, includes a standalone `Roadmap: <target-roadmap>` line (using the canonical top-level directory, never `any`), and, after an upstream switch, a standalone `Consumer roadmap: <designated-roadmap>` line plus the explicit dependency edge. Every other roadmap cited as `<Area>/README.md`, `<Area>/Suggested.lean`, or `TauCetiRoadmap/<Area>` in the body must also have its own standalone `Consumer roadmap: <Area>` line (or omit the `/README.md` path), or the labeler assigns `roadmap/Unknown` (and `gh-safe-pr-create` rejects the body). When `.github/pull_request_template.md` has a `Quality pass:` block, the body carries it completed, one line per check in the template's format (the block is a line and a list, not a heading). It **includes the `<!--tauceti-target:v1 …-->` marker from the claim step** (the wrapper rejects the PR without it), names any Mathlib infrastructure you vendored (with attribution), has no section headings other than a `### Roadmap report` section, and ends with `🤖 Prepared with __AGENT__`. Title `feat: <subject>`.
 - On Forgejo the wrapper settles an unconfirmed create itself, and its answer is final: a printed PR URL means the PR is open. Follow what its message says (at most one more run); never poll `gh pr list` or loop with `sleep` around it. If the PR could not be confirmed, report the pushed branch and the wrapper's message; the worker checks the branch for a PR after the round.
 
 ## Report a submitted PR

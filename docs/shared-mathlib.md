@@ -17,6 +17,8 @@ also accepts an `expires_at` UTC epoch with `expiry_mode` (default `required`).
 Run `tauceti doctor` to exercise Linux user namespaces, bubblewrap overlay support and
 private copy-up, in the pool, as a round does first. No root daemon is required. A host
 without them runs no rounds that need Mathlib; the reason names the administrator action.
+A probe that gets no answer within 30 seconds is tried once more; a host that still does
+not answer is reported as too busy, not as unable to share.
 `doctor` creates the pool directory if it is missing. The Docker deployment cannot
 run these rounds: see [Rounds that need Mathlib](docker.md#rounds-that-need-mathlib).
 

@@ -1548,8 +1548,12 @@ class Canonical(unittest.TestCase):
             report = canonical.boundary(checkout, env, phase="round-end")
             self.assertEqual(report["published_local"], 5)
             self.assertFalse(marker.exists())
-        # A one-off round (not the loop's) has no pass to follow it.
-        self.assertFalse(background_relink.will_follow(env, checkout))
+        requests.unlink()
+        # A single round (not the loop's) defers too: it starts the pass itself as it exits.
+        self.assertTrue(background_relink.will_follow(env, checkout))
+        self.assertFalse(background_relink.will_follow(dict(env, TAUCETI_BACKGROUND_RELINK="0"), checkout))
+        with patch.dict(background_relink._HELD, clear=True):
+            self.assertFalse(background_relink.will_follow(env, checkout))  # No build-tree lock.
 
     def test_a_round_end_pass_that_deferred_a_file_resets_the_deferral_count(self):
         from tauceti_worker import background_relink

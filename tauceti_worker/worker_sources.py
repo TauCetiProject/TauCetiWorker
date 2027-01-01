@@ -326,12 +326,13 @@ def activate(source, cfg):
     original = dict(os.environ)
     marker = _selected.set(source)
     operator_file = token_file = source.token_file
+    credential_cleanup = contextlib.ExitStack()
     try:
         if expected is not None and source.token_file is not None:
             # Git's helper and source subprocesses read their token file on each use. Give them the
             # token verified above, so a file replaced during the round is never presented; the
             # source's own `gh` subprocesses (source_cli.execute) read `source.token_file`.
-            token_file = source.token_file = _verified_token_copy(source.api._token)
+            token_file = source.token_file = credential_cleanup.enter_context(_verified_token_copy(source.api._token))
         directory = cfg.state / "bin"
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         real_gh = original.get("TAUCETI_REAL_GH") or shutil.which("gh")
@@ -398,31 +399,62 @@ def activate(source, cfg):
         os.environ.update(original)
         _selected.reset(marker)
         source.token_file = operator_file
-        if token_file != operator_file:
-            shutil.rmtree(token_file.parent, ignore_errors=True)
+        credential_cleanup.close()
 
 
+@contextlib.contextmanager
 def _verified_token_copy(token):
     """A private copy of `token` in its own directory, readable as source subprocesses read credentials.
 
     That reader refuses a symlinked or untrusted-writable ancestor, so the directory sits under the
     resolved system temporary directory, and the copy is read back the same way before use.
     """
+    import subprocess
     import tempfile
 
     from tauceti_queue.control_policy_file import read_control_policy
 
     directory = Path(tempfile.mkdtemp(prefix="tauceti-forgejo-", dir=os.path.realpath(tempfile.gettempdir())))
     path = directory / "token"
+    guardian = None
     try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(descriptor, "w") as stream:
-            stream.write(token)
-        read_control_policy(path)
-    except (OSError, ValueError):
+        try:
+            # Start before writing the credential. The only writer of this pipe is the owner, so
+            # EOF also arrives after SIGKILL. A separate session survives a signal to its group.
+            guardian = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-c",
+                    "import shutil, sys; sys.stdin.buffer.read(1); shutil.rmtree(sys.argv[1], ignore_errors=True)",
+                    str(directory),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                env={},
+            )
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(descriptor, "w") as stream:
+                stream.write(token)
+            read_control_policy(path)
+        except (OSError, ValueError):
+            raise SourceUnavailable("no private directory can hold the verified Forgejo credential") from None
+        yield path
+    finally:
+        if guardian is not None:
+            with contextlib.suppress(OSError):
+                guardian.stdin.close()
+            try:
+                guardian.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    guardian.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    guardian.wait(timeout=1)
         shutil.rmtree(directory, ignore_errors=True)
-        raise SourceUnavailable("no private directory can hold the verified Forgejo credential") from None
-    return path
 
 
 @contextlib.contextmanager

@@ -28,11 +28,17 @@ and a content checkout. Fetching them is the caller's.
 
     sections(targets, roadmap)                 the list's items as section specs
     Inputs                                     every record source, read once
+    Index(inputs)                              the records by section, for judging many sections
+    gather(section, inputs, index)             the records about one section
+    state_of(section, inputs, index)           its effective state, and those records
     entries(sections, inputs)                  the due sections, in queue order
     queue_file(entries, limit)                 the `tauceti-audit-queue/v1` document
     StatementsValidity(statements)             declaration validity from a statements export
     landing_facts(rows, source)                pull request rows as `tauceti-target-landings/v1` rows
     marker_ref(source, number)                 the evidence ref of a landing, or None
+    landed_markers(section, landings, base)    the verified landings whose marker names a section
+    at_current_text(section, records)          its assessments at its current text, oldest first
+    ref_number(source, ref)                    the inverse: the number of `source`'s pull request, or None
     left_out(sections, landings)               landings with a marker no assessment can cite
     audits_used(records, auditor, now)         this auditor's assessments in the last day
 """
@@ -66,11 +72,18 @@ FP_SHOWN = 12
 GITHUB_HOST = "github.com"
 # A landing's source is `host/owner/name` (with any path the forge is served under), casefolded.
 CONTENT_SOURCE = f"{GITHUB_HOST}/{TAUCETI}".casefold()
+# Repositories whose merges land on the content repository's mainline, whose pull requests an
+# assessment cites by qualified key: Progress's variable and default, so the Worker never offers a
+# ref the assessments gate would refuse.
+COMMIT_SOURCES_ENV = "TAUCETI_PROGRESS_COMMIT_SOURCES"
+DEFAULT_COMMIT_SOURCES = "forgejo:https://git.taucetiproject.org/TauCetiProject/TauCeti@1"
+_COMMIT_SOURCE = re.compile(r"(forgejo|github):(https?://[^/\s?#@]+)/([^/\s?#@]+)/([^/\s?#@]+)@([1-9][0-9]*)")
 # One assessment record lists at most this much evidence.
 MAX_EVIDENCE = 20
 DAY_S = 86400
 
 _RECORD_RE = re.compile(r"^<!--" + re.escape(ASSESSMENT_MARKER) + r" (\{[^\n]*?\})-->$", re.M)
+_HEADER_RE = re.compile(r"^<!--" + re.escape(ASSESSMENT_MARKER), re.M)
 _SHA40 = re.compile(r"[0-9a-f]{40}")
 _FP = re.compile(r"[0-9a-f]{12,64}")
 _AT = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})Z")
@@ -127,7 +140,8 @@ def sections(targets: Iterable[Targets], roadmap: Path) -> tuple[list[Section], 
             if item.fp is None or item.fp_rule is None:
                 skipped.add(item.slug)
                 continue
-            section = Section(item.slug, item.area, shown(item.fp), item.fp_rule, archived(roadmap, item.area), item)
+            finished = item.archived or archived(roadmap, item.area)
+            section = Section(item.slug, item.area, shown(item.fp), item.fp_rule, finished, item)
             if found.setdefault(section.key, section) != section:
                 skipped.add(section.key)
     return [s for key, s in found.items() if key not in skipped], sorted(skipped)
@@ -158,6 +172,8 @@ def parse_assessments(text: str, where: str) -> list[dict]:
         ):
             raise AuditQueueError(f"{where}: an assessment record lacks its section, id, fingerprint or revision")
         out.append(record)
+    if len(out) != len(_HEADER_RE.findall(text)):
+        raise AuditQueueError(f"{where}: an assessment header is not one line of JSON between its comment marks")
     return out
 
 
@@ -195,6 +211,14 @@ def assessment_records_at(repository: Path, ref: str) -> list[dict]:
 
 def _for_section(records: Iterable[dict], section: Section) -> list[dict]:
     return [r for r in records if r["section"] == {"focus": section.area, "id": section.key}]
+
+
+def at_current_text(section: Section, records: Iterable[dict]) -> list[dict]:
+    """The assessments of `section` at its current text, oldest first."""
+    found = [
+        r for r in _for_section(records, section) if (r["fp_rule"], shown(r["fp"])) == (section.fp_rule, section.fp)
+    ]
+    return sorted(found, key=lambda r: (str(r.get("at", "")), r["id"]))
 
 
 def _assessment_row(record: dict) -> dict:
@@ -307,16 +331,43 @@ def landing_source(row: dict) -> str:
     return CONTENT_SOURCE
 
 
+def commit_sources(value: str | None = None) -> dict[str, str]:
+    """`{source: qualified repository}` for the repositories in TAUCETI_PROGRESS_COMMIT_SOURCES, each
+    `forgejo:<origin>/<owner>/<name>@<native id>`, keyed by `landing_source`'s form and mapped to
+    the canonical prefix of Progress's `PullSource.key` (owner and name in lower case)."""
+    raw = os.environ.get(COMMIT_SOURCES_ENV, DEFAULT_COMMIT_SOURCES) if value is None else value
+    out = {}
+    for item in raw.split():
+        m = _COMMIT_SOURCE.fullmatch(item)
+        if m is None:
+            raise AuditQueueError(f"{COMMIT_SOURCES_ENV}: {item!r} is not a qualified repository with its native ID")
+        kind, origin, owner, name, native_id = m.groups()
+        out[_source_at(f"{origin}/{owner}/{name}")] = f"{kind}:{origin}/{owner.lower()}/{name.lower()}@{native_id}"
+    return out
+
+
 def marker_ref(source: str, number: int) -> str | None:
     """The ref an assessment record cites the target marker of pull request `number` of `source` by,
-    or None when no record can cite it. A marker ref is a pull request number of the GitHub content
-    repository, the only repository the assessments gate reads markers from, so a landing anywhere
-    else gives no marker evidence; a forge-qualified ref for it would be made here."""
-    return str(number) if source == CONTENT_SOURCE else None
+    or None when no record can cite it: the number itself in the GitHub content repository, the
+    qualified key (`forgejo:https://<origin>/<owner>/<name>@<id>#<n>`) in a repository that lands on
+    its mainline (`commit_sources`), and nothing anywhere else, which the gate would not read."""
+    if source == CONTENT_SOURCE:
+        return str(number)
+    prefix = commit_sources().get(source)
+    return None if prefix is None else f"{prefix}#{number}"
+
+
+def ref_number(source: str, ref: str) -> int | None:
+    """The number of the pull request of `source` that marker ref `ref` names, or None when it names
+    another repository's."""
+    ref = str(ref)
+    number = ref.rpartition("#")[2]
+    return int(number) if number.isdigit() and marker_ref(source, int(number)) == ref else None
 
 
 UNCITABLE = (
-    "an assessment record cites a target marker only by its pull request number in the GitHub content repository"
+    "an assessment record cites a target marker only in the GitHub content repository or a repository "
+    f"in {COMMIT_SOURCES_ENV}"
 )
 
 
@@ -333,13 +384,16 @@ def left_out(sections: Iterable[Section], landings: Iterable[dict]) -> int:
 
 
 def left_out_note(count: int) -> str:
-    return f"{count} landing(s) outside the GitHub content repository left out of the marker evidence ({UNCITABLE})"
+    return f"{count} landing(s) outside the repositories an assessment can cite left out of the marker evidence ({UNCITABLE})"
 
 
-def landing_facts(rows: Iterable[dict], source) -> list[dict]:
+def landing_facts(rows: Iterable[dict], source, known: dict | None = None) -> list[dict]:
     """Pull request rows as a forge source lists them (`open_prs`, `merged_prs`) as landing rows,
     verified as `targets.verified_landings` verifies them: a merged row is a landing, a queue closure
-    is one when `source.target_queue_landed` proves it. Proof is fetched only for rows with a marker.
+    is one when the source's queue proof proves it, and then carries the landing commit that proof
+    established (`target_queue_landing`; a source with only `target_queue_landed` gives none). Proof
+    is fetched only for rows with a marker. `known` maps a pull request number to a queue landing
+    proven before (`{revision, merged_at?}`), taken without asking again: a landing does not move.
     Each row names the repository `source` reads as its `source`."""
     origin = source_of(source)
     out = []
@@ -347,10 +401,9 @@ def landing_facts(rows: Iterable[dict], source) -> list[dict]:
         state, body = row.get("state"), row.get("body") or ""
         if state not in ("OPEN", "MERGED", "CLOSED") or type(row.get("number")) is not int:
             continue
-        verified = state == "MERGED"
+        verified, proven = state == "MERGED", {}
         if state == "CLOSED" and any(True for _ in _markers(body)):
-            verifier = getattr(source, "target_queue_landed", None)
-            verified = bool(verifier is not None and verifier(row["number"], row.get("baseRefName") or content_base()))
+            verified, proven = _queue_landing(source, row, (known or {}).get(row["number"]))
         fact = {
             "number": row["number"],
             "state": state,
@@ -362,8 +415,31 @@ def landing_facts(rows: Iterable[dict], source) -> list[dict]:
         for name in ("url", "revision", "merged_at", "reviewer"):
             if row.get(name) is not None:
                 fact[name] = row[name]
+            elif proven.get(name) is not None:
+                fact[name] = proven[name]
         out.append(fact)
     return out
+
+
+def _queue_landing(source, row: dict, known: dict | None) -> tuple[bool, dict]:
+    if isinstance(known, dict) and isinstance(known.get("revision"), str) and _SHA40.fullmatch(known["revision"]):
+        return True, known
+    branch = row.get("baseRefName") or content_base()
+    prover = getattr(source, "target_queue_landing", None)
+    if prover is None:
+        verifier = getattr(source, "target_queue_landed", None)
+        return bool(verifier is not None and verifier(row["number"], branch)), {}
+    landing = prover(row["number"], branch)
+    if not isinstance(landing, dict):
+        return False, {}
+    proven = {}
+    if isinstance(landing.get("revision"), str) and _SHA40.fullmatch(landing["revision"]):
+        proven["revision"] = landing["revision"]
+    from .github import _parse_iso8601
+
+    if (at := _parse_iso8601(landing.get("at") if isinstance(landing.get("at"), str) else None)) is not None:
+        proven["merged_at"] = at
+    return True, proven
 
 
 def _excused(item: TargetItem | None, source: str, row: dict) -> bool:
@@ -382,15 +458,17 @@ def _excused(item: TargetItem | None, source: str, row: dict) -> bool:
     return not own.isdisjoint(ref_key(u) for u in re.findall(r"https?://[^\s,;]+", clauses, re.I))
 
 
-def _marker_rows(section: Section, landings: Iterable[dict], base: str) -> list[tuple[dict, int | None]]:
-    """The target markers for `section` among `landings`, each with its landing time. A landing with
-    no `marker_ref` is left out, so its number never stands for another source's pull request."""
+def _marker_rows(section: Section, inputs: Inputs, index: Index) -> list[tuple[dict, int | None]]:
+    """The target markers for `section` among the landings, each with its landing time. A landing with
+    no `marker_ref` is left out, so its number never stands for another source's pull request, unless
+    `inputs.every_landing` asks for it under a ref of its own that no record cites."""
     out = []
-    for row in landings:
+    for row, found in index.landings.get((section.area, section.key), ()):
         source = landing_source(row)
         ref = marker_ref(source, row["number"])
-        found = [data for key, data in _markers(row["body"]) if key == (section.area, section.key)]
-        if ref is None or not found:
+        if ref is None and inputs.every_landing:
+            ref = f"{source}#{row['number']}"
+        if ref is None:
             continue
         complete = [d for d in found if d.get("partial") is not True]
         basis = (complete or found)[0]
@@ -400,7 +478,7 @@ def _marker_rows(section: Section, landings: Iterable[dict], base: str) -> list[
         }
         if row["state"] == "OPEN":
             marker.update(landing="open", verified=False)
-        elif row.get("baseRefName") == base and (row["state"] == "MERGED" or row["verified"]):
+        elif row.get("baseRefName") == inputs.base and (row["state"] == "MERGED" or row["verified"]):
             marker.update(landing="merged", verified=row["verified"])
         else:
             marker.update(landing="closed", verified=False)
@@ -414,6 +492,17 @@ def _marker_rows(section: Section, landings: Iterable[dict], base: str) -> list[
         merged_at = row.get("merged_at")
         out.append((marker, merged_at if type(merged_at) is int else None))
     return out
+
+
+def landed_markers(section: Section, landings: Iterable[dict], base: str) -> list[tuple[str, str | None]]:
+    """`(ref, landing commit or None)` for each verified landing whose target marker names `section`,
+    partial or not and at whatever text."""
+    inputs = Inputs(now=0, landings=list(landings), base=base)
+    return [
+        (m["ref"], m.get("revision"))
+        for m, _ in _marker_rows(section, inputs, Index(inputs))
+        if m["landing"] == "merged" and m["verified"]
+    ]
 
 
 # --- declaration validity --------------------------------------------------------------------------
@@ -547,6 +636,30 @@ class Inputs:
     revisions: dict[str, int] = field(default_factory=dict)
     validity: tuple[ValidityProvider, ...] = ()
     base: str = field(default_factory=content_base)
+    every_landing: bool = False  # count landings no assessment record can cite (`_marker_rows`)
+
+
+class Index:
+    """The records of `inputs` by section, as they are when it is made."""
+
+    def __init__(self, inputs: Inputs):
+        self.landings: dict[tuple[str, str], list[tuple[dict, list[dict]]]] = {}
+        for row in inputs.landings:
+            found: dict[tuple[str, str], list[dict]] = {}
+            for key, data in _markers(row["body"]):
+                found.setdefault(key, []).append(data)
+            for key, markers in found.items():
+                self.landings.setdefault(key, []).append((row, markers))
+        self.chains: dict[tuple[str, str], list[tuple]] = {}
+        for pair, chain in sorted(inputs.ledger.items()):
+            self.chains.setdefault((pair.area, pair.slug), []).append((pair, chain))
+        self.assessments: dict[tuple[str, str], list[dict]] = {}
+        for record in inputs.assessments:
+            where = record["section"]
+            self.assessments.setdefault((where["focus"], where["id"]), []).append(record)
+        self.classifications: dict[str, list[dict]] = {}
+        for row in inputs.classifications:
+            self.classifications.setdefault(row["key"], []).append({k: v for k, v in row.items() if k != "key"})
 
 
 @dataclass(frozen=True)
@@ -557,24 +670,25 @@ class Gathered:
     last_assessed: dict | None
 
 
-def gather(section: Section, inputs: Inputs) -> Gathered:
+def gather(section: Section, inputs: Inputs, index: Index | None = None) -> Gathered:
     """The records about `section` in `effective`'s shape, the readable evidence an audit of it can
-    cite, the age of each piece of evidence, and its latest assessment at its current text."""
+    cite, the age of each piece of evidence, and its latest assessment at its current text. `index`
+    is the `Index` of `inputs`, made here when a caller judging one section gives none."""
+    index = Index(inputs) if index is None else index
+    where = (section.area, section.key)
     current = (section.fp_rule, section.fp)
     times: dict[str, int | None] = {}
     citable: list[dict] = []
 
     markers = []
-    for marker, merged_at in _marker_rows(section, inputs.landings, inputs.base):
+    for marker, merged_at in _marker_rows(section, inputs, index):
         markers.append(marker)
         times["marker:" + marker["ref"]] = merged_at
         if marker["landing"] == "merged" and marker["verified"] and not marker["partial"]:
             citable.append({"kind": "marker", "ref": marker["ref"]})
 
     chains, facts = [], []
-    for pair, chain in sorted(inputs.ledger.items()):
-        if (pair.area, pair.slug) != (section.area, section.key):
-            continue
+    for pair, chain in index.chains.get(where, ()):
         state = cr.pair_state(pair, chain.records, inputs.now)
         chains.append(
             {
@@ -602,27 +716,39 @@ def gather(section: Section, inputs: Inputs) -> Gathered:
             if (pair.fp_rule, shown(pair.fp)) == current and c.state != "withdrawn":
                 citable.append({"kind": "credit", "ref": c.record.oid})
 
-    own = _for_section(inputs.assessments, section)
-    changes = [{k: v for k, v in r.items() if k != "key"} for r in inputs.classifications if r["key"] == section.key]
+    own = index.assessments.get(where, [])
+    changes = index.classifications.get(section.key, [])
     for provider in inputs.validity:
         facts += provider(section, own, inputs.revisions, changes)
+    # `effective` checks every position it is given, and a library history has tens of thousands.
+    named = {r.get(f) for r in (*markers, *facts, *own) for f in ("revision", "material_revision", "checked_at")}
     records = {
         "markers": markers,
         "credit_chains": chains,
         "assessments": [_assessment_row(r) for r in own],
         "classifications": changes,
         "evidence": facts,
-        "revisions": inputs.revisions,
+        "revisions": {r: inputs.revisions[r] for r in named if r in inputs.revisions},
     }
-    at_text = [r for r in own if (r["fp_rule"], shown(r["fp"])) == current]
-    latest = max(at_text, key=lambda r: (str(r.get("at", "")), r["id"]), default=None)
-    last = {"revision": latest["revision"], "id": latest["id"]} if latest else None
+    at_text = at_current_text(section, own)
+    last = {"revision": at_text[-1]["revision"], "id": at_text[-1]["id"]} if at_text else None
     return Gathered(records, citable, times, last)
+
+
+def state_of(section: Section, inputs: Inputs, index: Index | None = None) -> tuple:
+    """The section's effective state and what it was computed from (`gather`)."""
+    try:
+        got = gather(section, inputs, index)
+        return _state().effective(section.spec(), got.records), got
+    except ValueError as error:
+        raise AuditQueueError(f"{section.key}: the records about it are not consistent: {error}") from None
 
 
 def _ref_order(e: dict):
     ref = str(e["ref"])
-    return (int(ref), "") if e["kind"] == "marker" and ref.isdigit() else (0, ref)
+    if e["kind"] != "marker":
+        return (0, 0, ref)
+    return (0, int(ref), "") if ref.isdigit() else (1, 0, ref)
 
 
 def _ordered(evidence: list[dict], times: dict) -> list[dict]:
@@ -673,15 +799,11 @@ def entry_for(section: Section, state, got: Gathered) -> tuple[dict, int | None]
 
 def entries(chosen: Iterable[Section], inputs: Inputs) -> list[dict]:
     """The due sections of `chosen`, in queue order (see the module docstring)."""
-    state_module = _state()
-    reasons = state_module.REASONS
+    reasons = _state().REASONS
+    index = Index(inputs)
     ranked = []
     for section in chosen:
-        try:
-            got = gather(section, inputs)
-            state = state_module.effective(section.spec(), got.records)
-        except ValueError as error:
-            raise AuditQueueError(f"{section.key}: the records about it are not consistent: {error}") from None
+        state, got = state_of(section, inputs, index)
         if not state.due_for_audit:
             continue
         entry, oldest = entry_for(section, state, got)

@@ -1284,6 +1284,7 @@ class GitHub:
         return ForgejoReadSource(repository, api, cache=cache, ttl=ttl)
 
     def __init__(self, repo: str = TAUCETI):
+        self.import_requests: set[tuple[int, str]] = set()
         if not isinstance(repo, str):
             raise ValueError("qualified repositories require GitHub.for_repository")
         self.repo = repo
@@ -1444,7 +1445,11 @@ class GitHub:
         return transport.shared_read(["target_marker_prs", "candidates-v3", self.repo, limit, search], fetch, ttl=120)
 
     def target_queue_landed(self, number: int, branch: str) -> bool:
-        from .target_landings import queue_landed
+        return self.target_queue_landing(number, branch) is not None
+
+    def target_queue_landing(self, number: int, branch: str) -> dict | None:
+        """The queue landing `target_landings.queue_landing` proves, or None."""
+        from .target_landings import queue_landing
 
         def fetch():
             failures = []
@@ -1470,12 +1475,12 @@ class GitHub:
                     raise error
                 return rows
 
-            verified = queue_landed(self.repo, number, branch, read_json=read_json, read_comments=comments)
+            landing = queue_landing(self.repo, number, branch, read_json=read_json, read_comments=comments)
             if failures:
                 raise failures[0]
-            return verified
+            return {"landing": landing}
 
-        return transport.shared_read(["target_queue_landed", self.repo, number, branch], fetch, ttl=120)
+        return transport.shared_read(["target_queue_landing", self.repo, number, branch], fetch, ttl=120)["landing"]
 
     def issue_list(
         self,
@@ -1642,18 +1647,30 @@ class GitHub:
         """A trusted sweep handoff for this exact head; stale requests spend no attempts."""
         if not re.fullmatch(r"[0-9a-f]{40}", head):
             return False
+        from .import_repair import request_body
         from .survey_facts import rebase_heads
 
         comments = self.issue_comments(pr)
+        # Remember a strict route across transient evidence read failures. This
+        # is a veto only. It never authorizes a repair from cached information.
+        if request_body(comments, head):
+            self.import_requests.add((pr, head))
+            return True
+        if comments is not None:
+            self.import_requests.discard((pr, head))
         return head in rebase_heads(comments)
 
     def rebase_request_body(self, pr: int, head: str) -> str:
         """Pass only authenticated exact-head evidence to the existing repair task."""
+        from .import_repair import request_body
         from .survey_facts import rebase_heads
 
         if not re.fullmatch(r"[0-9a-f]{40}", head):
             return ""
         comments = self.issue_comments(pr)
+        if body := request_body(comments, head):
+            self.import_requests.add((pr, head))
+            return body
         for comment in reversed(comments or []):
             if head in rebase_heads([comment]):
                 body = comment["body"]

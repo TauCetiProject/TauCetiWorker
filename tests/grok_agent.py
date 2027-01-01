@@ -326,7 +326,7 @@ with tempfile.TemporaryDirectory() as td:
                 patch.object(cli, "_have", return_value=False),
                 patch.object(cli.subprocess, "run", return_value=failed),
                 patch.object(shared_mathlib, "pool_capability", return_value=(False, "")),
-                patch.object(cli, "_agy_keyring_token", return_value=None),
+                patch.object(cli, "_agy_keyring_lookup", return_value=None),
                 redirect_stdout(out),
             ):
                 cli.cmd_host_doctor(SimpleNamespace(worker_id="w-grok-test"))

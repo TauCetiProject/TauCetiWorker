@@ -43,6 +43,10 @@ Nothing is deleted: lease clean-up (`claim.sh gc`) removes only
 
 ## What the records amount to
 
+Credits are one kind of record about a section; an assessment or a landing can also
+decide what becomes of the item
+([sections with fingerprints](target-lists.md#sections-with-fingerprints)).
+
 | Records of a pair | State | The item |
 | --- | --- | --- |
 | none | `none` | as without credits |
