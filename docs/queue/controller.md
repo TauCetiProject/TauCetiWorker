@@ -168,8 +168,11 @@ I/O, below):
    PR is inserted only if it changes no file in which the batch's base differs from the next batch (its
    pre-rebased chain when usable) or from `main`, unless to the content that is already there, so it adds
    no textual conflict to the batch's pre-rebase.
-   Otherwise it goes to the following batch (journal `probe-late-overlap`). Counters: `late_insertions`,
-   `late_insertions_refused`.
+   A PR whose merge base with `main` is newer than the held batch's base also goes to the
+   following batch. A squash onto the older base would bring along unrelated landed changes.
+   Taking only the PR's changes would also need to track new import dependencies if the batch
+   ahead changes or is removed. Refusals are logged as `probe-late-overlap` or `probe-late-newer-base`.
+   Counters are `late_insertions` and `late_insertions_refused`.
 5. Head reconciliation, in the plan's order: a head under a worker's task claim is left alone;
    a head not based on the canonical commit is claimed and, when its pre-rebase (below) was made on
    exactly that commit, based there from the pre-rebased chain without a replay; otherwise replayed (`chain.replay`), a clean

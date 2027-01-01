@@ -5521,6 +5521,7 @@ class Controller:
         held: str | None = None
         held_open = self._successor_held_open(batch)
         ahead_paths: list[str] = []
+        late_refusal: str | None = None
         grants = self._batch_grants(batch, row)
         canonical = self._canonical
         inherited: set[tuple[str, str]] = set()
@@ -5528,18 +5529,25 @@ class Controller:
             with self._lock.unlocked():
                 if not self._fetch_head(row["number"], row["head_sha"]):
                     raise chain.ChainError(f"accepted head {row['head_sha']} is not available")
-                result = chain.build(self.clone, batch["tip"], [member], chain_id=chain_id)
-                gaps, scan_unavailable, scope_supported = self._replay_preflight(
-                    batch["base"], batch["tip"], result, grants
-                )
-                if gaps:
-                    inherited = self._inherited_gaps(canonical, row["head_sha"], gaps, tip=result.tip) or set()
-                check = getattr(self.admission, "insertion_check", None)
-                if result.status == chain.CLEAN and callable(check):
-                    held = check(row["number"], row["head_sha"])
-                    held = held if isinstance(held, str) else None  # a reason, or nothing to hold
-                if result.status == chain.CLEAN and held_open is not None:
-                    ahead_paths = self._paths_shared_with_ahead(batch, held_open, result.commits[0].sha)
+                if held_open is not None and canonical:
+                    fork_point = chain.git(self.clone, "merge-base", member.head_sha, canonical).strip()
+                    if not chain.is_ancestor(self.clone, fork_point, batch["base"]):
+                        late_refusal = "late-newer-base"
+                if late_refusal is None:
+                    result = chain.build(self.clone, batch["tip"], [member], chain_id=chain_id)
+                    gaps, scan_unavailable, scope_supported = self._replay_preflight(
+                        batch["base"], batch["tip"], result, grants
+                    )
+                    if gaps:
+                        inherited = self._inherited_gaps(canonical, row["head_sha"], gaps, tip=result.tip) or set()
+                    check = getattr(self.admission, "insertion_check", None)
+                    if result.status == chain.CLEAN and callable(check):
+                        held = check(row["number"], row["head_sha"])
+                        held = held if isinstance(held, str) else None  # a reason, or nothing to hold
+                    if result.status == chain.CLEAN and held_open is not None:
+                        ahead_paths = self._paths_shared_with_ahead(batch, held_open, result.commits[0].sha)
+                        if ahead_paths:
+                            late_refusal = "late-overlap"
         except chain.ChainError as error:
             failure = error
         finally:
@@ -5582,7 +5590,6 @@ class Controller:
                 self._release_claim(claim, "probe-error", now)
                 self.store.journal(now, "probe-error", batch["id"], number=row["number"], error=str(failure))
             return False
-        assert result is not None
         row = fresh
         if isinstance(row["number"], SourceNumber) and not self.setting("forgejo_placement_enabled"):
             # Forgejo placement was paused while the probe ran: the input waits with the others.
@@ -5601,6 +5608,7 @@ class Controller:
             or current["sealed"]
             or prepared
             or self._successor_held_open(current) != held_open
+            or (held_open is not None and self._canonical != canonical)
         ):
             # The batch moved while the probe ran without the lock (an adoption, a removal), a
             # `prepare` task claimed it, or the batch ahead that `ahead_paths` was read from moved: the
@@ -5611,6 +5619,28 @@ class Controller:
                 )
                 self._release_claim(claim, "batch-moved", now)
             return False
+        if late_refusal is not None:
+            with self.store.transaction():
+                open_ids = {str(b["id"]) for b in self._open_batches()}
+                conflicts = {k: v for k, v in loads(row["probe_conflicts"], {}).items() if k in open_ids}
+                conflicts[str(batch["id"])] = batch["base"]
+                self.store.update(
+                    "inputs",
+                    {"id": row["id"]},
+                    state=INPUT_WAITING,
+                    batch_id=None,
+                    last_probe=late_refusal,
+                    last_probe_tip=batch["tip"],
+                    last_probe_base=batch["base"],
+                    probe_conflicts=dumps(conflicts),
+                )
+                self._release_claim(claim, late_refusal, now)
+                self._count("late_insertions_refused")
+                self.store.journal(
+                    now, f"probe-{late_refusal}", batch["id"], number=row["number"], paths=ahead_paths[:8]
+                )
+            return False
+        assert result is not None
         if result.status != chain.CLEAN:
             conflict = result.conflict
             paths = list(conflict.conflict_paths) if conflict else []
@@ -5697,27 +5727,6 @@ class Controller:
                 )
                 self._release_claim(claim, "source-ci-scope", now)
                 self.store.journal(now, "probe-source-ci-scope", batch["id"], number=row["number"], reason=reason)
-            return False
-        if ahead_paths:
-            # A late PR for a batch that would be sealed by now: it shares a file with the batch ahead,
-            # so it could conflict there and cost a second resolution. The next open batch takes it.
-            with self.store.transaction():
-                open_ids = {str(b["id"]) for b in self._open_batches()}
-                conflicts = {k: v for k, v in loads(row["probe_conflicts"], {}).items() if k in open_ids}
-                conflicts[str(batch["id"])] = batch["base"]
-                self.store.update(
-                    "inputs",
-                    {"id": row["id"]},
-                    state=INPUT_WAITING,
-                    batch_id=None,
-                    last_probe="late-overlap",
-                    last_probe_tip=batch["tip"],
-                    last_probe_base=batch["base"],
-                    probe_conflicts=dumps(conflicts),
-                )
-                self._release_claim(claim, "late-overlap", now)
-                self._count("late_insertions_refused")
-                self.store.journal(now, "probe-late-overlap", batch["id"], number=row["number"], paths=ahead_paths[:8])
             return False
         if scan_unavailable is not None:
             self.store.journal(
@@ -7896,9 +7905,7 @@ class Controller:
         return ahead["id"], ahead["pre_rebase_tip"] if usable else ahead["tip"]
 
     def _paths_shared_with_ahead(self, batch: dict[str, Any], ahead: tuple[int, str], commit: str) -> list[str]:
-        """The files `commit` changes that the batch ahead, or `main`, also changed since `batch`'s base,
-        to other content. A PR made on a newer `main` than that base brings what landed in between into
-        its commit; content the target already has cannot conflict there, so it does not count."""
+        """Files `commit` and either target changed since the batch's base, to different content."""
 
         def differing(old: str, new: str) -> set[str]:
             names = chain.git(self.clone, "diff", "--name-only", "--no-renames", "-z", old, new)
