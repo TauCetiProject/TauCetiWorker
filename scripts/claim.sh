@@ -65,7 +65,7 @@ ensure_repo() {
     done
     origin_is_url || { echo "claim: cannot point $GITDIR at $URL: $err" >&2; return 2; }
     if [[ "$CLAIM_TARGET" != origin ]]; then
-        git -C "$GITDIR" remote set-url origin "$URL" || return 2
+        g remote set-url origin "$URL" || return 2
         # A configured pushurl disables pushInsteadOf for origin, but not
         # for the literal URL we pass to Git. Require identical resolution.
         local rc
@@ -76,7 +76,10 @@ ensure_repo() {
            "$(g remote get-url --push --all origin)" == "$URL" ]] || return 2
     fi
 }
-g() { git -C "$GITDIR" "$@"; }
+
+# Name the scratch repo explicitly, including in shells with safe.bareRepository=explicit. Git still
+# runs inside it, so a relative remote (an insteadOf rewrite) is resolved from there.
+g() { git -C "$GITDIR" --git-dir=. "$@"; }
 # --git-dir, not -C: in a half-made scratch repo, -C finds the repository around it, if there is one.
 scratch_config() { git --git-dir="$GITDIR" config --local "$@"; }
 origin_is_url() { [[ "$(scratch_config --get-all remote.origin.url 2>/dev/null)" == "$URL" ]]; }
@@ -237,7 +240,7 @@ cmd_list() {
         fi
         under="$1/"
     fi
-    ensure_repo
+    ensure_repo || return 2
     g ls-remote origin "$NS/$under*" 2>/dev/null | while read -r oid ref; do
         local key="${ref#"$NS"/}"
         if [[ -n "$full" ]]; then

@@ -18,7 +18,7 @@ access reaches only this one narrow update (docs/queue/bump-push.md):
   `expected`, leaves the Lake configuration as on `expected` or on the merge base of `tip` and
   current main, and every other path, `.github/` included, as on `expected` or current main;
 * the PR is read again right before the push, and the push itself is `fast_forward_leased`: descent and the live ref are checked again and the push
-  carries the expected old value, so it can only advance the exact head the worker started from.
+  carries the expected old value, so it can only advance exactly `expected`.
 
 Errors carry a `code` the server maps to an HTTP status: `stale-head` (409) when the branch or PR
 moved, `push-refused` (422) when a check refuses the content, and `PermissionError` (403) for a caller

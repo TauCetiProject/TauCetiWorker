@@ -710,6 +710,8 @@ def _dashboard_app(cfg, loader=None):
             self.worker_manager_online = online
             if rows:
                 ids = [row["id"] for row in rows]
+                # Keep a cursor move made while this load was running.
+                selected = self.worker_selected_id
                 if selected in ids:
                     self.worker_sel = ids.index(selected)
                 else:

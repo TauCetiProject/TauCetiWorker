@@ -66,7 +66,9 @@ try:
     wm.adopt_manager_dirs(config)
     assert os.environ["TAUCETI_RUNTIME_DIR"] == str(service_run.resolve()), os.environ["TAUCETI_RUNTIME_DIR"]
     assert os.environ["TAUCETI_WORKERS_STATE_DIR"] == str(service_state.resolve())
-    assert wm.manager_request("ping")["pid"] == manager.pid
+    # The socket path can exist before the manager can answer requests.
+    reply = wait_for(lambda: wm.manager_request("ping"))
+    assert reply["pid"] == manager.pid
 
     # The CLI finds that manager instead of starting another one under XDG_RUNTIME_DIR.
     env = {k: v for k, v in os.environ.items() if k not in ("TAUCETI_RUNTIME_DIR", "TAUCETI_WORKERS_STATE_DIR")}

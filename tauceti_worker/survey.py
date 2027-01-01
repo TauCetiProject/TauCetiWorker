@@ -466,6 +466,8 @@ class Candidate:
     )  # current claimed-PR baseline; never persisted
     # A roadmap round's finding that its item is already in the library (credit_findings.Finding).
     credit_finding: object | None = field(default=None, repr=False, compare=False)
+    # The checkout's HEAD once this round had prepared it, before its agent started.
+    round_base: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -1474,6 +1476,17 @@ def classify_survey(
                     partial_history=True,
                 )
                 _file_review_candidate(sv, counters, p, c)
+            elif "awaiting-author" in p.labels:
+                # Its writer waits while an author contest is unanswered, so offer a known one here.
+                # Missing review comments cannot make a reply that was found less real, but only a
+                # complete issue-comment history says which scoreboard is newest and what it answered.
+                covered = facts.get(p.number, {})
+                reply = covered.get("contest") if covered.get("issue_complete") else None
+                if reply and rs.ledger_clean_head(p.number) == p.head_oid:
+                    m = rs.gh_meta(p.number)
+                    through = m.data.get("replies_through")
+                    if isinstance(through, int) and reply["id"] > through:
+                        file_contest(p, reply, m)
             continue
         m = rs.gh_meta(p.number)
         if m.provenance == "deferred":
