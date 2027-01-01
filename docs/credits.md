@@ -25,10 +25,11 @@ the pair's history. There are three kinds:
 
 - `credit`: `focus`, `id`, `fp`, `fp_rule` (which must be the ref's pair),
   `content` (`repository` and the full `revision` inspected), `evidence`
-  (`pulls` as `{number, url}`, `declarations` as `{name, in, checked}` with `in`
+  (`pulls` as verified legacy PR entries `{number, url}`, `declarations` as `{name, in, checked}` with `in`
   `TauCeti` or `Mathlib`, a `mathlib` note, and `coverage`, how the cited
-  material covers the whole section), `author`, `created_at`, `expires_at` (at
-  most 30 days later), and optionally `worker` and `roadmap_sha`.
+  material covers the whole section, followed by any locally verified landed
+  SHAs), `author`, `created_at`, `expires_at` (at most 30 days later), and
+  optionally `worker` and `roadmap_sha`.
 - `confirmation`: the `credit` (its record id), the `reviewer`, the fixed
   `statement` "compared the cited declarations with the whole section", `at`
   and an optional `note`.
@@ -76,10 +77,11 @@ When a round is assigned an item with a fingerprint, its assignment also tells
 the agent that a section already in the library in full gets no pull request:
 the agent writes a finding file instead (`finding.json` in a directory the
 worker gives it, mounted read-write in Bubble) naming the TauCeti `revision` it
-inspected, the `pulls` merged into `main`, the `declarations` with where each
-is (`TauCeti` or `Mathlib`), a `mathlib` note when that is the evidence, and
-`coverage`, which takes the section's requirements one by one. A section that
-is only partly there gets no finding.
+inspected, the `commits` that landed, the `declarations` with where each is
+(`TauCeti` or `Mathlib`), a `mathlib` note when that is the evidence, and
+`coverage`, which takes the section's requirements one by one. Use
+`"commits": []` for declaration-only or Mathlib evidence. A section that is
+only partly there gets no finding.
 
 After an agent that exits normally, the worker checks the finding:
 
@@ -92,14 +94,15 @@ After an agent that exits normally, the worker checks the finding:
   finding is checked in a clone the host makes and fetches itself
   (`refs/content-evidence` in the worker's state, no working tree), never in
   the host's round checkout, which a Bubble-only worker does not have;
-- `pulls` are pull request numbers (`41` or `#41`); a URL is accepted only when
-  it is the selected content repository's own URL for that pull request, and
-  any other refuses the finding;
-- each pull request must have landed on the content base, by the checks that
-  complete a list item (merged there, or closed by the queue with a verified
-  landing), and its merge commit, when the checkout knows it, must be in
-  `revision`; one that has not landed, cannot be read, or landed after
-  `revision` refuses the finding;
+- every entry in `commits` must be a full commit SHA in the ancestry of
+  `revision`. Cite the actual landed commit, including a squash if applicable.
+  A PR head or staging SHA outside the inspected history does not count;
+- `pulls` may carry full HTTPS PR links from GitHub or Forgejo for provenance.
+  The worker skips malformed links and records the others as unchecked text
+  when space permits. Commit-based findings need declaration or Mathlib
+  evidence alongside their coverage explanation;
+- legacy findings that omit the `commits` field retain PR-based verification.
+  They accept PR numbers and URLs for the selected content repository;
 - a `TauCeti` declaration is recorded `checked: true` only when a scan of the
   Lean files at `revision` finds a declaration line for its full name, under
   its enclosing `namespace` blocks (a qualified `end Outer.Inner` closes both).
@@ -118,10 +121,12 @@ shared claims repository, or the store cannot be reached), records nothing: the
 round ends as `no-progress`, and its outcome text, in the log, carries the
 finding (evidence and coverage) and why it was not recorded. Each finding also
 leaves a `credit_finding` activity receipt. A round that also opened a pull
-request keeps the outcome that pull request gives it. Checking costs one fetch
-of the content base, one pull-request read per named pull request, a local
-`git grep` per declaration, and one fetch and two reads of the credit store
-around one push.
+request keeps the outcome that pull request gives it. Verification fetches the
+content base once, checks commits and declarations locally, and fetches and reads
+the credit store around the push. For commit-based findings, the coverage note
+starts with the worker's SHA verification result, including when the SHA list
+is empty. The agent's explanation follows, with any unchecked PR links last.
+Existing workers can still read the same v1 ledger format.
 
 A worker does not take again a section its own account has already reported
 complete under the same fingerprint: when the pair's credits hold nothing and

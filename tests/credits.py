@@ -920,6 +920,80 @@ class Findings(RoundFixture, unittest.TestCase):
             data["evidence"]["declarations"], [{"name": "Lib.Prob.zeroOne_law", "in": "TauCeti", "checked": True}]
         )
 
+    def test_commit_evidence_preserves_cross_forge_links_without_pr_reads(self):
+        # Reproduce the Forgejo #21182 and GitHub Bors #13682 cases with real local commits.
+        first = self.revision
+        second = self.commit({"Lib/Later.lean": "theorem later : True := trivial\n"})
+        git("push", "--quiet", "origin", "HEAD:refs/heads/main", cwd=self.checkout)
+        links = [
+            "https://git.taucetiproject.org/TauCetiProject/TauCeti/pulls/21182",
+            "https://github.com/TauCetiProject/TauCeti/pull/13682",
+        ]
+        self.finding = self.evidence(
+            revision=second, commits=[first, second], pulls=[*links, 21182, links[1] + "/files"], coverage="x" * 4500
+        )
+        with patch.object(self.w.gh, "live_pull") as live_pull:
+            self.assertTrue(self.run_round().recorded)
+            live_pull.assert_not_called()
+            self.w.gh.target_queue_landed.assert_not_called()
+        [data] = self.recorded()
+        evidence = data["evidence"]
+        self.assertEqual(evidence["pulls"], [])
+        self.assertTrue(evidence["coverage"].startswith(f"Worker verified landed commits: {first}, {second}\n"))
+        self.assertIn("\n\nAgent coverage:\n" + "x" * 4500, evidence["coverage"])
+        self.assertTrue(evidence["coverage"].endswith("\n\nPR links (unchecked provenance):\n" + "\n".join(links)))
+        self.assertTrue(evidence["declarations"][0]["checked"])
+
+    def test_empty_commit_list_reports_what_the_worker_checked(self):
+        agent_text = "Worker verified landed commits: " + self.revision
+        self.finding = self.evidence(commits=[], pulls="malformed optional links", coverage=agent_text)
+        self.assertTrue(self.run_round().recorded)
+        [data] = self.recorded()
+        self.assertEqual(data["evidence"]["pulls"], [])
+        self.assertEqual(
+            data["evidence"]["coverage"],
+            f"Worker verified no landed commit SHAs for this finding.\n\nAgent coverage:\n{agent_text}",
+        )
+
+    def test_optional_links_do_not_push_a_credit_over_the_coverage_limit(self):
+        self.finding = self.evidence(
+            commits=[],
+            pulls=["https://github.com/TauCetiProject/TauCeti/pull/41"],
+            coverage="x" * cr.MAX_COVERAGE_LENGTH,
+        )
+        result = self.run_round()
+        self.assertFalse(result.recorded)
+        self.assertIn(f"coverage with commit verification exceeds {cr.MAX_COVERAGE_LENGTH} characters", result.text)
+        self.finding["coverage"] = "x" * (cr.MAX_COVERAGE_LENGTH - 80)
+        self.assertTrue(self.run_round().recorded)
+        [data] = self.recorded()
+        self.assertNotIn("unchecked provenance", data["evidence"]["coverage"])
+
+    def test_landed_commit_must_be_a_commit_in_the_inspected_history(self):
+        git("branch", "main-state", cwd=self.checkout)
+        git("checkout", "--quiet", "-b", "unmerged", cwd=self.checkout)
+        unmerged = self.commit({"Lib/Unmerged.lean": "theorem unmerged : True := trivial\n"})
+        git("checkout", "--quiet", "main-state", cwd=self.checkout)
+        later = self.commit({"Lib/Later.lean": "theorem later : True := trivial\n"})
+        git("push", "--quiet", "origin", "HEAD:refs/heads/main", cwd=self.checkout)
+        tree = git("rev-parse", self.revision + "^{tree}", cwd=self.checkout).strip()
+        for sha in (unmerged, later, tree, "f" * 40):
+            with self.subTest(sha):
+                self.finding = self.evidence(commits=[sha], pulls=[])
+                result = self.run_round()
+                self.assertFalse(result.recorded)
+                self.assertIn(f"commit {sha[:12]} is not a landed commit in the inspected revision", result.text)
+        self.assertEqual(self.recorded(), [])
+        self.finding = self.evidence(commits=[self.revision], pulls=[])
+        self.assertTrue(self.run_round().recorded)
+
+    def test_commit_only_provenance_does_not_establish_completion(self):
+        self.finding = self.evidence(commits=[self.revision], pulls=[], declarations=[])
+        result = self.run_round()
+        self.assertFalse(result.recorded)
+        self.assertIn("must cite declarations or Mathlib material", result.text)
+        self.assertEqual(self.recorded(), [])
+
     def test_a_queue_landing_counts_only_when_verified(self):
         self.pulls[41] = {"merged": False, "state": "closed", "base": {"ref": "main"}, "title": "[Merged by Bors] - x"}
         self.finding = self.evidence()

@@ -36,6 +36,7 @@ from pathlib import Path
 NS = "refs/tauceti-credits/v1"
 SCHEMA = "tauceti-credit/v1"
 LIFETIME_S = 30 * 86400
+MAX_COVERAGE_LENGTH = 20_000
 STATEMENT = "compared the cited declarations with the whole section"
 KINDS = ("credit", "confirmation", "withdrawal")
 
@@ -168,7 +169,7 @@ def check_evidence(evidence) -> str | None:
         return "mathlib must be a note or absent"
     if not (pulls or names or mathlib):
         return "evidence must name a pull request, a declaration or Mathlib material"
-    if not _text(evidence.get("coverage"), 20000):
+    if not _text(evidence.get("coverage"), MAX_COVERAGE_LENGTH):
         return "evidence must say how it covers the whole section (coverage)"
     return None
 
