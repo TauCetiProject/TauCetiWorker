@@ -20,7 +20,6 @@ import pwd
 import re
 import resource
 import shutil
-import stat
 import subprocess
 import tempfile
 import time
@@ -142,6 +141,10 @@ def locked(pool, key, *, readonly=False, deadline=None):
 
 
 def atomic_json(path, value):
+    atomic_text(path, json.dumps(value))  # `dumps`, not `dump`: only it uses the C encoder.
+
+
+def atomic_text(path, text):
     # These are disposable cache indexes, not accounting/source records. Atomic rename
     # protects readers; fsync per module would serialize tens of thousands of writes.
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -149,7 +152,7 @@ def atomic_json(path, value):
     try:
         with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as out:
             temporary = Path(out.name)
-            json.dump(value, out)
+            out.write(text)
         os.replace(temporary, path)
     finally:
         if temporary is not None:
@@ -162,6 +165,8 @@ class LinkDeferred(Unavailable):
 
 def link(source, target, guard=None):
     """Hard-link, never copy: a copy would be a second private instance of shared bytes.
+
+    Returns whether it created the name.
 
     A vanished source stays `FileNotFoundError` (a GC race the caller may treat as a miss).
     It only creates a new name (an existing target is kept). Build-output payloads pass a
@@ -183,11 +188,13 @@ def link(source, target, guard=None):
                 guard.rescan()
                 if not guard.link(source, before, target, recent_ok=True):
                     raise LinkDeferred(f"{source} is in use or changed; not linking it into {target}")
-            return
+            return True
         os.link(source, target)
+        return True
     except (FileExistsError, FileNotFoundError) as error:
         if isinstance(error, FileNotFoundError):
             raise
+        return False
     except OSError as error:
         raise SharedLinkUnavailable(f"cannot hard-link {source} -> {target}: {error}") from error
 
@@ -434,24 +441,24 @@ class Remembered:
 
     RACY = 2.0
     NAME = "tauceti-json-index.json"
+    HEAD, MIDDLE = b'{"sha256":"', b'","rows":'  # then the rows' exact bytes, which the digest covers
 
     def __init__(self, private):
         self.path = Path(private) / self.NAME
         self.rows = {}
         self.used = {}
         self.read_count = 0
-        try:
-            with open(self.path) as stream:
-                stored = json.load(stream)
-            rows = stored.get("rows")
-            if isinstance(rows, dict) and stored.get("sha256") == self._digest(rows):
-                self.rows = rows
-        except (OSError, ValueError, AttributeError):
-            pass
+        start = len(self.HEAD) + 64 + len(self.MIDDLE)
+        with contextlib.suppress(OSError, ValueError):
+            raw = self.path.read_bytes()
+            body = raw[start:-1]
+            if raw[:start] == self._head(body) and raw[-1:] == b"}":
+                rows = json.loads(body)
+                self.rows = rows if isinstance(rows, dict) else {}
 
-    @staticmethod
-    def _digest(rows):
-        return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    @classmethod
+    def _head(cls, body):
+        return cls.HEAD + hashlib.sha256(body).hexdigest().encode() + cls.MIDDLE
 
     def read(self, path, *, replaced_only=False):
         key = str(path)
@@ -478,7 +485,43 @@ class Remembered:
         if not self.read_count and self.used.keys() == self.rows.keys():
             return  # Every file was remembered: the index is already right.
         with contextlib.suppress(OSError):
-            atomic_json(self.path, dict(sha256=self._digest(self.used), rows=self.used))
+            body = json.dumps(self.used, separators=(",", ":"))
+            atomic_text(self.path, self._head(body.encode()).decode() + body + "}")
+
+
+class Listing:
+    """The regular files in the private store's `artifacts`, listed once instead of a `stat` per name.
+
+    Transfer and hydration ask for every output of every module, about 900k names a round, and
+    almost all are there. A name that is not listed is looked up, so a symbolic link or a newer
+    file counts as before.
+
+    A listed name could be deleted before hydration ends. What deletes from a worker's own store is
+    kept out by two locks every round holds: the store's pruner and the between-rounds relink by
+    `build-tree.lock` (`background_relink.stop`), retention by that and `round.lock`. They do not
+    keep out the round's own agent, beside which `tauceti-verify` prepares again, nor a second
+    worker on an operator-supplied `LAKE_CACHE_DIR`. So `expand` lists again once it is done
+    (`refresh`), and hydrates again if a name has gone.
+    """
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.names = self._list()
+
+    def _list(self):
+        try:
+            with os.scandir(self.directory) as found:
+                return {item.name for item in found if item.is_file(follow_symlinks=False)}
+        except OSError:
+            return set()  # Missing, or unusable: then the lookups and links that follow report it.
+
+    def has(self, name):
+        return name in self.names or (self.directory / name).is_file()
+
+    def refresh(self):
+        """List again; whether an artifact listed or linked before has gone."""
+        before, self.names = self.names, self._list()
+        return any(ARTIFACT.fullmatch(name) for name in before - self.names)
 
 
 def private_mapping(private, key, known, remembered=None):
@@ -486,6 +529,19 @@ def private_mapping(private, key, known, remembered=None):
         path = private / "outputs/TauCeti" / (key + ".json")
         known[key] = read_json(path) if remembered is None else remembered.read(path)
     return known[key]
+
+
+def write_mapping(private, key, value, known):
+    atomic_json(private / "outputs/TauCeti" / (key + ".json"), value)
+    known[key] = value
+
+
+def write_deferred(private, deferred, known):
+    """Write the raw mappings `transfer` left to hydration for every key it did not hydrate."""
+    for key in list(deferred):
+        if known.get(key) == deferred[key]:
+            write_mapping(private, key, deferred[key], known)
+        del deferred[key]
 
 
 def hydrate(
@@ -499,15 +555,18 @@ def hydrate(
     refused=None,
     ci_outputs=None,
     remembered=None,
+    listing=None,
 ):
     path = entry / "entry.json"
     row = read_json(path) if remembered is None else remembered.read(path, replaced_only=True)
     names = list(dict.fromkeys(descriptions(row["data"])))
     try:
-        if not all(stat.S_ISREG((entry / name).lstat().st_mode) for name in names):
-            raise ValueError("incomplete expanded entry")
+        with os.scandir(entry) as found:  # One listing, not an `lstat` per output.
+            present = {item.name for item in found if item.is_file(follow_symlinks=False)}
     except FileNotFoundError:
-        raise ValueError("incomplete expanded entry") from None
+        present = set()
+    if not present.issuperset(names):
+        raise ValueError("incomplete expanded entry")
     desired = dict(schemaVersion=SCHEMA, service=None, data=row["data"])
     keys = input_hash if isinstance(input_hash, list) else [input_hash]
     known = {} if private_mappings is None else private_mappings
@@ -521,14 +580,15 @@ def hydrate(
         raise ValueError("entry holds bytes relinking rejected")
     # No reconcile here: hydration runs under exclusive batch locks for every round on the host,
     # and reconciling hashes whole files. The pool collector's sweep merges duplicate inodes.
-    missing = [name for name in names if not (private / "artifacts" / name).is_file()]
+    listing = Listing(private / "artifacts") if listing is None else listing
+    missing = [name for name in names if not listing.has(name)]
     started = clock()
     for name in missing:
         # Deferred links stop here, before any mapping names these artifacts.
-        link(entry / name, private / "artifacts" / name, guard)
+        if link(entry / name, private / "artifacts" / name, guard):
+            listing.names.add(name)
     for key in changed:
-        atomic_json(private / "outputs/TauCeti" / (key + ".json"), desired)
-        known[key] = desired
+        write_mapping(private, key, desired, known)
     if ci_outputs is not None:
         ci_outputs.update(dict.fromkeys(keys, row["data"]))  # what Lake now restores for each key
     if report is not None:
@@ -569,7 +629,7 @@ def foreign_inputs(download, cwd):
         ).stdout
     except (OSError, subprocess.SubprocessError):
         return set()
-    foreign, native = set(), set()
+    listed = []
     for path in paths:
         header, _, out = out.partition(b"\n")
         parts = header.split()
@@ -579,6 +639,11 @@ def foreign_inputs(download, cwd):
             toolchain, out = out[:size].decode(errors="replace").strip(), out[size + 1 :]
         if toolchain is None:
             continue  # A revision this checkout lacks proves neither toolchain.
+        listed.append((path, toolchain))
+    foreign, native = set(), set()
+    if all(toolchain == own for _, toolchain in listed):
+        return foreign  # The usual case: don't parse every map (64 maps are 6 million lines).
+    for path, toolchain in listed:
         try:
             lines = path.read_text().splitlines()[1:]
         except OSError:
@@ -676,11 +741,17 @@ def named_archives(pool, cwd, env):
     return names
 
 
-def expand(*args, **options):
+def expand(download, private, cwd, env, pool, report, *, listing=None, **options):
     """Expand and hydrate every selected archive (see `_expand`), retrying helpers that run past a deadline."""
+    listing = Listing(private / "artifacts") if listing is None else listing
     token = RETRY_TOOLS.set(True)
     try:
-        return _expand(*args, **options)
+        _expand(download, private, cwd, env, pool, report, listing=listing, **options)
+        if listing.refresh():
+            log("expanded cache: private artifacts were deleted during preparation; hydrating again")
+            hits = report["hits"]
+            _expand(download, private, cwd, env, pool, report, listing=listing, **options)
+            report["hits"] = hits
     finally:
         RETRY_TOOLS.reset(token)
 
@@ -698,6 +769,7 @@ def _expand(
     deadline=None,
     ci_outputs=None,
     remembered=None,
+    listing,
 ):
     """Expand and hydrate every selected archive, or raise: partial hydration is not a fallback.
 
@@ -737,6 +809,7 @@ def _expand(
                     refused=refused,
                     ci_outputs=ci_outputs,
                     remembered=remembered,
+                    listing=listing,
                 )
                 report["hits"] += 1
 
@@ -890,6 +963,7 @@ def _expand(
                         refused=refused,
                         ci_outputs=ci_outputs,
                         remembered=remembered,
+                        listing=listing,
                     )
                     report["expanded"] += 1
                     completed += 1
@@ -898,56 +972,82 @@ def _expand(
 
 
 def transfer(
-    download, private, seeded=(), *, manifest=None, private_mappings=None, guard=None, remembered=None, virtual=()
+    download,
+    private,
+    seeded=(),
+    *,
+    manifest=None,
+    private_mappings=None,
+    guard=None,
+    remembered=None,
+    virtual=(),
+    listing=None,
+    deferred=None,
 ):
     """Preserve downloads on unsupported toolchains, without linking mutable metadata.
 
     `virtual` names TauCeti mappings answered from the host (`FetchReuse`): they are in `manifest`
-    but not on disk, and are transferred as if Lake had written them."""
+    but not on disk, and are transferred as if Lake had written them. With `deferred`, a new raw
+    archive mapping goes there instead of to disk: hydration is about to write its expanded form,
+    and `write_deferred` writes those it did not reach."""
     manifest = mappings(download) if manifest is None else manifest
     known = {} if private_mappings is None else private_mappings
     from .canonical_store import Guard
 
     guard = Guard() if guard is None else guard
+    listing = Listing(private / "artifacts") if listing is None else listing
     wanted = {name for _, name in entries(download, manifest)}
     for row in manifest.values():
         if isinstance(row.get("data"), dict):
             with contextlib.suppress(ValueError):
                 wanted.update(descriptions(row["data"]))
-    answered = {download / "outputs/TauCeti" / (key + ".json") for key in virtual}
-    for directory in ("artifacts", "outputs", "revisions"):
-        sources = list((download / directory).rglob("*"))
-        if directory == "outputs":
-            sources += sorted(answered.difference(sources))
-        for source in sources:
-            if directory == "artifacts" and source.name not in wanted and source.name in seeded:
+    artifacts = download / "artifacts"
+    for source in artifacts.rglob("*"):
+        if source.name not in wanted and source.name in seeded:
+            continue
+        if source.name in listing.names and source.parent == artifacts:
+            continue  # An existing name is kept.
+        if not source.is_symlink() and source.is_file():
+            if (
+                link(source, private / "artifacts" / source.relative_to(artifacts), guard)
+                and source.parent == artifacts
+            ):
+                listing.names.add(source.name)
+    outputs = download / "outputs/TauCeti"
+    for key, data in manifest.items():
+        before = private_mapping(private, key, known, remembered)
+        if isinstance(before.get("data"), dict):
+            try:
+                descriptions(before["data"])
+                continue  # Preserve this worker's valid expanded native mapping.
+            except ValueError:
+                pass  # Repair malformed private mappings using the fresh download.
+        # Interrupted/malformed fresh metadata must not replace good private state.
+        if not data or before == data or (key not in virtual and (outputs / (key + ".json")).is_symlink()):
+            continue
+        if deferred is not None and isinstance(data.get("data"), str):
+            deferred[key] = known[key] = data
+        else:
+            write_mapping(private, key, data, known)
+    for directory in ("outputs", "revisions"):
+        for source in (download / directory).rglob("*"):
+            if source.suffix == ".json" and source.stem in manifest and source.parent == outputs:
                 continue
-            if source not in answered and (source.is_symlink() or not source.is_file()):
+            if source.is_symlink() or not source.is_file():
                 continue
             target = private / directory / source.relative_to(download / directory)
-            if directory == "artifacts":
-                link(source, target, guard)
-                continue
             if source.suffix != ".json":
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, target)
                 continue
-            key = source.stem if source.parent == download / "outputs/TauCeti" else None
-            before = private_mapping(private, key, known, remembered) if key in manifest else read_json(target)
+            before = read_json(target)
             if directory == "outputs" and isinstance(before.get("data"), dict):
-                try:
+                with contextlib.suppress(ValueError):
                     descriptions(before["data"])
-                    continue  # Preserve this worker's valid expanded native mapping.
-                except ValueError:
-                    pass  # Repair malformed private mappings using the fresh download.
-            target.parent.mkdir(parents=True, exist_ok=True)
-            data = manifest[key] if key in manifest else read_json(source)
-            if not data:
-                continue  # Interrupted/malformed fresh metadata must not replace good private state.
-            if before != data:
+                    continue
+            data = read_json(source)
+            if data and before != data:
                 atomic_json(target, data)
-            if key in manifest:
-                known[key] = data
 
 
 def drop_disagreeing_traces(checkout, ci_outputs, report, *, guard=None):
@@ -1522,6 +1622,15 @@ def preparation(cwd, env, *, refetch=None, report=None):
                 report["fetch_reused"] = len(fetches.reused)
             private_mappings = {}
             remembered = Remembered(private)
+            listing = Listing(private / "artifacts")
+            hydrates = ready and env.get("LAKE_ARTIFACT_CACHE", "1").lower() not in ("0", "false", "off")
+            deferred = {} if hydrates else None
+
+            def keep_raw():
+                with contextlib.suppress(OSError):  # the failure that led here is the one to report
+                    write_deferred(private, deferred or {}, private_mappings)
+
+            leases.callback(keep_raw)  # whatever fails from here on, as if transfer had written them
             try:
                 with measured(report, "transfer"):
                     transfer(
@@ -1532,6 +1641,8 @@ def preparation(cwd, env, *, refetch=None, report=None):
                         private_mappings=private_mappings,
                         remembered=remembered,
                         virtual=fetches.virtual,
+                        listing=listing,
+                        deferred=deferred,
                     )
             except Exception as error:
                 if ready:
@@ -1555,7 +1666,7 @@ def preparation(cwd, env, *, refetch=None, report=None):
                 ]
                 atomic_json(download / SHARED_DOWNLOADS, dict(archives=sorted(listed)))
             turn.close()
-            if ready and env.get("LAKE_ARTIFACT_CACHE", "1").lower() not in ("0", "false", "off"):
+            if hydrates:
                 try:
                     try:
                         with measured(report, "expand_hydrate"):
@@ -1571,6 +1682,7 @@ def preparation(cwd, env, *, refetch=None, report=None):
                                 deadline=deadline,
                                 ci_outputs=ci_outputs,
                                 remembered=remembered,
+                                listing=listing,
                             )
                     except CorruptArchive as error:
                         # A stale local .ltar must not poison every future round. Detach
@@ -1587,6 +1699,7 @@ def preparation(cwd, env, *, refetch=None, report=None):
                         with measured(report, "refetch"):
                             fetches.materialize()
                             refetch(warm_env)
+                        listing.refresh()  # without the archive just removed
                         with measured(report, "manifest"):
                             manifest = mappings(download)
                             report["mappings"] = len(manifest)
@@ -1598,6 +1711,8 @@ def preparation(cwd, env, *, refetch=None, report=None):
                                 manifest=manifest,
                                 private_mappings=private_mappings,
                                 remembered=remembered,
+                                listing=listing,
+                                deferred=deferred,
                             )
                         with measured(report, "expand_hydrate"):
                             expand(
@@ -1612,7 +1727,9 @@ def preparation(cwd, env, *, refetch=None, report=None):
                                 deadline=deadline,
                                 ci_outputs=ci_outputs,
                                 remembered=remembered,
+                                listing=listing,
                             )
+                    write_deferred(private, deferred, private_mappings)
                     with measured(report, "ci_disagreeing"):
                         drop_disagreeing_traces(cwd, ci_outputs, report)
                 except Unavailable:

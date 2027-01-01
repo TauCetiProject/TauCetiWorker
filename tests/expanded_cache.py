@@ -116,10 +116,10 @@ class Cache(unittest.TestCase):
         again = cache.Remembered(private)
         with patch.object(cache, "read_json", side_effect=AssertionError("re-read an unchanged file")):
             self.assertEqual(again.read(path), dict(data="old"))
-        # A damaged index (still valid JSON) is ignored, not trusted.
-        stored = json.loads((private / cache.Remembered.NAME).read_text())
-        stored["rows"][str(path)][1]["data"] = "forged"
-        (private / cache.Remembered.NAME).write_text(json.dumps(stored))
+        # A damaged index (still valid JSON, same length) is ignored, not trusted.
+        index = private / cache.Remembered.NAME
+        index.write_bytes(index.read_bytes().replace(b'"old"', b'"bad"'))
+        self.assertEqual(json.loads(index.read_text())["rows"][str(path)][1], dict(data="bad"))
         self.assertEqual(cache.Remembered(private).read(path), dict(data="old"))
         # Rewritten in place with the same size: the mtime differs, so it is read again.
         path.write_text(path.read_text().replace("old", "new"))
@@ -163,6 +163,239 @@ class Cache(unittest.TestCase):
         (entry / other["i"]).unlink()
         with self.assertRaisesRegex(ValueError, "incomplete"):
             cache.hydrate(entry, private, "d" * 16, remembered=later, private_mappings={})
+
+    def _entry(self, key, **change):
+        data = dict(o=[key[0] * 15 + "1.olean"], i=key[0] * 15 + "2.ilean", m=False) | change
+        entry = self.pool / "entries" / key
+        entry.mkdir(parents=True)
+        for name in cache.descriptions(data):
+            (entry / name).write_bytes(b"cached")
+        atomic_json(entry / "entry.json", dict(data=data))
+        return entry, data
+
+    def test_listing_restores_deleted_private_artifacts_and_follows_links(self):
+        entry, data = self._entry("a" * 16)
+        private = self.root / "private"
+        cache.hydrate(entry, private, "d" * 16)
+        olean, ilean = (private / "artifacts" / name for name in cache.descriptions(data))
+        olean.unlink()  # an agent or the pruner deleted it since
+        kept = self.root / "elsewhere"
+        ilean.rename(kept)
+        ilean.symlink_to(kept)  # a link to a file counts as present, as before
+        report = {}
+        listing = cache.Listing(private / "artifacts")
+        cache.hydrate(entry, private, "d" * 16, listing=listing, report=report)
+        self.assertEqual(report["installed_artifacts"], 1)
+        self.assertEqual(olean.stat().st_ino, (entry / olean.name).stat().st_ino)
+        self.assertTrue(ilean.is_symlink())
+        ilean.unlink()
+        ilean.symlink_to(self.root / "gone")  # dangling: absent, and the existing name is kept
+        cache.hydrate(entry, private, "d" * 16, listing=cache.Listing(private / "artifacts"))
+        self.assertTrue(ilean.is_symlink())
+
+    def test_hydration_refuses_an_entry_whose_output_is_not_a_regular_file(self):
+        entry, data = self._entry("a" * 16)
+        name = cache.descriptions(data)[0]
+        (entry / name).rename(self.root / "moved")
+        (entry / name).symlink_to(self.root / "moved")
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            cache.hydrate(entry, self.root / "private", "d" * 16)
+
+    def test_deferred_mappings_are_written_once_or_kept_raw(self):
+        download, private = self.root / "download", self.root / "private"
+        folder = download / "outputs/TauCeti"
+        raw = {key * 16: dict(data="a" * 16 + ".ltar") for key in "def"}
+        for key, row in raw.items():
+            atomic_json(folder / (key + ".json"), row)
+        # `f` is malformed here: it is repaired like a missing one.
+        atomic_json(private / "outputs/TauCeti" / ("f" * 16 + ".json"), dict(data=dict(o="../x", i=1)))
+        known, deferred = {}, {}
+        cache.transfer(download, private, private_mappings=known, deferred=deferred)
+        self.assertEqual(deferred, raw)
+        self.assertFalse((private / "outputs/TauCeti" / ("d" * 16 + ".json")).exists())
+        entry, data = self._entry("a" * 16)
+        cache.hydrate(entry, private, "d" * 16, private_mappings=known)
+        cache.write_deferred(private, deferred, known)
+        read = lambda key: json.loads((private / "outputs/TauCeti" / (key * 16 + ".json")).read_text())  # noqa: E731
+        self.assertEqual(read("d")["data"], data)
+        self.assertEqual([read("e"), read("f")], [raw["e" * 16], raw["f" * 16]])
+        self.assertEqual(deferred, {})
+
+    def test_failed_expansion_still_keeps_the_raw_downloads(self):
+        private = self.root / "private"
+        env = dict(os.environ, LAKE_CACHE_DIR=str(private))
+        archive = "a" * 16 + ".ltar"
+        with (
+            patch.object(cache, "expand", side_effect=cache.Unavailable("stopped")),
+            self.assertRaisesRegex(cache.Unavailable, "stopped"),
+            cache.preparation(self.root, env) as warm,
+        ):
+            download = Path(warm["LAKE_CACHE_DIR"])
+            atomic_json(download / "outputs/TauCeti" / ("d" * 16 + ".json"), dict(data=archive))
+            (download / "artifacts").mkdir(exist_ok=True)
+            (download / "artifacts" / archive).write_bytes(b"archive")
+        self.assertEqual(
+            json.loads((private / "outputs/TauCeti" / ("d" * 16 + ".json")).read_text()), dict(data=archive)
+        )
+        self.assertTrue((private / "artifacts" / archive).is_file())
+
+    RAW = dict(data="a" * 16 + ".ltar")
+
+    def _raw_mapping_survives(self, error):
+        """Run a preparation that fetched one raw mapping and then fails with `error`."""
+        private = self.root / "private"
+        env = dict(os.environ, LAKE_CACHE_DIR=str(private))
+        with self.assertRaises(error), cache.preparation(self.root, env) as warm:
+            atomic_json(Path(warm["LAKE_CACHE_DIR"]) / "outputs/TauCeti" / ("d" * 16 + ".json"), self.RAW)
+        mapping = private / "outputs/TauCeti" / ("d" * 16 + ".json")
+        self.assertEqual(json.loads(mapping.read_text()), self.RAW)
+
+    def test_a_transfer_failing_after_deferral_keeps_the_raw_mappings(self):
+        real = cache.transfer
+
+        def full_disk(*args, **options):
+            real(*args, **options)
+            self.assertEqual(options["deferred"], {"d" * 16: self.RAW})
+            raise OSError(28, "No space left on device")
+
+        with patch.object(cache, "transfer", full_disk):
+            self._raw_mapping_survives(cache.Unavailable)
+
+    def test_a_failure_publishing_revision_maps_keeps_the_raw_mappings(self):
+        real_transfer, real_link, over = cache.transfer, cache.link, []
+
+        def transfer(download, *args, **options):
+            real_transfer(download, *args, **options)
+            (download / "revisions/TauCeti").mkdir(parents=True, exist_ok=True)
+            (download / "revisions/TauCeti" / ("e" * 40 + ".jsonl")).write_text("x")
+            over.append(True)
+
+        def link(*args):
+            if over:
+                raise cache.SharedLinkUnavailable("no links")  # not an OSError
+            return real_link(*args)
+
+        with patch.object(cache, "transfer", transfer), patch.object(cache, "link", link):
+            self._raw_mapping_survives(cache.SharedLinkUnavailable)
+
+    def test_a_round_stopped_during_expansion_keeps_the_raw_mappings(self):
+        with patch.object(cache, "expand", side_effect=SystemExit(143)):  # SIGTERM
+            self._raw_mapping_survives(SystemExit)
+
+    def test_a_raw_mapping_that_cannot_be_written_fails_the_preparation(self):
+        private = self.root / "private"
+        env = dict(os.environ, LAKE_CACHE_DIR=str(private))
+        with (
+            patch.object(cache, "expand"),  # hydrates nothing: the mapping stays deferred
+            patch.object(cache, "write_mapping", side_effect=OSError(28, "No space left on device")),
+            self.assertRaisesRegex(cache.Unavailable, "No space left"),
+            cache.preparation(self.root, env) as warm,
+        ):
+            atomic_json(Path(warm["LAKE_CACHE_DIR"]) / "outputs/TauCeti" / ("d" * 16 + ".json"), self.RAW)
+
+    def test_an_unusable_artifacts_directory_is_reported_as_before(self):
+        private = self.root / "private"
+        private.mkdir()
+        (private / "artifacts").write_text("not a directory")
+        env = dict(os.environ, LAKE_CACHE_DIR=str(private))
+
+        def fetch(warm):
+            download = Path(warm["LAKE_CACHE_DIR"])
+            atomic_json(download / "outputs/TauCeti" / ("d" * 16 + ".json"), self.RAW)
+            (download / "artifacts").mkdir(exist_ok=True)
+            (download / "artifacts" / self.RAW["data"]).write_bytes(b"archive")
+
+        with self.assertRaises(cache.Unavailable), cache.preparation(self.root, env) as warm:
+            fetch(warm)
+        with self.assertRaisesRegex(RuntimeError, "the fetch failed"), cache.preparation(self.root, env) as warm:
+            fetch(warm)
+            raise RuntimeError("the fetch failed")
+
+    def test_artifacts_deleted_during_hydration_are_restored(self):
+        private, download = self.root / "private", self.root / "download"
+        manifest = {}
+        for key in "ab":
+            self._entry(key * 16, l=key * 16 + ".ltar")
+            manifest[key * 16] = dict(data=key * 16 + ".ltar")
+        options = dict(manifest=manifest, private_mappings={})
+        real = cache.hydrate
+        calls = []
+
+        def hydrate(*args, **options):
+            real(*args, **options)
+            calls.append(args[0].name)
+            if len(calls) == 2:
+                victim.unlink()  # the agent, or another worker on a shared store
+
+        # Linked by this very pass, listed before it, and an archive.
+        for name in ("a" * 15 + "1.olean", "a" * 15 + "1.olean", "a" * 16 + ".ltar"):
+            victim = private / "artifacts" / name
+            calls.clear()
+            report = dict(hits=0, expanded=0)
+            with patch.object(cache, "hydrate", hydrate):
+                cache.expand(download, private, self.root, {}, self.pool, report, **options)
+            self.assertEqual((len(calls), report["hits"]), (4, 2))
+            self.assertEqual(victim.stat().st_ino, (self.pool / "entries" / ("a" * 16) / name).stat().st_ino)
+        # A dangling link where an artifact belongs is never listed, so it asks for no second pass.
+        victim.unlink()
+        victim.symlink_to(self.root / "gone")
+        calls.clear()
+        with patch.object(cache, "hydrate", hydrate):
+            calls.append("one pass only")
+            calls.append("no deletion")
+            cache.expand(download, private, self.root, {}, self.pool, dict(hits=0, expanded=0), **options)
+        self.assertEqual(len(calls), 4)
+
+    def test_transfer_skips_linked_mappings_but_not_answered_ones_and_keeps_nested_files(self):
+        download, private = self.root / "download", self.root / "private"
+        folder = download / "outputs/TauCeti"
+        folder.mkdir(parents=True)
+        elsewhere = self.root / "elsewhere.json"
+        atomic_json(elsewhere, self.RAW)
+        for key in "de":
+            (folder / (key * 16 + ".json")).symlink_to(elsewhere)
+        (folder / ("d" * 16 + ".note")).write_text("not a mapping")
+        name = "a" * 16 + ".ltar"
+        for path in (download / "artifacts" / name, download / "artifacts/nested" / name):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(path.parent.name.encode())
+        manifest = {key * 16: self.RAW for key in "de"}
+        for deferred in (None, {}):
+            target = private / str(deferred)
+            cache.transfer(download, target, manifest=manifest, virtual={"e" * 16}, deferred=deferred)
+            cache.write_deferred(target, deferred or {}, {k: v for k, v in (deferred or {}).items()})
+            written = sorted(path.name for path in (target / "outputs/TauCeti").iterdir())
+            self.assertEqual(written, ["d" * 16 + ".note", "e" * 16 + ".json"])
+            self.assertEqual((target / "artifacts" / name).read_bytes(), b"artifacts")
+            self.assertEqual((target / "artifacts/nested" / name).read_bytes(), b"nested")
+
+    def test_revision_maps_are_parsed_only_when_one_has_another_toolchain(self):
+        checkout, download = self.root / "checkout", self.root / "download"
+        checkout.mkdir()
+        git = lambda *a: subprocess.run(  # noqa: E731
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *a],
+            cwd=checkout,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        git("init", "-q")
+        revisions = []
+        for toolchain in ("new", "own"):
+            (checkout / "lean-toolchain").write_text(toolchain)
+            git("add", ".")
+            git("commit", "-qm", toolchain)
+            revisions.append(git("rev-parse", "HEAD"))
+        folder = download / "revisions/TauCeti"
+        folder.mkdir(parents=True)
+        (folder / (revisions[1] + ".jsonl")).write_text('"v"\n["' + "1" * 16 + '","x"]\n')
+        # A revision this checkout lacks proves neither toolchain: its inputs are not foreign.
+        (folder / ("0" * 40 + ".jsonl")).write_text('"v"\n["' + "3" * 16 + '","x"]\n')
+        with patch.object(cache.json, "loads", side_effect=AssertionError("parsed a native map")):
+            self.assertEqual(cache.foreign_inputs(download, checkout), set())
+        rows = "".join(f'["{key * 16}","x"]\n' for key in "12")
+        (folder / (revisions[0] + ".jsonl")).write_text('"v"\n' + rows)
+        self.assertEqual(cache.foreign_inputs(download, checkout), {"2" * 16})
 
     def _trace(self, checkout, module, dep, outputs):
         trace = checkout / ".lake/build/lib/lean" / (module + ".trace")
