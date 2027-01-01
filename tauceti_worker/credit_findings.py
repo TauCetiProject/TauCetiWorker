@@ -36,6 +36,7 @@ from .config import Die, log
 
 FILE = "finding.json"
 _SHA = re.compile(r"[0-9a-f]{40}")
+_PR_LINK = re.compile(r"https://[A-Za-z0-9.-]+(?::[0-9]+)?/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pulls?/([1-9][0-9]{0,19})/?")
 _KEYWORDS = "theorem|lemma|def|abbrev|instance|structure|class|inductive|opaque|axiom"
 
 
@@ -49,13 +50,13 @@ class Finding:
 def prompt_text(path: str, slug: str) -> str:
     """The sub-bullet of the assignment that offers the finding, with the agent's path to the file."""
     example = (
-        '{"revision": "<40-hex commit>", "pulls": [1234], '
+        '{"revision": "<40-hex inspected commit>", "commits": ["<40-hex landed commit>"], '
         '"declarations": [{"name": "TauCeti.Foo.bar", "in": "TauCeti"}], '
         '"mathlib": "<optional note>", "coverage": "<which declaration covers each requirement>"}'
     )
     days = credits.LIFETIME_S // 86400
     return f"""\
-  - **If `{slug}` is already in the library in full**, open no pull request. Instead write `{path}`, one JSON object `{example}`, and stop. `revision` is the commit of TauCeti `main` you inspected (`git rev-parse HEAD` in your checkout); `pulls` are the numbers of pull requests merged into TauCeti `main`; `declarations` are full names declared at that revision, each `in` `TauCeti` or `Mathlib`; `mathlib` describes Mathlib material that covers it, when that is the evidence; `coverage` takes the section's requirements one by one (statements, hypotheses, constructions) and names what covers each. The worker checks that each pull request landed and each TauCeti declaration exists, and records a credit: the section is not handed out again for {days} days, and it counts as done only once another account compares your citations with the whole section and confirms them. A section that is only partly there gets no finding: author what is missing.
+  - **If `{slug}` is already in the library in full**, open no pull request. Instead write `{path}`, one JSON object `{example}`, and stop. `revision` is the commit of TauCeti `main` you inspected (`git rev-parse HEAD` in your checkout). In `commits`, cite the full SHAs of the actual landed commits from that revision's Git history, including any squashes. Do not use PR head or staging SHAs. Use `"commits": []` when citing only declarations or Mathlib material. You may add `pulls` with full HTTPS PR links for provenance, including from a different forge. `declarations` lists full names at that revision, each `in` `TauCeti` or `Mathlib`; `mathlib` describes supporting Mathlib material; `coverage` names the evidence for each requirement. The worker checks landed commits against the inspected revision and scans for the cited TauCeti declarations. A credit holds the item for {days} days, and it counts as done only once another account compares the citations with the whole section and confirms them. A section that is only partly there gets no finding: author what is missing.
 """
 
 
@@ -90,19 +91,40 @@ def read(path: Path, url_of=None) -> tuple[dict | None, str]:
         data = json.loads(raw)
     except ValueError:
         return None, "the finding file is not JSON"
-    if not isinstance(data, dict) or set(data) - {"revision", "pulls", "declarations", "mathlib", "coverage"}:
-        return None, "the finding is not an object of revision, pulls, declarations, mathlib and coverage"
+    if not isinstance(data, dict) or set(data) - {
+        "revision",
+        "commits",
+        "pulls",
+        "declarations",
+        "mathlib",
+        "coverage",
+    }:
+        return None, "the finding is not an object of revision, commits, pulls, declarations, mathlib and coverage"
     if not isinstance(data.get("revision"), str) or not _SHA.fullmatch(data["revision"]):
         return None, "the finding names no full commit as its revision"
+    commits = None
+    if "commits" in data:
+        commits = data["commits"]
+        if not isinstance(commits, list) or any(not isinstance(sha, str) or not _SHA.fullmatch(sha) for sha in commits):
+            return None, "the finding's commits must be full commit SHAs"
+        commits = list(dict.fromkeys(commits))
+
     pulls = data.get("pulls") or []
     if not isinstance(pulls, list):
-        return None, "the finding's pulls must be pull request numbers"
-    numbers = []
+        return None, "the finding's pulls must be a list"
+    provenance = {}
     for value in pulls:
-        number, why = _pull_number(value, url_of)
-        if number is None:
-            return None, f"the finding's pulls must be pull request numbers: {why}"
-        numbers.append(number)
+        if commits is None:
+            number, why = _pull_number(value, url_of)
+            if number is None:
+                return None, f"the finding's pulls must be pull request numbers: {why}"
+            provenance[number] = {"number": number, "url": ""}
+        else:
+            url = value.strip().rstrip("/") if isinstance(value, str) else ""
+            link = _PR_LINK.fullmatch(url)
+            if link is None:
+                return None, "the finding's pulls must be full HTTPS pull request links for provenance"
+            provenance[url] = {"number": int(link[1]), "url": url}
     declarations = data.get("declarations") or []
     if not isinstance(declarations, list) or not all(
         isinstance(d, dict) and set(d) <= {"name", "in"} and isinstance(d.get("name"), str) for d in declarations
@@ -110,14 +132,16 @@ def read(path: Path, url_of=None) -> tuple[dict | None, str]:
         return None, "the finding's declarations must each be a name and where it is"
     named = [{"name": d["name"].strip(), "in": d.get("in", "TauCeti")} for d in declarations]
     mathlib = data.get("mathlib") or None
+    if commits is not None and not (named or mathlib):
+        return None, "a commit-based finding must cite declarations or Mathlib material"
     evidence = {
-        "pulls": [{"number": n, "url": ""} for n in dict.fromkeys(numbers)],
+        "pulls": list(provenance.values()),
         "declarations": named,
         "coverage": data.get("coverage"),
     }
     if mathlib is not None:
         evidence["mathlib"] = mathlib
-    return {"revision": data["revision"], "evidence": evidence}, ""
+    return {"revision": data["revision"], "commits": commits, "evidence": evidence}, ""
 
 
 def pull_landed(source, number: int) -> tuple[bool | None, str]:
@@ -201,7 +225,9 @@ def evidence_checkout(dest: Path) -> Path:
 def contains(checkout: Path, ancestor: str, descendant: str) -> bool | None:
     """Whether `ancestor` is `descendant` or one of its ancestors; None when either is unknown."""
     try:
-        rc = _git(checkout, "merge-base", "--is-ancestor", ancestor, descendant, timeout=120).returncode
+        rc = _git(
+            checkout, "--no-replace-objects", "merge-base", "--is-ancestor", ancestor, descendant, timeout=120
+        ).returncode
     except (OSError, subprocess.SubprocessError):
         return None
     return {0: True, 1: False}.get(rc)
@@ -364,7 +390,20 @@ def settle(w, item, path: Path, roadmap_sha: str = "", checkout: Path | None = N
         )
         text = f"roadmap: {name} named as already in the library at {revision[:12]}, but {why}; no credit was recorded"
         return _report(item, False, text, evidence)
-    for pull in evidence["pulls"]:
+    commits = finding["commits"]
+    for sha in commits or ():
+        try:
+            obj = _git(checkout, "--no-replace-objects", "cat-file", "-t", sha, timeout=30)
+            on_revision = obj.returncode == 0 and obj.stdout.strip() == "commit" and contains(checkout, sha, revision)
+        except (OSError, subprocess.SubprocessError):
+            on_revision = False
+        if on_revision is not True:
+            text = (
+                f"roadmap: {name}: commit {sha[:12]} is not a landed commit in the inspected revision "
+                f"{revision[:12]}; no credit was recorded"
+            )
+            return _report(item, False, text, evidence)
+    for pull in evidence["pulls"] if commits is None else ():
         pull["url"] = pull_url(pull["number"])
         landed, merge = pull_landed(w.gh, pull["number"])
         if landed is not True:
@@ -383,6 +422,9 @@ def settle(w, item, path: Path, roadmap_sha: str = "", checkout: Path | None = N
     problem = credits.check_evidence(evidence)
     if problem:
         return _report(item, False, f"roadmap: {name}: {problem}; no credit was recorded", evidence)
+    if commits:
+        # Keep the shared v1 ledger shape readable by workers that predate commit-based findings.
+        evidence["coverage"] += "\n\nVerified landed commits: " + ", ".join(commits)
     try:
         store = credits.store_for(w.cfg.state, current())
         why = store.why_not_writable()

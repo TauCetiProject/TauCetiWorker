@@ -920,6 +920,70 @@ class Findings(RoundFixture, unittest.TestCase):
             data["evidence"]["declarations"], [{"name": "Lib.Prob.zeroOne_law", "in": "TauCeti", "checked": True}]
         )
 
+    def test_historical_commit_evidence_preserves_cross_forge_links_without_pr_reads(self):
+        from tauceti_worker import credit_findings as cf
+
+        # Landed SHAs on TauCeti main, from Forgejo #21182 and an older GitHub Bors landing.
+        forgejo = "2ce8e5cc0f2b0390d58030d0dc73849eeefbd081"
+        github = "bda690475a0bc7afd795c64693de876dfe6128a0"
+        links = [
+            "https://git.taucetiproject.org/TauCetiProject/TauCeti/pulls/21182",
+            "https://github.com/TauCetiProject/TauCeti/pull/13682",
+        ]
+        self.finding = self.evidence(commits=[forgejo, github], pulls=links)
+        real_git = cf._git
+
+        def git_with_historical_commits(checkout, *args, **kwargs):
+            if args[-1] in (forgejo, github) and args[:-1] == ("--no-replace-objects", "cat-file", "-t"):
+                return subprocess.CompletedProcess(args, 0, "commit\n")
+            if args[:3] == ("--no-replace-objects", "merge-base", "--is-ancestor") and args[3] in (forgejo, github):
+                self.assertEqual(args[4:], (self.revision,))
+                return subprocess.CompletedProcess(args, 0)
+            return real_git(checkout, *args, **kwargs)
+
+        with (
+            patch.object(cf, "_git", side_effect=git_with_historical_commits),
+            patch.object(self.w.gh, "live_pull") as live_pull,
+        ):
+            self.assertTrue(self.run_round().recorded)
+            live_pull.assert_not_called()
+            self.w.gh.target_queue_landed.assert_not_called()
+        [data] = self.recorded()
+        self.assertEqual(
+            data["evidence"]["pulls"],
+            [
+                {"number": 21182, "url": links[0]},
+                {"number": 13682, "url": links[1]},
+            ],
+        )
+        self.assertIn(f"Verified landed commits: {forgejo}, {github}", data["evidence"]["coverage"])
+        self.assertTrue(data["evidence"]["declarations"][0]["checked"])
+
+    def test_landed_commit_must_be_a_commit_in_the_inspected_history(self):
+        git("branch", "main-state", cwd=self.checkout)
+        git("checkout", "--quiet", "-b", "unmerged", cwd=self.checkout)
+        unmerged = self.commit({"Lib/Unmerged.lean": "theorem unmerged : True := trivial\n"})
+        git("checkout", "--quiet", "main-state", cwd=self.checkout)
+        later = self.commit({"Lib/Later.lean": "theorem later : True := trivial\n"})
+        git("push", "--quiet", "origin", "HEAD:refs/heads/main", cwd=self.checkout)
+        tree = git("rev-parse", self.revision + "^{tree}", cwd=self.checkout).strip()
+        for sha in (unmerged, later, tree, "f" * 40):
+            with self.subTest(sha):
+                self.finding = self.evidence(commits=[sha], pulls=[])
+                result = self.run_round()
+                self.assertFalse(result.recorded)
+                self.assertIn(f"commit {sha[:12]} is not a landed commit in the inspected revision", result.text)
+        self.assertEqual(self.recorded(), [])
+        self.finding = self.evidence(commits=[self.revision], pulls=[])
+        self.assertTrue(self.run_round().recorded)
+
+    def test_commit_only_provenance_does_not_establish_completion(self):
+        self.finding = self.evidence(commits=[self.revision], pulls=[], declarations=[])
+        result = self.run_round()
+        self.assertFalse(result.recorded)
+        self.assertIn("must cite declarations or Mathlib material", result.text)
+        self.assertEqual(self.recorded(), [])
+
     def test_a_queue_landing_counts_only_when_verified(self):
         self.pulls[41] = {"merged": False, "state": "closed", "base": {"ref": "main"}, "title": "[Merged by Bors] - x"}
         self.finding = self.evidence()
