@@ -11,7 +11,10 @@ or `mode` in the pool's `policy.json`) is an operator's emergency switch: it blo
 that needs Mathlib until sharing is restored. An unreadable or invalid policy blocks too.
 `TAUCETI_SHARED_MATHLIB_ROOT` selects the pool; it is pinned to the login user's home
 before worker HOME isolation. An optional comma-separated `TAUCETI_SHARED_MATHLIB_WORKERS`
-allowlist (or `workers` in `policy.json`) blocks the workers it leaves out. `policy.json`
+allowlist (or `workers` in `policy.json`) blocks the workers it leaves out. Such a worker does
+not select work that needs Mathlib (rebase, bump, lint repair, fix, fix-ci, overlap fixes and
+roadmap authoring), so it takes no claim for it and goes on to reviews and other work; the
+policy is read again each round, so allowlisting it takes effect without a restart. `policy.json`
 also accepts an `expires_at` UTC epoch with `expiry_mode` (default `required`).
 
 Run `tauceti doctor` to exercise Linux user namespaces, bubblewrap overlay support and
