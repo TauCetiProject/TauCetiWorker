@@ -308,11 +308,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # seals its batch's membership (`_replay_pre_rebase`), so insertions while it runs cannot force a
     # second resolution. Off: the batch behind waits for that work and takes insertions, as before.
     "pre_rebase_handoff_enabled": True,
-    # After a landing no head is left until the next batch's preparation ends. While that lasts, keep
-    # the batch behind it open instead of sealing it at `sealed_successor_min_members`: its own
-    # preparation cannot start before the next batch is the head (`_successor_held_open`). A PR
-    # inserted meanwhile must change no file in which the batch's base and the next batch differ, so
-    # its replay onto that batch adds no textual conflict. Off: sealed at the threshold, as before.
+    # With pre-rebase enabled, keep the batch behind a sealed next batch open until that batch
+    # becomes the head and the batch behind can start preparation. Late PRs must be based on
+    # main already in the batch's base, pass the path check, and replay cleanly onto the batch
+    # ahead. Off: seal at the threshold as usual.
     "late_successor_insertion_enabled": False,
     # A claimed `rebase_conflict` task onto `main` of the next batch younger than this is superseded
     # when its pre-rebase onto the head's tip can start (`_take_over_rebase`); an unclaimed one always
@@ -5489,8 +5488,8 @@ class Controller:
         is still reserved (no event withdrew it meanwhile) and the batch has neither moved nor been
         claimed by a `prepare` task, else the input goes back to waiting.
 
-        A batch only `_successor_held_open` keeps open also refuses a PR that changes a file in which its
-        base and the batch ahead differ; the PR goes on to the next open batch, as after a conflict.
+        A batch only `_successor_held_open` keeps open applies extra checks on the PR's base, changed
+        paths and replay onto the batch ahead. A refused PR goes on to the next open batch.
 
         A worker's claim on the batch's `pre_rebase` task does not stop insertion: the task covers the
         members it was created with, and members appended since are replayed onto its result.
@@ -5545,9 +5544,15 @@ class Controller:
                         held = check(row["number"], row["head_sha"])
                         held = held if isinstance(held, str) else None  # a reason, or nothing to hold
                     if result.status == chain.CLEAN and held_open is not None:
-                        ahead_paths = self._paths_shared_with_ahead(batch, held_open, result.commits[0].sha)
+                        commit = result.commits[0].sha
+                        ahead_paths = self._paths_shared_with_ahead(batch, held_open, commit, canonical)
                         if ahead_paths:
                             late_refusal = "late-overlap"
+                        else:
+                            replayed = chain.merge_trees(self.clone, held_open[1], commit, merge_base=batch["tip"])
+                            if not replayed.clean:
+                                ahead_paths = list(replayed.conflict_paths)
+                                late_refusal = "late-replay-conflict"
         except chain.ChainError as error:
             failure = error
         finally:
@@ -7889,11 +7894,17 @@ class Controller:
         """`(id, tip)` of the sealed batch ahead when only `late_successor_insertion_enabled` keeps
         `batch` unsealed, else None. The tip is that of its pre-rebased chain when it has a usable one.
 
-        That is the time between a landing and the end of the next batch's preparation: there is no
-        head, the next batch is sealed, and the batch behind it has reached the sealing threshold.
-        Sealing it then only turns PRs away, since its preparation needs the next batch as the head."""
+        With pre-rebase enabled, the batch behind cannot start preparation until the next ordinary
+        batch is the head. An emergency or control-lane head can run during the hold."""
         minimum = int(self.setting("sealed_successor_min_members"))
-        if not self.setting("late_successor_insertion_enabled") or minimum == 0 or self._head() is not None:
+        if (
+            not minimum
+            or not self.setting("late_successor_insertion_enabled")
+            or not self.setting("pre_rebase_enabled")
+        ):
+            return None
+        head = self._head()
+        if head is not None and head["urgent"] != URGENT_EMERGENCY and head["lane"] != LANE_CONTROL:
             return None
         staging = self._staging_batches()
         if len(staging) < 2 or staging[1]["id"] != batch["id"]:
@@ -7904,7 +7915,9 @@ class Controller:
         usable = ahead["pre_rebase_state"] in PRE_REBASE_USABLE and ahead["pre_rebase_tip"]
         return ahead["id"], ahead["pre_rebase_tip"] if usable else ahead["tip"]
 
-    def _paths_shared_with_ahead(self, batch: dict[str, Any], ahead: tuple[int, str], commit: str) -> list[str]:
+    def _paths_shared_with_ahead(
+        self, batch: dict[str, Any], ahead: tuple[int, str], commit: str, canonical: str | None
+    ) -> list[str]:
         """Files `commit` and either target changed since the batch's base, to different content."""
 
         def differing(old: str, new: str) -> set[str]:
@@ -7913,7 +7926,7 @@ class Controller:
 
         changed = chain.commit_paths(self.clone, [commit])[commit]
         shared: set[str] = set()
-        for target in dict.fromkeys((ahead[1], self._canonical)):
+        for target in dict.fromkeys((ahead[1], canonical)):
             if target and (both := changed & differing(batch["base"], target)):
                 shared |= both & differing(commit, target)
         return sorted(shared)

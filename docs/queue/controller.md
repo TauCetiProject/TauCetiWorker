@@ -161,18 +161,17 @@ I/O, below):
    preparation can delay head promotion but cannot stop replenishing the two sealed batches.
    Head creation
    itself never waits for the successor threshold.
-   With `late_successor_insertion_enabled` (default false) the batch behind a sealed next batch is not
-   sealed at the threshold while there is no head, that is between a landing and the end of the next
-   batch's preparation: its own preparation needs the next batch as the head, so sealing it earlier
-   only turns PRs away. It is sealed, by the same rule, once the next batch is the head. Until then a
-   PR is inserted only if it changes no file in which the batch's base differs from the next batch (its
-   pre-rebased chain when usable) or from `main`, unless to the content that is already there, so it adds
-   no textual conflict to the batch's pre-rebase.
-   A PR whose merge base with `main` is newer than the held batch's base also goes to the
-   following batch. A squash onto the older base would bring along unrelated landed changes.
-   Taking only the PR's changes would also need to track new import dependencies if the batch
-   ahead changes or is removed. Refusals are logged as `probe-late-overlap` or `probe-late-newer-base`.
-   Counters are `late_insertions` and `late_insertions_refused`.
+   With `pre_rebase_enabled` and `late_successor_insertion_enabled` (the latter defaults to
+   false), hold the batch behind a sealed next batch open after a landing until the next
+   ordinary batch becomes the head. Emergency and control-lane heads do not end the hold.
+   A late PR can join if its changes to files already changed by the batch ahead or by `main`
+   match the target's content. The new member commit must also replay cleanly onto the batch
+   ahead (its usable pre-rebased tip, or its own tip), which catches directory rename conflicts.
+   A PR whose merge base with `main` is absent from the held batch's base goes to the following
+   batch. A squash onto the older base would bring along unrelated landed changes. Taking only
+   the PR's changes would also need to track new import dependencies if the batch ahead changes
+   or is removed. Refusals are logged as `probe-late-overlap`, `probe-late-replay-conflict`, or
+   `probe-late-newer-base`. Counters are `late_insertions` and `late_insertions_refused`.
 5. Head reconciliation, in the plan's order: a head under a worker's task claim is left alone;
    a head not based on the canonical commit is claimed and, when its pre-rebase (below) was made on
    exactly that commit, based there from the pre-rebased chain without a replay; otherwise replayed (`chain.replay`), a clean
