@@ -519,8 +519,8 @@ Roadmap rounds steer toward one area, a subdirectory of the
   tauceti work --loop --roadmap-only GRH
   ```
 - `--roadmap-skip <area>[,<area>...]` excludes areas from both the random pick
-  and the all-areas case. `--roadmap-only` wins on overlap; from an umbrella the
-  skip list removes those members.
+  and the all-areas case. A single `--roadmap-only` area wins on overlap; a
+  list or an umbrella loses the skipped areas.
 - `--extra-roadmap-prompt <text>` adds operator guidance to the roadmap prompt, for
   example `--extra-roadmap-prompt "Work on the material relevant to Higher Topos Theory"`.
   It steers the choice of target within the designated roadmap, and the choice

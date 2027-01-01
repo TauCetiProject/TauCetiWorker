@@ -406,7 +406,8 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         help="for roadmap rounds, a comma-separated list of roadmap areas to exclude from "
         "selection (so concurrent workers can divide the roadmap) — e.g. "
         "--roadmap-skip OneParameterSemigroups. Excludes them from the auto-random pick and the "
-        "all-areas case; --roadmap-only takes precedence if it names a skipped area. Overrides "
+        "all-areas case; a single --roadmap-only area wins on overlap, "
+        "while a list or an umbrella loses the skipped areas. Overrides "
         "$TAUCETI_ROADMAP_SKIP for this run",
     )
     p.add_argument(
