@@ -346,14 +346,16 @@ def _still_unanswered(entry: dict, ctx: Context, now: float) -> str | None:
     return f"answered not-assessed on this evidence; asked again after {until}, or once more lands for it"
 
 
-def unanswered_assessments(sections, recorded) -> dict[str, list[dict]]:
-    """`{key: records}`, oldest first: the not-assessed assessments of each section at its current text
-    that no other verdict follows. All of them count, since workers that see different landings ask
-    about different evidence in turn."""
+def unanswered_assessments(sections, recorded, classifications=()) -> dict[str, list[dict]]:
+    """`{key: records}`, oldest first: the not-assessed assessments of each section at its current text,
+    under whichever fingerprint rule the conversions in `classifications` join, that no other verdict
+    follows. All of them count, since workers that see different landings ask about different evidence in
+    turn."""
     out = {}
     for section in sections:
         run = []
-        for record in aq.at_current_text(section, recorded):
+        changes = [row for row in classifications if row["key"] == section.key]
+        for record in aq.at_current_text(section, recorded, changes):
             run = [*run, record] if record.get("verdict") == "not-assessed" else []
         if run:
             out[section.key] = run
@@ -1076,7 +1078,7 @@ def _round(w, opts, roadmap) -> int | None:
         given_up=given_up(w.cfg),
         undocumented=undocumented,
         landed=section_landings(asked, inputs.landings, inputs.base, inputs.revisions, undocumented, documented),
-        unanswered=unanswered_assessments(asked, recorded),
+        unanswered=unanswered_assessments(asked, recorded, classifications),
         positions=inputs.revisions,
     )
     if credits.credit_forge() == "forgejo":

@@ -258,10 +258,10 @@ An item whose section is done unlocks what needs it; nothing else does.
   an assessment confirms it or it is known to have been reviewed against the section.
 - **A reopened item** is assigned although a pull request landed for it, and the
   prompt says so and points to the assessment.
-- **An item this worker's account already credited** under the same fingerprint is
-  not handed to it again while that credit waits for confirmation (`credit: this
-  worker's account already reported it complete, awaiting confirmation`), unless an
-  assessment has since judged the section.
+- **An item this worker's account already credited**, under the same fingerprint or one
+  that `editorial` changes or a conversion carry to it, is not handed to it again while
+  that credit waits for confirmation (`credit: this worker's account already reported it
+  complete, awaiting confirmation`), unless an assessment has since judged the section.
 - **Assessments are placed on the library's history.** When a listed section has an
   assessment that confirms, rejects or finds it incomplete, the round fetches the
   content base once and reads its first-parent history, for the order of the

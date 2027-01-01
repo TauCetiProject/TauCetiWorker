@@ -225,9 +225,8 @@ def _source_name(source) -> str:
 
 
 class View:
-    """`listed` with the records about its sections. `ledger` is the credit store as read; `reported`
-    the pairs this worker's account credited whose credits hold nothing now; `history` loads the
-    content repository's history, asked for only when an assessment judges a listed section."""
+    """`listed` with the records about its sections. `ledger` is the credit store as read; `history` loads
+    the content repository's history, asked for only when an assessment judges a listed section."""
 
     def __init__(
         self,
@@ -235,12 +234,12 @@ class View:
         roadmap: Path,
         ledger: dict,
         *,
-        reported: Iterable = (),
         history: Callable[[], History] = History,
         memory: Path | None = None,
         now: float | None = None,
     ):
-        self.listed, self.reported = listed, set(reported)
+        self.listed = listed
+        self.reported: set[Key] = set()  # sections this worker's account credited, by credits that hold nothing now
         self.now = time.time() if now is None else now
         self.items: dict[Key, TargetItem] = {(it.area, it.slug): it for it in listed.items()}
         chosen, _ = aq.sections([listed], roadmap)
@@ -488,8 +487,14 @@ class View:
         return item.status == "done" and not self._verdicts(section) & {"rejects", "incomplete"}
 
     def _carried(self, section: aq.Section) -> frozenset:
-        changes = self.index.classifications.get(section.key, [])
-        return aq._state().carried_texts(changes, (section.fp_rule, section.fp))
+        return aq.carried(section, self.index.classifications.get(section.key, []))
+
+    def credit_states(self) -> dict[cr.Pair, cr.PairState]:
+        """The credit pairs that count for a listed section's current text (`aq.credit_states`)."""
+        out = {}
+        for key in self.sections.keys() & self.index.chains.keys():
+            out |= aq.credit_states(self.sections[key], self.inputs, self.index)
+        return out
 
     def _verdicts(self, section: aq.Section) -> set[str]:
         """The verdicts of the assessments of the section's current text, or one it equals editorially."""
@@ -572,7 +577,7 @@ class View:
             if state.status != "open" or self._landing_counts(item, section, got):
                 return replace(item, status="inflight", note="unseen"), state.basis
         assessed = any(b.startswith("assessment:") for b in state.basis)
-        if cr.Pair.of(item) in self.reported and not assessed and item.status == "open":
+        if (item.area, item.slug) in self.reported and not assessed and item.status == "open":
             return replace(item, status="inflight", credit="reported"), state.basis
         full = any(m["landing"] == "merged" and m["verified"] and not m["partial"] for m in got.records["markers"])
         note = "reopened" if assessed else "earlier-text" if full else ""
@@ -615,15 +620,15 @@ class View:
 
 
 def read(listed: Targets, roadmap: Path, store, reported: Callable, **options) -> View:
-    """A View of `listed` with the credits of `store`; `reported(store, states)` names the pairs this
-    worker's account already reported. StoreUnavailable when the store cannot be read."""
-    now = time.time()
-    pairs = {pair for item in listed.items() if (pair := cr.Pair.of(item)) is not None}
-    ledger = store.read()
-    states = cr.states({pair: chain for pair, chain in ledger.items() if pair in pairs}, now)
+    """A View of `listed` with the credits of `store`; `reported(store, states)` names those of its
+    credit pairs, with their states, that this worker's account already reported. StoreUnavailable when
+    the store cannot be read."""
+    view = View(listed, roadmap, store.read(), **options)
+    states = view.credit_states()
     for pair, state in sorted(states.items()):
         if state.state == "malformed":
             log(
                 f"target list: credit chain of {pair.key} (fp {pair.fp_rule}:{pair.fp}) cannot be read: {state.problem}"
             )
-    return View(listed, roadmap, ledger, reported=reported(store, states), now=now, **options)
+    view.reported = {(pair.area, pair.slug) for pair in reported(store, states)}
+    return view

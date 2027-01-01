@@ -37,7 +37,8 @@ and a content checkout. Fetching them is the caller's.
     landing_facts(rows, source)                pull request rows as `tauceti-target-landings/v1` rows
     marker_ref(source, number)                 the evidence ref of a landing, or None
     landed_markers(section, landings, base)    the verified landings whose marker names a section
-    at_current_text(section, records)          its assessments at its current text, oldest first
+    at_current_text(section, records, changes) its assessments at its current text, oldest first
+    credit_states(section, inputs, index)      its credit pairs that count for its current text
     ref_number(source, ref)                    the inverse: the number of `source`'s pull request, or None
     left_out(sections, landings)               landings with a marker no assessment can cite
     audits_used(records, auditor, now)         this auditor's assessments in the last day
@@ -216,11 +217,20 @@ def _for_section(records: Iterable[dict], section: Section) -> list[dict]:
     return [r for r in records if r["section"] == {"focus": section.area, "id": section.key}]
 
 
-def at_current_text(section: Section, records: Iterable[dict]) -> list[dict]:
-    """The assessments of `section` at its current text, oldest first."""
-    found = [
-        r for r in _for_section(records, section) if (r["fp_rule"], shown(r["fp"])) == (section.fp_rule, section.fp)
-    ]
+def carried(section: Section, changes: Iterable[dict]) -> frozenset[tuple[int, str]]:
+    """The texts (fingerprint rule and shown fingerprint) that the editorial changes among `changes`, the
+    section's classification rows, carry to its current one, which is among them."""
+    try:
+        return _state().carried_texts(list(changes), (section.fp_rule, section.fp))
+    except ValueError as error:
+        raise AuditQueueError(f"{section.key}: its fingerprint changes are not consistent: {error}") from None
+
+
+def at_current_text(section: Section, records: Iterable[dict], changes: Iterable[dict] = ()) -> list[dict]:
+    """The assessments of `section` at its current text, oldest first. A conversion among `changes`, its
+    classification rows, gives the same text's fingerprint under an earlier rule."""
+    texts = carried(section, (c for c in changes if "from_rule" in c))
+    found = [r for r in _for_section(records, section) if (r["fp_rule"], shown(r["fp"])) in texts]
     return sorted(found, key=lambda r: (str(r.get("at", "")), r["id"]))
 
 
@@ -715,7 +725,8 @@ def gather(section: Section, inputs: Inputs, index: Index | None = None) -> Gath
     is the `Index` of `inputs`, made here when a caller judging one section gives none."""
     index = Index(inputs) if index is None else index
     where = (section.area, section.key)
-    current = (section.fp_rule, section.fp)
+    changes = index.classifications.get(section.key, [])
+    counting = carried(section, changes)
     times: dict[str, int | None] = {}
     texts: dict[str, tuple[str | None, str | None]] = {}
     citable: list[dict] = []
@@ -758,12 +769,11 @@ def gather(section: Section, inputs: Inputs, index: Index | None = None) -> Gath
                 {"kind": "credit", "ref": c.record.oid, "material_revision": c.record.data["content"]["revision"]}
             )
             times["credit:" + c.record.oid] = c.record.data["created_at"]
-            if (pair.fp_rule, shown(pair.fp)) == current and c.state != "withdrawn":
+            if (pair.fp_rule, shown(pair.fp)) in counting and c.state != "withdrawn":
                 citable.append({"kind": "credit", "ref": c.record.oid})
 
     own = index.assessments.get(where, [])
     texts |= {"assessment:" + r["id"]: (r["fp"], _commit(r.get("roadmap_commit"))) for r in own}
-    changes = index.classifications.get(section.key, [])
     for provider in inputs.validity:
         facts += provider(section, own, inputs.revisions, changes)
     # `effective` checks every position it is given, and a library history has tens of thousands.
@@ -776,9 +786,23 @@ def gather(section: Section, inputs: Inputs, index: Index | None = None) -> Gath
         "evidence": facts,
         "revisions": {r: inputs.revisions[r] for r in named if r in inputs.revisions},
     }
-    at_text = at_current_text(section, own)
+    at_text = at_current_text(section, own, changes)
     last = {"revision": at_text[-1]["revision"], "id": at_text[-1]["id"]} if at_text else None
     return Gathered(records, citable, times, last, texts)
+
+
+def credit_states(section: Section, inputs: Inputs, index: Index | None = None) -> dict[cr.Pair, cr.PairState]:
+    """The state of each of the section's credit pairs at its current text or one that editorial changes
+    carry to it, under the one window those texts share (`credits.one_window`)."""
+    index = Index(inputs) if index is None else index
+    counting = carried(section, index.classifications.get(section.key, []))
+    return cr.one_window(
+        {
+            pair: cr.pair_state(pair, chain.records, inputs.now)
+            for pair, chain in index.chains.get((section.area, section.key), ())
+            if (pair.fp_rule, shown(pair.fp)) in counting
+        }
+    )
 
 
 def state_of(section: Section, inputs: Inputs, index: Index | None = None) -> tuple:

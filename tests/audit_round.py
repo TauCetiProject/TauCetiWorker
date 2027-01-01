@@ -1832,10 +1832,10 @@ class Choosing(unittest.TestCase):
             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at)),
         }
 
-    def held(self, now, records, *refs, landed=(), fp=FP):
-        section = aq.Section(key="Alg.1.1", area="Alg", fp=fp, fp_rule=1, archived=False)
+    def held(self, now, records, *refs, landed=(), fp=FP, rule=1, classifications=()):
+        section = aq.Section(key="Alg.1.1", area="Alg", fp=fp, fp_rule=rule, archived=False)
         ctx = self.ctx(
-            unanswered=ar.unanswered_assessments([section], records),
+            unanswered=ar.unanswered_assessments([section], records, classifications),
             landed={"Alg.1.1": list(landed)},
             positions={"1" * 40: 5, "2" * 40: 8},
         )
@@ -1855,6 +1855,17 @@ class Choosing(unittest.TestCase):
         self.assertTrue(self.held(now + ar.NOT_ASSESSED_HOLD_S - 2 * aq.DAY_S, one, "10", "11"))
         self.assertFalse(self.held(now + ar.NOT_ASSESSED_HOLD_S, one, "10", "11"))
         self.assertFalse(self.held(now, one, "10", "11", fp="b" * 12))
+
+    def test_a_not_assessed_section_waits_on_when_only_its_fingerprint_rule_changes(self):
+        now, new = time.time(), "b" * 12
+        one = [self.not_assessed("10", at=now - aq.DAY_S)]
+        change = {"id": "c#1", "key": "Alg.1.1", "kind": "editorial", "from_fp": FP, "to_fp": new}
+        converted = {**change, "from_rule": 1, "to_rule": 2}
+        self.assertTrue(self.held(now, one, "10", fp=new, rule=2, classifications=[converted]))
+        self.assertFalse(self.held(now, one, "10", fp=new, rule=2))
+        self.assertFalse(self.held(now, one, "10", fp=new, rule=2, classifications=[{**converted, "key": "Alg.1.2"}]))
+        # An edited text releases the section, also when the edit is editorial.
+        self.assertFalse(self.held(now, one, "10", fp=new, classifications=[{**change, "fp_rule": 1}]))
 
     def test_a_later_verdict_ends_the_wait_and_workers_with_different_views_do_not_alternate(self):
         now = time.time()

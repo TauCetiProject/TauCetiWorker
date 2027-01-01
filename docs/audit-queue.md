@@ -80,8 +80,9 @@ opening or its layer's shared text was edited since. It stays done.
   only an assessment naming all of them settles the dispute.
 - `chains`, on a `malformed-chain` entry, names the unreadable credit chains by
   ref. No assessment can cite one, so such an entry's `evidence` is instead the
-  section's readable evidence: its credits at the current fingerprint that are
-  not withdrawn and its landed, verified, complete target markers.
+  section's readable evidence: its credits that are not withdrawn, at the current
+  text or one `editorial` changes or a conversion carry to it, and its landed,
+  verified, complete target markers.
 - `marks` names due saved marks, which an assessment record cannot cite.
 - `last_assessed`, when the current text has an assessment, names the latest.
 - Order: by the reason's place in `section_state.REASONS`; within a reason, the
@@ -401,7 +402,8 @@ and a round would run for as many model calls as it batched.
 The state function ignores a `not-assessed` verdict, so the section stays due
 with the same evidence. A round passes it over while all of these hold:
 
-- the latest assessment of the section at its current text is `not-assessed`;
+- the latest assessment of the section at its current text, which a conversion gives
+  a fingerprint under an earlier rule too, is `not-assessed`;
 - the entry's evidence is, as a set, the evidence of that assessment or of
   another `not-assessed` one since the last other verdict, made less than 14
   days ago (`NOT_ASSESSED_HOLD_S`);
