@@ -593,6 +593,28 @@ check(
     and pi.terminal_failure_text == "503 retries exhausted",
 )
 
+partial = {"type": "message_end", "message": {"role": "assistant", "content": "Partial", "stopReason": "length"}}
+for settled in (True, False):
+    pi = tc.AgentTranscriptRenderer("pi")
+    output = event(pi, partial)
+    check(
+        "Pi leaves truncation pending during the turn", "output token limit" in output and not pi.terminal_failure_final
+    )
+    if settled:
+        event(pi, {"type": "agent_settled"})
+    else:
+        pi.finish(0)
+    check("Pi fails on a final truncated answer", pi.terminal_failure_final and pi.saw_work)
+
+pi = tc.AgentTranscriptRenderer("pi")
+event(pi, partial)
+event(pi, {"type": "tool_execution_start", "toolName": "bash"})
+event(pi, {"type": "message_end", "message": {"role": "assistant", "content": "Done", "stopReason": "stop"}})
+event(pi, {"type": "agent_settled"})
+check(
+    "Pi can continue after truncation with a tool call", not pi.terminal_failure_text and not pi.terminal_failure_final
+)
+
 pi = tc.AgentTranscriptRenderer("pi")
 event(pi, {"type": "agent_settled", "aborted": True})
 check("Pi handles abort at settlement", pi.terminal_failure_final and pi.terminal_failure_text == "Pi run aborted")

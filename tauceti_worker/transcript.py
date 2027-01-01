@@ -228,6 +228,8 @@ def _pi_tool_args(value: Any) -> Any:
 
 
 def _pi_message_error(message: dict) -> str | None:
+    if message.get("stopReason") == "length":
+        return "Pi response truncated at the model's output token limit"
     error = message.get("errorMessage")
     if isinstance(error, str) and error.strip():
         return _utf8_prefix(error, TOOL_INPUT_LIMIT)
@@ -255,6 +257,7 @@ class AgentTranscriptRenderer:
         self._started: set[str] = set()
         self._agy_text: dict[int, list[str]] = {}
         self._pi_thinking = False
+        self.saw_assistant = False
         self._grok_thought: list[str] = []
         self._grok_text: list[str] = []
         self._grok_turn_usage: dict[str, int] = {}
@@ -374,11 +377,16 @@ class AgentTranscriptRenderer:
         if kind == "turn_start":
             self._pi_thinking = False
             return _line("turn", "started")
-        if kind in ("message_start", "tool_execution_update"):
+        if kind == "message_start":
+            message = event.get("message")
+            self.saw_assistant |= isinstance(message, dict) and message.get("role") == "assistant"
+            return ""
+        if kind == "tool_execution_update":
             return ""
         if kind == "message_update":
             update = event.get("assistantMessageEvent")
             if isinstance(update, dict):
+                self.saw_assistant = True
                 update_kind = update.get("type")
                 if update_kind in ("text_delta", "thinking_delta") and isinstance(update.get("delta"), str):
                     self.saw_work |= bool(update["delta"])
@@ -401,6 +409,8 @@ class AgentTranscriptRenderer:
             messages = event.get("messages")
             if not self.terminal_failure_text and isinstance(messages, list):
                 last = next((m for m in reversed(messages) if isinstance(m, dict) and m.get("role") == "assistant"), {})
+                self.saw_assistant |= bool(last)
+                self.saw_work |= last.get("stopReason") == "length"
                 if error := _pi_message_error(last):
                     self.terminal_failure_text = error
                     result = _section("error", error)
@@ -450,6 +460,9 @@ class AgentTranscriptRenderer:
         return None
 
     def _pi_assistant(self, message: dict) -> str:
+        self.saw_assistant = True
+        # A truncated turn may still run tools and continue. Only settlement or EOF makes it final.
+        self.saw_work |= message.get("stopReason") == "length"
         usage = message.get("usage")
         if isinstance(usage, dict):
             # Pi reports fresh input separately from both cache buckets. Its output already includes
@@ -477,7 +490,7 @@ class AgentTranscriptRenderer:
             self.terminal_failure_text = error
             self.terminal_failure_final = False
             return rendered + _section("error", error)
-        if text.strip() or message.get("stopReason") in ("stop", "length", "toolUse"):
+        if text.strip() or message.get("stopReason") in ("stop", "toolUse"):
             self.terminal_failure_text = None
             self.terminal_failure_final = False
         return rendered

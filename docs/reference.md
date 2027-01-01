@@ -230,6 +230,10 @@ into Pi's PATH. If your installer needs an explicit PATH entry, run
 `export PATH="$HOME/.local/share/pi-node/current/bin:$PATH"` before starting
 the Worker.
 
+The Worker sends every prompt to Pi on stdin for compatibility with older releases.
+If the final answer reaches the output token limit, the round fails. Pi can still
+continue after a truncated tool call and finish successfully.
+
 Use `--stream` to follow Pi's text, tool results, and retry status live. The
 same readable transcript goes to the round log by default. Completed
 assistant messages show visible thinking in full up to 200 Unicode characters.

@@ -21,7 +21,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tauceti_worker import agents, cli, fleet_capacity, loop, work_units
-from tauceti_worker.config import Die
+from tauceti_worker.config import Die, NoProgress
 from tauceti_worker.constants import PI_TASKS, PI_THINKING_LEVELS
 from tauceti_worker.worker_manager import WorkersError, WorkerSpec
 
@@ -146,7 +146,7 @@ def launch_and_isolation(root):
             patch.object(agents.sys, "platform", "linux"),
             patch.object(agents, "PI_RUN", "/legacy/wrapper"),
         ):
-            assert agents.host_agent_argv("-prompt", profile)[0] == [*expected, "--", "-prompt"]
+            assert agents.host_agent_argv("-prompt", profile)[0] == expected
             assert work_units._host_agent_binary("roadmap", "pi") == "pi"  # no provider/model lookup
             assert shutil.which("node") is None
             if config:
@@ -155,12 +155,14 @@ def launch_and_isolation(root):
             agents.isolate_home("pi-test")
             agents.pin_pi_installation()  # isolated loop child
             argv, launch_env, stdin = agents.host_agent_launch("prompt", profile)
-            assert argv == [str(pi), *expected[1:], "--", "prompt"]
+            assert argv == [str(pi), *expected[1:]]
             assert work_units._host_agent_binary("roadmap", "pi") == str(pi)
-            assert stdin is None
+            assert stdin == "prompt"
             assert launch_env["PATH"].split(os.pathsep).count(str(pi.parent)) == 1
             assert launch_env["PATH"].split(os.pathsep).count(str(node_bin)) == 1
-            result = subprocess.run(argv, env=launch_env, capture_output=True, text=True, check=True, timeout=10)
+            result = subprocess.run(
+                argv, env=launch_env, input=stdin, capture_output=True, text=True, check=True, timeout=10
+            )
             assert result.stdout.splitlines() == [
                 str(isolated),
                 str(home / ".pi/agent") if config else "unset",
@@ -226,6 +228,11 @@ assert sys.argv[1:9] == [
     "--mode", "json", "--provider", "fixture-provider", "--model", "fixture-model", "--thinking", "low",
 ]
 mode = os.environ["PI_FIXTURE_MODE"]
+assert sys.argv[9:] == []
+if mode == "unknown-provider":
+    print('Error: Unknown provider "mock"', file=sys.stderr)
+    print("See the provider documentation", file=sys.stderr)
+    sys.exit(1)
 if mode == "startup-error":
     print("/usr/bin/env: node: No such file or directory", file=sys.stderr)
     sys.exit(127)
@@ -234,8 +241,23 @@ def emit(kind, **fields):
     print(json.dumps({"type": kind, **fields}, ensure_ascii=False), flush=True)
 
 emit("session", id="fake-session")
+if mode == "no-key":
+    print("No API key found for mock", file=sys.stderr)
+    print("/docs/providers.md", file=sys.stderr)
+    sys.exit(1)
+if mode in {"503", "429", "after-work", "connection"}:
+    if mode == "after-work":
+        emit("tool_execution_start", toolName="bash")
+        mode = "503"
+    error = "Connection error." if mode == "connection" else mode + ': {"error":"unavailable"}'
+    emit("message_end", message={"role": "assistant", "stopReason": "error", "errorMessage": error})
+    emit("agent_settled")
+    sys.exit(0)
+if mode == "length":
+    emit("message_end", message={"role": "assistant", "stopReason": "length", "content": "Partial"})
+    emit("agent_settled")
+    sys.exit(0)
 if mode in {"live", "cancel"}:
-    assert sys.argv[9:] == []
     Path("received-prompt").write_bytes(sys.stdin.buffer.read())
     Path("pid").write_text(str(os.getpid()))
     emit("tool_execution_start", toolCallId="bash1", toolName="bash", args={"command": "lake build"})
@@ -246,7 +268,7 @@ if mode in {"live", "cancel"}:
         time.sleep(0.01)
     emit("tool_execution_end", toolCallId="bash1", result={"content": [{"type": "text", "text": "Built π."}]})
 else:
-    assert sys.argv[9:] == ["--", "-short prompt"]
+    assert sys.stdin.read() == "-short prompt"
 
 if mode in {"error", "nonzero"}:
     emit("message_end", message={"role": "assistant", "stopReason": "error", "errorMessage": "401 Unauthorized"})
@@ -302,7 +324,17 @@ def supervised_pi(root):
             time.sleep(0.02)
         raise AssertionError("live Pi transcript did not appear")
 
-    for mode in ("live", "cancel", "error", "nonzero", "startup-error", "retry"):
+    for mode in (
+        "live",
+        "cancel",
+        "error",
+        "nonzero",
+        "startup-error",
+        "retry",
+        "unknown-provider",
+        "no-key",
+        "length",
+    ):
         (root / mode).mkdir()
     with (
         patch.dict(os.environ, env, clear=True),
@@ -352,8 +384,66 @@ def supervised_pi(root):
         assert run("startup-error") == 127
         startup_log = next((root / "startup-error").glob("agent-pi-*.log")).read_text()
         assert "node: No such file" in startup_log and ".local/share/pi-node/current/bin" in startup_log
+        assert report.call_args.args[0].endswith("node: No such file or directory")
+        with contextlib.redirect_stdout(io.StringIO()) as stream:
+            assert run("unknown-provider", stream=True) == 1
+        assert report.call_args.args[0].endswith('Error: Unknown provider "mock"')
+        assert run("no-key") == 1
+        assert report.call_args.args[0].endswith("No API key found for mock")
+        assert "PI_CODING_AGENT_DIR" in next((root / "no-key").glob("agent-pi-*.log")).read_text()
+        assert run("length") == 1
+        assert "output token limit" in report.call_args.args[0]
+        assert agents.take_last_agent_infra_failure() is None
         assert run("retry") == 0
         assert agents.take_last_agent_run()["terminal_failure"] is None
+        repair_attempts(root, profile)
+
+
+def repair_attempts(root, profile):
+    """Run do_fix against a local Pi stub and check the repair budget after each launch."""
+    head = "a" * 40
+    cfg = SimpleNamespace(checkout=root, logdir=root, state=root / "state", wid="worker1")
+    worker = SimpleNamespace(
+        cfg=cfg,
+        gh=SimpleNamespace(pr_view=lambda *args: None),
+        counters=work_units.Counters(cfg),
+        claims=SimpleNamespace(begin_branch_work=lambda *args: True),
+    )
+    candidate = SimpleNamespace(pr=1434, head=head)
+    pr = SimpleNamespace(number=1434, head_owner="fork", head_repo="TauCeti", head_ref="branch")
+    survey = SimpleNamespace(open_prs=[pr])
+    opts = SimpleNamespace(agent_name="Pi", authoring_profile=profile)
+    key = f"fix-1434-{head[:12]}"
+    checkout = SimpleNamespace(returncode=0, stdout=head, stderr="")
+    with (
+        patch.dict(os.environ),
+        patch.object(work_units, "_progress_snapshot", return_value=None),
+        patch.object(work_units, "gh_run", return_value=checkout),
+        patch.object(work_units, "owns_pr", return_value=False),
+        patch.object(work_units, "prepare_checkout", return_value=True),
+        patch.object(work_units, "roadmap_snapshot", return_value=None),
+        patch("tauceti_worker.build_resources.MaintenanceStop") as stop,
+        patch("tauceti_worker.live_use.rev", return_value=None),
+        patch.object(work_units, "subprocess", SimpleNamespace(run=lambda *args, **kwargs: checkout)),
+    ):
+        stop.return_value.__enter__.return_value = SimpleNamespace(outcome=None, is_set=lambda: False)
+        for count, mode in enumerate(("503", "429", "connection", "unknown-provider", "no-key", "startup-error"), 1):
+            os.environ["PI_FIXTURE_MODE"] = mode
+            try:
+                work_units.do_fix(worker, survey, candidate, opts, False)
+            except NoProgress:
+                pass
+            else:
+                raise AssertionError(f"{mode} should back off")
+            assert worker.counters.read(key) == 0, mode
+            assert worker.counters.read("infra-fix-1434") == count, mode
+        os.environ["PI_FIXTURE_MODE"] = "after-work"
+        assert work_units.do_fix(worker, survey, candidate, opts, False) == 1
+        assert worker.counters.read(key) == 1
+        worker.counters.write("infra-fix-1434", work_units.MAX_INFRA_REFUNDS)
+        os.environ["PI_FIXTURE_MODE"] = "503"
+        assert work_units.do_fix(worker, survey, candidate, opts, False) == 1
+        assert worker.counters.read(key) == 2
 
 
 if __name__ == "__main__":
