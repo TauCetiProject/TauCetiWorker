@@ -282,6 +282,40 @@ class Cache(unittest.TestCase):
         with patch.object(cache, "expand", side_effect=SystemExit(143)):  # SIGTERM
             self._raw_mapping_survives(SystemExit)
 
+    def test_a_failed_expansion_keeps_an_expanded_mapping_written_meanwhile(self):
+        private = self.root / "private"
+        mapping = private / "outputs/TauCeti" / ("d" * 16 + ".json")
+        expanded = dict(data=dict(o=["b" * 16 + ".olean"], i="c" * 16 + ".ilean", m=False))
+
+        def expand(*args, **options):
+            atomic_json(mapping, expanded)  # another worker on this store, or the agent's Lake
+            raise cache.Unavailable("stopped")
+
+        with (
+            patch.object(cache, "expand", expand),
+            self.assertRaisesRegex(cache.Unavailable, "stopped"),
+            cache.preparation(self.root, dict(os.environ, LAKE_CACHE_DIR=str(private))) as warm,
+        ):
+            atomic_json(Path(warm["LAKE_CACHE_DIR"]) / "outputs/TauCeti" / mapping.name, self.RAW)
+        self.assertEqual(json.loads(mapping.read_text()), expanded)
+
+    def test_transfer_records_new_archives_and_passes_by_existing_ones_being_written(self):
+        from tauceti_worker.canonical_store import Guard
+
+        download, private = self.root / "download", self.root / "private"
+        archive = download / "artifacts" / self.RAW["data"]
+        archive.parent.mkdir(parents=True)
+        archive.write_bytes(b"archive")
+        info = archive.stat()
+        busy = dict(manifest={"d" * 16: self.RAW}, guard=Guard(writable={(info.st_dev, info.st_ino)}))
+        with patch.object(Guard, "rescan"), self.assertRaises(cache.LinkDeferred):
+            cache.transfer(download, private, **busy)
+        listing = cache.Listing(private / "artifacts")
+        cache.transfer(download, private, manifest=busy["manifest"], listing=listing)
+        self.assertEqual(listing.names, {archive.name})
+        with patch.object(Guard, "rescan"):
+            cache.transfer(download, private, **busy)  # the name exists: its source is not looked at
+
     def test_a_raw_mapping_that_cannot_be_written_fails_the_preparation(self):
         private = self.root / "private"
         env = dict(os.environ, LAKE_CACHE_DIR=str(private))

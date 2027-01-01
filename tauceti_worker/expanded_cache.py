@@ -537,10 +537,15 @@ def write_mapping(private, key, value, known):
 
 
 def write_deferred(private, deferred, known):
-    """Write the raw mappings `transfer` left to hydration for every key it did not hydrate."""
+    """Write the raw mappings `transfer` left to hydration for every key it did not hydrate.
+
+    The file is read again: another process may have written a valid expanded mapping meanwhile."""
     for key in list(deferred):
         if known.get(key) == deferred[key]:
-            write_mapping(private, key, deferred[key], known)
+            try:
+                descriptions(read_json(private / "outputs/TauCeti" / (key + ".json")).get("data"))
+            except ValueError:
+                write_mapping(private, key, deferred[key], known)
         del deferred[key]
 
 
