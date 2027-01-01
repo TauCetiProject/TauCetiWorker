@@ -261,7 +261,9 @@ cmd_holds branch/10
             env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="")
             for setup, rc in [
                 ("", 0),
-                ("g config url.file:///example/.pushInsteadOf https://github.com/", 2),
+                # Origin is right, but a strict owner must also be able to write it.
+                ('touch "$GITDIR/config.lock"', 2),
+                ('rm "$GITDIR/config.lock"; g config url.file:///example/.pushInsteadOf https://github.com/', 2),
                 ('g config remote.origin.pushurl "$URL"', 2),
             ]:
                 result = subprocess.run(

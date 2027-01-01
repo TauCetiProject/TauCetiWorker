@@ -4330,10 +4330,13 @@ def run_in_bubble(
         "TAUCETI_PUSH_REMOTE",
         "TAUCETI_TARGET_MARKER",
         "TAUCETI_REQUIRE_TARGET_MARKER",
+        "TAUCETI_ROADMAP_DIR",
     ):
         val = os.environ.get(var)
         if val:
             tcenv += f" {var}={shlex.quote(val)}"
+    if any(m.endswith(":/opt/roadmap:ro") for m in (mounts or ())):
+        tcenv += " TAUCETI_ROADMAP_CHECKOUT=/opt/roadmap"
     if helper_on:
         for key, value in {
             "TAUCETI_VERIFY_STATE": "/opt/verification-state",

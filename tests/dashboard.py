@@ -583,6 +583,63 @@ async def test_persistent_workers_view():
         tc.worker_manager.ensure_manager = old_ensure
 
 
+async def test_worker_cursor_survives_refresh():
+    """A refresh that lands after the user moves the Workers cursor keeps that worker selected."""
+    config = tc.default_workers_config()
+    tc.save_worker_specs(config, [tc.WorkerSpec(id="worker1"), tc.WorkerSpec(id="worker2")])
+    tui = sys.modules["tauceti_worker.tui"]
+    original_snapshots = tui.worker_snapshots
+    old_ensure = tc.worker_manager.ensure_manager
+    tc.worker_manager.ensure_manager = lambda _config: False
+    started = threading.Event()
+    release = threading.Event()
+    hold = threading.Event()
+
+    def snapshots(specs):
+        if hold.is_set():
+            hold.clear()
+            started.set()
+            release.wait(timeout=30)
+        return original_snapshots(specs)
+
+    async def settled(app, pilot):
+        deadline = time.monotonic() + 5
+        while app._workers_thread is not None and app._workers_thread.is_alive() and time.monotonic() < deadline:
+            await pilot.pause(0.02)
+        return not app._workers_thread.is_alive()
+
+    tui.worker_snapshots = snapshots
+    try:
+        app = tc._dashboard_app(CFG, loader=loader)
+        async with app.run_test() as pilot:
+            await await_survey(app, pilot)
+            await pilot.press("w")
+            check("worker cursor test: initial load finished", await settled(app, pilot))
+            check("worker cursor test: first worker selected", app.worker_selected_id == "worker1")
+            hold.set()
+            app.action_refresh()
+            deadline = time.monotonic() + 5
+            while not started.is_set() and time.monotonic() < deadline:
+                await pilot.pause(0.02)
+            check("worker cursor test: refresh is held", started.is_set())
+            await pilot.press("down")
+            release.set()
+            check("worker cursor test: refresh finished", await settled(app, pilot))
+            rows = app.worker_rows
+            selected = rows[app.worker_sel]["id"] if rows else None
+            check("refresh keeps the worker selected during the load", selected == "worker2")
+            await pilot.press("space")
+            specs = tc.load_worker_specs(config)
+            check(
+                "space after a refresh stops only the selected worker",
+                [spec.enabled for spec in specs] == [True, False],
+            )
+    finally:
+        release.set()
+        tui.worker_snapshots = original_snapshots
+        tc.worker_manager.ensure_manager = old_ensure
+
+
 def test_dashboard_migrates_host_pref():
     """The sandbox pref key was renamed host -> bubble when the default flipped to host. An old prefs
     file (only the `host` key) must migrate as bubble = not host, so a user who was reviewing untrusted
@@ -761,6 +818,7 @@ async def run_all():
     await test_skip_dashboard()
     await test_umbrella_skip_dial()
     await test_persistent_workers_view()
+    await test_worker_cursor_survives_refresh()
     await test_loading_progress_status()
     await test_quit_responsive_during_slow_load()
     test_survey_progress_callback()
