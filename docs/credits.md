@@ -25,7 +25,7 @@ the pair's history. There are three kinds:
 
 - `credit`: `focus`, `id`, `fp`, `fp_rule` (which must be the ref's pair),
   `content` (`repository` and the full `revision` inspected), `evidence`
-  (`pulls` as provenance entries `{number, url}`, `declarations` as `{name, in, checked}` with `in`
+  (`pulls` as verified legacy PR entries `{number, url}`, `declarations` as `{name, in, checked}` with `in`
   `TauCeti` or `Mathlib`, a `mathlib` note, and `coverage`, how the cited
   material covers the whole section, followed by any locally verified landed
   SHAs), `author`, `created_at`, `expires_at` (at most 30 days later), and
@@ -98,8 +98,9 @@ After an agent that exits normally, the worker checks the finding:
   `revision`. Cite the actual landed commit, including a squash if applicable.
   A PR head or staging SHA outside the inspected history does not count;
 - `pulls` may carry full HTTPS PR links from GitHub or Forgejo for provenance.
-  The worker does not fetch or verify those links. Commit-based findings need
-  declaration or Mathlib evidence alongside their coverage explanation;
+  The worker skips malformed links and records the others as unchecked text
+  when space permits. Commit-based findings need declaration or Mathlib
+  evidence alongside their coverage explanation;
 - legacy findings that omit the `commits` field retain PR-based verification.
   They accept PR numbers and URLs for the selected content repository;
 - a `TauCeti` declaration is recorded `checked: true` only when a scan of the
@@ -122,8 +123,10 @@ finding (evidence and coverage) and why it was not recorded. Each finding also
 leaves a `credit_finding` activity receipt. A round that also opened a pull
 request keeps the outcome that pull request gives it. Verification fetches the
 content base once, checks commits and declarations locally, and fetches and reads
-the credit store around the push. Verified SHAs are appended to the coverage
-note, so existing workers can still read the same v1 ledger format.
+the credit store around the push. For commit-based findings, the coverage note
+starts with the worker's SHA verification result, including when the SHA list
+is empty. The agent's explanation follows, with any unchecked PR links last.
+Existing workers can still read the same v1 ledger format.
 
 A worker does not take again a section its own account has already reported
 complete under the same fingerprint: when the pair's credits hold nothing and

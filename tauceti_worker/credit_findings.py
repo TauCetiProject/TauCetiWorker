@@ -13,9 +13,9 @@ records a credit (credits.py):
 The inspected revision must be on the content base as the worker's checkout fetches it from the
 selected content repository, after setting its `origin` back to that repository (a Bubble
 round's content clone is gone, and was written by the round: its finding is checked in
-`evidence_checkout` instead). Each named
-pull request must have landed there (the same checks that complete a list item: merged, or a
-verified queue landing), and its merge commit, when the checkout knows it, must be in the revision.
+`evidence_checkout` instead). Each cited commit must be in the inspected revision's history.
+PR links in commit-based findings are unchecked provenance. Legacy findings verify PR landings
+through the same checks that complete a list item: merged, or a verified queue landing.
 A TauCeti declaration is recorded as checked only when a scan of the revision's Lean sources finds
 its full name declared; otherwise it is recorded unchecked.
 """
@@ -110,21 +110,28 @@ def read(path: Path, url_of=None) -> tuple[dict | None, str]:
         commits = list(dict.fromkeys(commits))
 
     pulls = data.get("pulls") or []
-    if not isinstance(pulls, list):
-        return None, "the finding's pulls must be a list"
-    provenance = {}
-    for value in pulls:
-        if commits is None:
+    verified_pulls = {}
+    provenance = []
+    if commits is None:
+        if not isinstance(pulls, list):
+            return None, "the finding's pulls must be a list"
+        for value in pulls:
             number, why = _pull_number(value, url_of)
             if number is None:
                 return None, f"the finding's pulls must be pull request numbers: {why}"
-            provenance[number] = {"number": number, "url": ""}
-        else:
+            verified_pulls[number] = {"number": number, "url": ""}
+    elif not isinstance(pulls, list):
+        log("roadmap: ignoring optional PR provenance because pulls is not a list")
+    else:
+        malformed = 0
+        for value in pulls:
             url = value.strip().rstrip("/") if isinstance(value, str) else ""
-            link = _PR_LINK.fullmatch(url)
-            if link is None:
-                return None, "the finding's pulls must be full HTTPS pull request links for provenance"
-            provenance[url] = {"number": int(link[1]), "url": url}
+            if _PR_LINK.fullmatch(url):
+                provenance.append(url)
+            else:
+                malformed += 1
+        if malformed:
+            log(f"roadmap: ignoring {malformed} malformed optional PR provenance entries")
     declarations = data.get("declarations") or []
     if not isinstance(declarations, list) or not all(
         isinstance(d, dict) and set(d) <= {"name", "in"} and isinstance(d.get("name"), str) for d in declarations
@@ -135,13 +142,18 @@ def read(path: Path, url_of=None) -> tuple[dict | None, str]:
     if commits is not None and not (named or mathlib):
         return None, "a commit-based finding must cite declarations or Mathlib material"
     evidence = {
-        "pulls": list(provenance.values()),
+        "pulls": list(verified_pulls.values()),
         "declarations": named,
         "coverage": data.get("coverage"),
     }
     if mathlib is not None:
         evidence["mathlib"] = mathlib
-    return {"revision": data["revision"], "commits": commits, "evidence": evidence}, ""
+    return {
+        "revision": data["revision"],
+        "commits": commits,
+        "evidence": evidence,
+        "provenance": list(dict.fromkeys(provenance)),
+    }, ""
 
 
 def pull_landed(source, number: int) -> tuple[bool | None, str]:
@@ -403,7 +415,7 @@ def settle(w, item, path: Path, roadmap_sha: str = "", checkout: Path | None = N
                 f"{revision[:12]}; no credit was recorded"
             )
             return _report(item, False, text, evidence)
-    for pull in evidence["pulls"] if commits is None else ():
+    for pull in evidence["pulls"]:
         pull["url"] = pull_url(pull["number"])
         landed, merge = pull_landed(w.gh, pull["number"])
         if landed is not True:
@@ -422,9 +434,27 @@ def settle(w, item, path: Path, roadmap_sha: str = "", checkout: Path | None = N
     problem = credits.check_evidence(evidence)
     if problem:
         return _report(item, False, f"roadmap: {name}: {problem}; no credit was recorded", evidence)
-    if commits:
-        # Keep the shared v1 ledger shape readable by workers that predate commit-based findings.
-        evidence["coverage"] += "\n\nVerified landed commits: " + ", ".join(commits)
+    if commits is not None:
+        # The v1 auditor reads a prefix of coverage and treats ledger pulls as verified landings.
+        verified = (
+            "Worker verified landed commits: " + ", ".join(commits)
+            if commits
+            else "Worker verified no landed commit SHAs for this finding."
+        )
+        coverage = f"{verified}\n\nAgent coverage:\n{evidence['coverage']}"
+        limit = credits.MAX_COVERAGE_LENGTH
+        if len(coverage) > limit:
+            text = (
+                f"roadmap: {name}: coverage with commit verification exceeds {limit} characters; no credit was recorded"
+            )
+            return _report(item, False, text, evidence)
+        if finding["provenance"]:
+            links = "\n\nPR links (unchecked provenance):\n" + "\n".join(finding["provenance"])
+            if len(coverage) + len(links) <= limit:
+                coverage += links
+            else:
+                log("roadmap: omitting optional PR provenance to fit the credit coverage limit")
+        evidence["coverage"] = coverage
     try:
         store = credits.store_for(w.cfg.state, current())
         why = store.why_not_writable()
