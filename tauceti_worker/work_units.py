@@ -1374,7 +1374,8 @@ def log_round_file_changes(cfg: Config, pre_head: str | None) -> None:
     merge has conflicts its tree cannot be compared line by line: a file one side deleted is in it
     without markers, and one displaced by a directory or moved along with a renamed one is under a
     path of git's own. The files are then listed without line counts, every conflicted one included,
-    however the round resolved it, and only under paths that `pre_head`, main or HEAD has.
+    however the round resolved it, and only under paths that `pre_head`, main or HEAD has. In the middle
+    of a rebase HEAD has only the commits replayed so far, so the log says that instead of listing files.
 
     Best effort throughout: this is a log line. Any git failure is silently nothing rather than an
     error on a round that may well have succeeded."""
@@ -1395,10 +1396,36 @@ def log_round_file_changes(cfg: Config, pre_head: str | None) -> None:
     def names(*args) -> set[str]:
         return set(git(*args).split("\0")) - {""}
 
+    def state(name) -> list[str]:
+        """The lines of a file in git's own directory, none when it is absent."""
+        path = cfg.checkout / git("rev-parse", "--git-path", name).strip()
+        try:
+            return path.read_text(errors="replace").splitlines()
+        except OSError:
+            return []
+
     trunk = "refs/remotes/origin/" + os.environ.get("TAUCETI_BASE_BRANCH", "main")
     base, unmerged, conflicts = pre_head, [], []
     main = git("merge-base", "HEAD", trunk).strip() if pre_head else ""
-    if main and main == git("rev-parse", "HEAD").strip():
+    # A rebase detaches HEAD; on a branch, its state is left from an earlier round. `git am` also uses
+    # rebase-apply, without the `rebasing` file, but only adds commits to HEAD, so those can be listed.
+    # The state stays until `git rebase --continue`, which a round that commits its last resolution
+    # itself never runs: the rebase is unfinished only with changes to commit or commits to replay. Nor
+    # is it when HEAD contains `pre_head`, as after giving it up: then no commit of the PR is missing.
+    paths = ("rev-parse", "--git-path", "rebase-merge", "--git-path", "rebase-apply/rebasing")
+    rebasing = (
+        bool(pre_head and not git("symbolic-ref", "-q", "HEAD"))
+        and any(os.path.exists(cfg.checkout / path) for path in git(*paths).splitlines())
+        and git("merge-base", pre_head, "HEAD").strip() != pre_head
+        and (
+            bool(git("status", "--porcelain", "-uno").strip())
+            or any(ln.strip() and not ln.startswith("#") for ln in state("rebase-merge/git-rebase-todo"))
+            or state("rebase-apply/next") != state("rebase-apply/last")
+        )
+    )
+    if rebasing:
+        base = None
+    elif main and main == git("rev-parse", "HEAD").strip():
         base = None  # HEAD is a commit of main: nothing of the round's is on it
     elif main and git("merge-base", pre_head, main).strip() != main:
         # Exit 1 is a merge with conflicts. After the merged tree come the unmerged paths, an empty
@@ -1434,6 +1461,8 @@ def log_round_file_changes(cfg: Config, pre_head: str | None) -> None:
             log(f"    {ln.strip()}")
         if len(lines) > _MAX_CHANGED_FILES:
             log(f"    … {len(lines) - _MAX_CHANGED_FILES} more")
+    if rebasing:
+        log("  a rebase is still in progress: files committed this round are not listed")
     if dirty:
         # Uncommitted work after the round is worth seeing: it is what a round that gave up, or
         # verified and then edited again, leaves behind.
