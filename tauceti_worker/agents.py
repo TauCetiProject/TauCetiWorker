@@ -2439,11 +2439,15 @@ def run_agent_proc(
         if provider == "pi":
             if not renderer.saw_assistant and not renderer.terminal_failure_text:
                 return "Pi failed before inference started"
-            # Pi reports HTTP failures as '503: {...}'. Normalize only its final diagnostic.
+            # Keep the status fallback for Pi runs with automatic retries disabled.
             classification_text = re.sub(r"^\s*(\d{3}):", r"API Error: \1", pi_summary)
         elif renderer.terminal_failure_final and renderer.terminal_failure_text:
             classification_text = renderer.terminal_failure_text
         reason = classify_agent_failure(classification_text)
+        # Pi's APIs format the same outage differently. Pi itself tells us when it exhausted
+        # retries on a transient failure, subject to the same work check and bounded refund budget.
+        if reason is None and provider == "pi" and renderer.pi_retries_exhausted and renderer.terminal_failure_final:
+            return "Pi exhausted provider retries"
         if reason == "provider credit balance exhausted" and not all(
             type(renderer.usage.get(key)) is int and renderer.usage[key] == 0
             for key in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")

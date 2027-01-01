@@ -580,7 +580,10 @@ check("Pi shows retry status without marking work", retry == "[retry] attempt 1/
 event(pi, {"type": "message_end", "message": {"role": "assistant", "content": "Recovered", "stopReason": "stop"}})
 event(pi, {"type": "auto_retry_end", "success": True})
 event(pi, {"type": "agent_settled", "aborted": False})
-check("Pi successful retry clears the intermediate failure", pi.saw_work and not pi.terminal_failure_text)
+check(
+    "Pi successful retry clears the intermediate failure",
+    pi.saw_work and not pi.terminal_failure_text and not pi.pi_retries_exhausted,
+)
 
 event(pi, pi_error("529 overloaded"))
 event(pi, {"type": "auto_retry_start", "attempt": 3})
@@ -589,9 +592,14 @@ event(pi, {"type": "agent_settled", "aborted": False})
 check(
     "Pi exhausted retries preserve the final error",
     "503 retries exhausted" in retry
+    and pi.pi_retries_exhausted
     and pi.terminal_failure_final
     and pi.terminal_failure_text == "503 retries exhausted",
 )
+
+event(pi, pi_error("401 Unauthorized"))
+pi.finish(1)
+check("Pi retry exhaustion belongs only to the failed turn", not pi.pi_retries_exhausted)
 
 partial = {"type": "message_end", "message": {"role": "assistant", "content": "Partial", "stopReason": "length"}}
 for settled in (True, False):

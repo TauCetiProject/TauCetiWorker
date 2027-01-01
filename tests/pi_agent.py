@@ -245,11 +245,35 @@ if mode == "no-key":
     print("No API key found for mock", file=sys.stderr)
     print("/docs/providers.md", file=sys.stderr)
     sys.exit(1)
-if mode in {"503", "429", "after-work", "connection"}:
-    if mode == "after-work":
-        emit("tool_execution_start", toolName="bash")
-        mode = "503"
+retry_errors = {
+    "anthropic": '503 {"error":"unavailable"}',
+    "responses": 'Mock API error (503): {"error":"unavailable"}',
+    "azure": 'Azure OpenAI API error (429): {"error":"limited"}',
+    "mistral": 'Mistral API error (529): {"error":"overloaded"}',
+    "google": '{"error":{"code":503,"message":"unavailable"}}',
+    "legacy": "503 Service Unavailable",
+    "transport": "fetch failed",
+}
+if mode == "after-work":
+    emit("tool_execution_start", toolName="bash")
+    mode = "responses"
+if mode in retry_errors:
+    error = retry_errors[mode]
+    message = {"role": "assistant", "stopReason": "error", "errorMessage": error}
+    emit("message_end", message=message)
+    emit("agent_end", willRetry=True)
+    emit("auto_retry_start", attempt=1, maxAttempts=1)
+    emit("message_end", message=message)
+    emit("auto_retry_end", success=False, finalError=error)
+    emit("agent_settled")
+    sys.exit(0)
+if mode in {"503", "429", "connection"}:
     error = "Connection error." if mode == "connection" else mode + ': {"error":"unavailable"}'
+    emit("message_end", message={"role": "assistant", "stopReason": "error", "errorMessage": error})
+    emit("agent_settled")
+    sys.exit(0)
+if mode in {"400", "401", "402", "404"}:
+    error = "Mock API error (" + mode + '): {"error":"request rejected"}'
     emit("message_end", message={"role": "assistant", "stopReason": "error", "errorMessage": error})
     emit("agent_settled")
     sys.exit(0)
@@ -427,7 +451,22 @@ def repair_attempts(root, profile):
         patch.object(work_units, "subprocess", SimpleNamespace(run=lambda *args, **kwargs: checkout)),
     ):
         stop.return_value.__enter__.return_value = SimpleNamespace(outcome=None, is_set=lambda: False)
-        for count, mode in enumerate(("503", "429", "connection", "unknown-provider", "no-key", "startup-error"), 1):
+        failures = (
+            "503",
+            "429",
+            "connection",
+            "unknown-provider",
+            "no-key",
+            "startup-error",
+            "anthropic",
+            "responses",
+            "azure",
+            "mistral",
+            "google",
+            "legacy",
+            "transport",
+        )
+        for count, mode in enumerate(failures, 1):
             os.environ["PI_FIXTURE_MODE"] = mode
             try:
                 work_units.do_fix(worker, survey, candidate, opts, False)
@@ -437,13 +476,16 @@ def repair_attempts(root, profile):
                 raise AssertionError(f"{mode} should back off")
             assert worker.counters.read(key) == 0, mode
             assert worker.counters.read("infra-fix-1434") == count, mode
-        os.environ["PI_FIXTURE_MODE"] = "after-work"
-        assert work_units.do_fix(worker, survey, candidate, opts, False) == 1
-        assert worker.counters.read(key) == 1
+        charged = ("after-work", "400", "401", "402", "404")
+        for charge, mode in enumerate(charged, 1):
+            os.environ["PI_FIXTURE_MODE"] = mode
+            assert work_units.do_fix(worker, survey, candidate, opts, False) == 1, mode
+            assert worker.counters.read(key) == charge, mode
+        assert worker.counters.read("infra-fix-1434") == len(failures)
         worker.counters.write("infra-fix-1434", work_units.MAX_INFRA_REFUNDS)
-        os.environ["PI_FIXTURE_MODE"] = "503"
+        os.environ["PI_FIXTURE_MODE"] = "google"
         assert work_units.do_fix(worker, survey, candidate, opts, False) == 1
-        assert worker.counters.read(key) == 2
+        assert worker.counters.read(key) == len(charged) + 1
 
 
 if __name__ == "__main__":

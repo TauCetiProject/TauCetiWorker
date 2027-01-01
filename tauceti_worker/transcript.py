@@ -257,6 +257,7 @@ class AgentTranscriptRenderer:
         self._started: set[str] = set()
         self._agy_text: dict[int, list[str]] = {}
         self._pi_thinking = False
+        self.pi_retries_exhausted = False
         self.saw_assistant = False
         self._grok_thought: list[str] = []
         self._grok_text: list[str] = []
@@ -433,6 +434,8 @@ class AgentTranscriptRenderer:
             self.compactions += 1
             return _line("compaction", "completed; retrying" if event.get("willRetry") is True else "completed")
         if kind in ("auto_retry_start", "summarization_retry_scheduled"):
+            if kind == "auto_retry_start":
+                self.pi_retries_exhausted = False
             attempt, maximum = event.get("attempt"), event.get("maxAttempts")
             detail = f"attempt {attempt}" if type(attempt) is int else "scheduled"
             if type(attempt) is int and type(maximum) is int:
@@ -440,10 +443,12 @@ class AgentTranscriptRenderer:
             return _line("retry" if kind == "auto_retry_start" else "summary retry", detail)
         if kind == "auto_retry_end":
             if event.get("success") is True:
+                self.pi_retries_exhausted = False
                 self.terminal_failure_text = None
                 self.terminal_failure_final = False
                 return _line("retry", "succeeded")
             if event.get("success") is False:
+                self.pi_retries_exhausted = True
                 error = event.get("finalError")
                 if isinstance(error, str) and error:
                     error = _utf8_prefix(error, TOOL_INPUT_LIMIT)
@@ -461,6 +466,7 @@ class AgentTranscriptRenderer:
 
     def _pi_assistant(self, message: dict) -> str:
         self.saw_assistant = True
+        self.pi_retries_exhausted = False
         # A truncated turn may still run tools and continue. Only settlement or EOF makes it final.
         self.saw_work |= message.get("stopReason") == "length"
         usage = message.get("usage")
