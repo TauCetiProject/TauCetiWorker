@@ -535,12 +535,14 @@ def backfill(db, history_roots=()):
 def _clean_history(db):
     # Pin the start once, using the first native lifecycle receipt. Preserve event
     # deduplication tombstones so replaying a journal cannot restore discarded facts.
+    # meta.value is TEXT. Format the cutoff here: some SQLite versions convert REAL to TEXT
+    # with 15 significant digits, which can round it past the receipt that set it.
     if not db.execute("SELECT 1 FROM meta WHERE key='history_cutoff'").fetchone():
-        db.execute("""
-          INSERT OR IGNORE INTO meta(key,value)
-          SELECT 'history_cutoff', MIN(COALESCE(started,finished)) FROM rounds
-          WHERE id NOT LIKE 'resource:%' HAVING MIN(COALESCE(started,finished)) IS NOT NULL
-        """)
+        first = db.execute(
+            "SELECT MIN(COALESCE(started,finished)) FROM rounds WHERE id NOT LIKE 'resource:%'"
+        ).fetchone()[0]
+        if first is not None:
+            db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('history_cutoff',?)", (repr(float(first)),))
     db.execute("DELETE FROM rounds WHERE id>='resource:' AND id<'resource;'")
     cutoff = db.execute("SELECT CAST(value AS REAL) FROM meta WHERE key='history_cutoff'").fetchone()
     if cutoff:
