@@ -47,6 +47,7 @@ from .constants import (
     GROK_CMD,
     OPENROUTER_MODELS,
     PI_RUN,
+    PI_THINKING_LEVELS,
     REVIEW,
     REVIEW_HEAD_CHANGED_EXIT,
     ROADMAP,
@@ -88,6 +89,7 @@ class AuthoringProfile:
     model_source: str
     effort_source: str
     fallback_models: tuple[str, ...] = ()
+    inference_provider: str | None = None
 
     @property
     def fallback_model(self) -> str | None:
@@ -131,6 +133,7 @@ def resolve_authoring_profile(
     *,
     cli_model: str | None = None,
     cli_effort: str | None = None,
+    cli_provider: str | None = None,
     resolved_fallback_model: str | None = None,
 ) -> AuthoringProfile:
     """Resolve CLI > provider environment > committed default, without user CLI config.
@@ -138,6 +141,20 @@ def resolve_authoring_profile(
     `TAUCETI_CODEX_MODEL` remains a deprecated authoring-only fallback. Reviews
     deliberately use `TAUCETI_REVIEW_CODEX_MODEL` instead.
     """
+
+    inference_provider = None
+    if provider == "pi":
+        inference_provider = (
+            cli_provider if cli_provider is not None else os.environ.get("TAUCETI_AUTHORING_PI_PROVIDER", "")
+        ).strip()
+        if not inference_provider:
+            raise Die("Pi requires a nonempty --provider or TAUCETI_AUTHORING_PI_PROVIDER")
+        if cli_model is not None and not cli_model.strip():
+            raise Die("Pi requires a nonempty --author-model or TAUCETI_AUTHORING_PI_MODEL")
+        if cli_effort is not None and not cli_effort.strip():
+            raise Die("Pi --author-effort must not be empty")
+    elif cli_provider is not None:
+        raise Die("--provider requires --agent pi")
 
     cli_model = cli_model.strip() if cli_model else None
     cli_effort = cli_effort.strip() if cli_effort else None
@@ -179,6 +196,8 @@ def resolve_authoring_profile(
         effort, effort_source = default_effort, "repository default"
 
     if not model:
+        if provider == "pi":
+            raise Die("Pi requires a nonempty --author-model or TAUCETI_AUTHORING_PI_MODEL")
         raise Die(f"authoring model for {provider} must not be empty")
     if provider == "kiro":
         _validate_kiro_model_pin(model, model_source)
@@ -188,6 +207,8 @@ def resolve_authoring_profile(
         _validate_grok_model_pin(model, model_source)
     elif provider == "claude":
         _reject_retired_opus(model, model_source)
+    elif provider == "pi" and effort not in PI_THINKING_LEVELS:
+        raise Die(f"Pi thinking level from {effort_source} must be one of: {', '.join(PI_THINKING_LEVELS)}")
     if effort and not re.fullmatch(r"[A-Za-z0-9._-]+", effort):
         raise Die(f"authoring effort for {provider} contains unsupported characters: {effort!r}")
     fallback_models: tuple[str, ...] = ()
@@ -203,7 +224,15 @@ def resolve_authoring_profile(
                 "claude": CLAUDE_AUTHORING_FALLBACK_MODELS,
                 "agy": AGY_AUTHORING_FALLBACK_MODELS,
             }[provider]
-    return AuthoringProfile(provider, model, effort, model_source, effort_source, fallback_models)
+    return AuthoringProfile(
+        provider,
+        model,
+        effort,
+        model_source,
+        effort_source,
+        fallback_models=fallback_models,
+        inference_provider=inference_provider,
+    )
 
 
 def _authoring_profile(value: AuthoringProfile | str) -> AuthoringProfile:
@@ -1548,13 +1577,16 @@ PROMPT_ARGV_LIMIT = 64 * 1024
 
 # Providers whose CLI reads the prompt from stdin when the positional prompt is absent (`claude -p`
 # with no prompt argument), `-` (`codex exec -`), or stream-json (`agy --input-format stream-json`).
-# Kiro and the Pi runner only take argv.
+# Kiro and the legacy Pi wrapper only take argv.
 _STDIN_PROMPT_PROVIDERS = frozenset({"claude", "codex", "agy"})
 
 
 def prompt_on_stdin(prompt: str, profile: AuthoringProfile | str) -> bool:
     """Whether this prompt must reach the agent on stdin rather than in argv."""
     provider = _authoring_profile(profile).provider
+    # Older native Pi releases reject the "--" separator even for short prompts.
+    if provider == "pi":
+        return True
     return provider in _STDIN_PROMPT_PROVIDERS and len(prompt.encode("utf-8", errors="replace")) > PROMPT_ARGV_LIMIT
 
 
@@ -1588,8 +1620,7 @@ def validate_host_agent_credentials(profile: AuthoringProfile | str, env: dict) 
 
 
 def host_agent_launch(prompt: str, profile: AuthoringProfile | str) -> tuple[list[str], dict, str | None]:
-    """``host_agent_argv`` plus the text to write on the agent's stdin: the prompt itself when it is
-    too long for one argv string (``PROMPT_ARGV_LIMIT``), else None and the prompt stays in argv."""
+    """Return argv, environment and optional stdin. Pi always reads the prompt from stdin."""
     resolved = _authoring_profile(profile)
     on_stdin = prompt_on_stdin(prompt, resolved)
     argv, env = host_agent_argv(prompt, resolved, prompt_on_stdin=on_stdin)
@@ -1602,6 +1633,30 @@ def host_agent_launch(prompt: str, profile: AuthoringProfile | str) -> tuple[lis
         else prompt
     )
     return argv, env, stdin_text
+
+
+def pin_pi_installation() -> None:
+    """Capture the operator's Pi paths before HOME or the round's working directory changes."""
+    if "TAUCETI_PI_EXECUTABLE" in os.environ:
+        return  # The round child inherits the paths, including a missing managed Node installation.
+    executable = shutil.which("pi")
+    os.environ["TAUCETI_PI_EXECUTABLE"] = str(Path(executable).absolute()) if executable else ""
+    if config := os.environ.get("PI_CODING_AGENT_DIR"):
+        os.environ["PI_CODING_AGENT_DIR"] = str(Path(config).expanduser().absolute())
+    data_home = Path.home() / ".local/share"
+    data_roots = [data_home]
+    if xdg_data_home := os.environ.get("XDG_DATA_HOME"):
+        data_roots.insert(0, Path(xdg_data_home).expanduser())
+    for root in data_roots:
+        node_bin = (root / "pi-node/current/bin").absolute()
+        node = node_bin / "node"
+        if node.is_file() and os.access(node, os.X_OK):
+            os.environ["TAUCETI_PI_NODE_BIN"] = str(node_bin)
+            break
+
+
+def pi_executable() -> str:
+    return os.environ.get("TAUCETI_PI_EXECUTABLE") or "pi"
 
 
 def _codex_config_args(profile: AuthoringProfile) -> list[str]:
@@ -1618,14 +1673,15 @@ def host_agent_argv(
     """The exact argv + env for the host work agent. HERE is on PATH so the agent
     resolves git-safe-push / gh-safe-pr-create / claim.sh; close_fds=True replaces `9>&-`.
 
-    With ``prompt_on_stdin`` the prompt is left out of argv (Claude), replaced by ``-`` (Codex),
-    or wrapped as a stream-json message on stdin (Antigravity); see ``host_agent_launch``."""
+    Pi always reads stdin. With ``prompt_on_stdin`` the prompt is left out of argv (Claude), replaced
+    by ``-`` (Codex), or wrapped as a stream-json message (Antigravity). See ``host_agent_launch``."""
     from .build_resources import defaults
 
-    path = f"{HERE / 'scripts'}:{os.environ.get('PATH', '')}"
+    wrappers = [str(HERE / "scripts")]
     if tools := os.environ.get("TAUCETI_AGENT_TOOLS"):
-        path = f"{tools}:{path}"  # the queue repair agent's sandboxed toolchain shims come first
-    env = defaults({**os.environ, "PATH": path})
+        wrappers.insert(0, tools)  # the queue repair agent's sandboxed toolchain shims come first
+    original_path = os.environ.get("PATH", "")
+    env = defaults({**os.environ, "PATH": os.pathsep.join([*wrappers, original_path])})
     env = _without_usage_credentials(env)
     env["TAUCETI_VERIFY_PYTHON"] = sys.executable
     env.update(_foreground_shell_env(float(env.get("TAUCETI_ROUND_DEADLINE") or time.time() + 7200)))
@@ -1665,6 +1721,21 @@ def host_agent_argv(
         if profile.effort:
             argv += ["--effort", profile.effort]
         argv += ["--dangerously-skip-permissions"]
+    elif profile.provider == "pi":
+        # Keep the worker's tool wrappers and prefer the runtime selected by the Pi installer.
+        if (node_bin := env.get("TAUCETI_PI_NODE_BIN")) and node_bin not in env["PATH"].split(os.pathsep):
+            env["PATH"] = os.pathsep.join([*wrappers, node_bin, original_path])
+        argv = [
+            pi_executable(),
+            "--mode",
+            "json",
+            "--provider",
+            profile.inference_provider,
+            "--model",
+            profile.model,
+            "--thinking",
+            profile.effort,
+        ]
     elif profile.provider == "grok":
         env = grok_process_env(env)
         raw_cmd = os.environ.get("TAUCETI_GROK_CMD")
@@ -1998,6 +2069,10 @@ _TRANSIENT_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 529})
 # Grok Build 1.0.116 writes `API error (status 503 Service Unavailable): <text>`.
 _API_ERROR_RE = re.compile(r"API Error(?::\s*| \(status )(\d{3})\b", re.I)
 
+# Pi passes through each SDK's final error: a leading status (with or without a colon),
+# a named API error, or Google's JSON error code. Prefer the outer status to any in the body.
+_PI_STATUS_RE = re.compile(r'(?:^\s*|\bAPI error(?: \(|:\s*)|"code"\s*:\s*)([45]\d{2})\b', re.I)
+
 # Antigravity (agy) runs on Google's Cloud Code backend, whose quota refusals use Google's API error
 # model: gRPC status RESOURCE_EXHAUSTED (HTTP 429), written `RESOURCE_EXHAUSTED` in JSON errors and
 # `code = ResourceExhausted` by Go gRPC clients, with messages such as "Resource has been exhausted
@@ -2153,7 +2228,7 @@ def run_agent_proc(
 
     By default the normalized transcript goes to a timestamped file under logdir. ``--stream`` sends
     the identical content to the terminal instead. On a non-zero exit we always tail the logfile so
-    failures aren't silent. ``stdin_text`` (a prompt too long for argv, see ``host_agent_launch``) is
+    failures aren't silent. ``stdin_text`` (see ``host_agent_launch``) is
     written to the process's stdin from a separate thread, so a prompt larger than the pipe buffer
     cannot deadlock against the transcript being read here, and stdin is closed once it is delivered.
     ``storage`` (a ``round_storage.RoundStorage``) watches the round's private bytes while the agent
@@ -2164,8 +2239,7 @@ def run_agent_proc(
     _LAST_AGENT_RUN = None
     telemetry_stamp = time.strftime("%Y%m%d-%H%M%S")
     cwds = str(cwd) if cwd is not None else None
-    # A prompt arrives in argv unless it is too long for one argv string, in which case it is the whole
-    # of stdin. Otherwise close stdin explicitly: Bubble reaches the agent through a non-PTY SSH
+    # Close unused stdin explicitly: Bubble reaches the agent through a non-PTY SSH
     # channel, so an inherited terminal becomes a non-TTY stream there; Codex then treats it as
     # additional prompt input and waits forever for EOF.
     quota_reader, launch_credential, stream_identity = None, None, None
@@ -2195,6 +2269,7 @@ def run_agent_proc(
     )
     authoring_account = None
     tail: deque[str] = deque(maxlen=20)
+    pi_summary = ""
 
     def write_rendered(destination, rendered: str) -> None:
         # TextIOWrapper defaults to strict encoding errors. Preserve live streaming even under a
@@ -2207,7 +2282,7 @@ def run_agent_proc(
         tail.extend(rendered.splitlines())
 
     def run_rendered(destination) -> int:
-        nonlocal authoring_account
+        nonlocal authoring_account, pi_summary
         if cancel_event is not None and cancel_event.is_set():
             raise NoProgress("shared lease lost before agent launch")
         from .fleet_capacity import check_launch_admission
@@ -2235,6 +2310,7 @@ def run_agent_proc(
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
+                    encoding="utf-8" if provider == "pi" else None,
                     errors="replace",
                     bufsize=1,
                     pass_fds=lease_fds(env),
@@ -2319,8 +2395,33 @@ def run_agent_proc(
                     # still abandoned; past the cap this raises RoundAbandoned.
                     storage.conclude(proc.returncode)
         # Grok can exit 0 after a turn that was cancelled, refused or cut off; only its `end` event tells.
-        if provider == "grok" and rc == 0 and renderer.terminal_failure_final:
+        # Pi may also report a terminal inference error with a successful exit.
+        if provider in {"grok", "pi"} and rc == 0 and renderer.terminal_failure_final:
             rc = 1
+        if provider == "pi" and rc != 0:
+            # Pi can print a session header and documentation links around a plain startup error.
+            # Keep setup advice out of the failure reason and the provider diagnostic.
+            diagnostic = next(
+                (line.strip() for line in reversed(tail) if re.match(r"\s*(?:Error:|No API key\b)", line, re.I)),
+                "",
+            )
+            pi_summary = (
+                renderer.terminal_failure_text
+                or diagnostic
+                or next((line.strip() for line in reversed(tail) if line.strip()), "")
+            )
+            if (not renderer.saw_assistant and not renderer.terminal_failure_text) or re.search(
+                r"\b(?:401|403|api key|credentials?|unauthori[sz]ed|(?:unknown|missing) (?:provider|model))\b",
+                pi_summary,
+                re.I,
+            ):
+                write_rendered(
+                    destination,
+                    "[pi setup] Check the selected provider, model and credentials. To reuse your Pi "
+                    'configuration, set PI_CODING_AGENT_DIR="$HOME/.pi/agent" before starting the worker.\n'
+                    '[pi setup] If Node.js is missing, add "$HOME/.local/share/pi-node/current/bin" '
+                    "to PATH before starting the worker or install a working Node.js runtime.\n",
+                )
         from .overlap_support import atomic
 
         telemetry = {
@@ -2354,12 +2455,31 @@ def run_agent_proc(
         # A refund asserts that the agent never ran. Structured work events are stronger evidence
         # than transcript length, while a final structured provider diagnostic is stronger evidence
         # than Bubble prelude lines. A retry event alone is deliberately not terminal evidence.
-        if provider in {"codex", "claude", "agy", "grok"} and renderer.saw_work:
+        if provider in {"codex", "claude", "agy", "grok", "pi"} and renderer.saw_work:
             return None
         classification_text = "\n".join(tail)
-        if renderer.terminal_failure_final and renderer.terminal_failure_text:
+        pi_status = None
+        if provider == "pi":
+            if not renderer.saw_assistant and not renderer.terminal_failure_text:
+                return "Pi failed before inference started"
+            if match := _PI_STATUS_RE.search(pi_summary):
+                pi_status = int(match.group(1))
+                classification_text = f"API Error: {pi_status}"
+            else:
+                classification_text = pi_summary
+        elif renderer.terminal_failure_final and renderer.terminal_failure_text:
             classification_text = renderer.terminal_failure_text
         reason = classify_agent_failure(classification_text)
+        # Pi can retry a 503 and finish on a 401. The final client status takes precedence.
+        # The shared classifier already refunds 408 and 429, even when Pi skipped retries.
+        if (
+            reason is None
+            and provider == "pi"
+            and renderer.pi_retry_failed
+            and renderer.terminal_failure_final
+            and (pi_status is None or pi_status >= 500)
+        ):
+            return "Pi provider retry failed"
         if reason == "provider credit balance exhausted" and not all(
             type(renderer.usage.get(key)) is int and renderer.usage[key] == 0
             for key in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
@@ -2376,7 +2496,10 @@ def run_agent_proc(
             rc = run_rendered(sys.stdout)
         if rc != 0:
             _LAST_AGENT_FAILURE = classify_rendered_failure()
-            report_failure(f"{label.removeprefix('agent-')} agent exited with status {rc}", code=rc)
+            reason = f"{label.removeprefix('agent-')} agent exited with status {rc}"
+            if pi_summary:
+                reason += f": {pi_summary}"
+            report_failure(reason, code=rc)
         return rc
     logdir.mkdir(parents=True, exist_ok=True)
     logf = logdir / f"{label}-{time.strftime('%Y%m%d-%H%M%S')}.log"
@@ -2390,6 +2513,8 @@ def run_agent_proc(
         for line in tail:
             print("    " + line)
         summary = next((line.strip() for line in reversed(tail) if line.strip()), "")
+        if provider == "pi":
+            summary = pi_summary
         reason = f"{label.removeprefix('agent-')} agent exited with status {rc}"
         if summary:
             reason += f": {summary}"

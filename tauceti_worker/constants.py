@@ -322,6 +322,7 @@ AGENT_NAMES = {
     "grok": "Grok",
     "deepseek": "DeepSeek",
     "minimax": "MiniMax",
+    "pi": "Pi",
 }
 
 # Reproducible authoring defaults. Provider selection remains quota-driven; once
@@ -353,10 +354,13 @@ AUTHORING_DEFAULTS = {
     # id (for example claude-opus-5) with the existing --author-model flag.
     # Kiro does not serve gpt-6-sol yet (https://kiro.dev/changelog/models/).
     "kiro": ("gpt-5.6-sol", "high"),
+    "pi": (None, "high"),
     # Grok Build CLI (explicit-only, host-mode authoring).
     "grok": ("grok-4.7", "high"),
 }
 
+PI_THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+PI_TASKS = frozenset({"roadmap", "fix", "fix-ci", "rebase", "bump", "lint-repair"})
 PI_RUN = os.environ.get("PI_RUN", os.path.expanduser("~/.claude/skills/pi/scripts/run.sh"))
 
 # $TAUCETI_CLAUDE_CMD overrides the `claude` executable for host rounds (a sandbox wrapper, a
