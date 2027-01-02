@@ -435,8 +435,10 @@ turning a missing/deleted comment or a stale cache into permission to spend.
 Each worker counts its repair attempts in its own state directory.
 `TAUCETI_SHARED_ATTEMPTS_DIR` names a directory that holds those counts for every worker
 started with the same value: the per-head and per-PR budgets of `fix`, `fix-ci`, `bump` and
-`lint-repair`, the rebase budget with the progress checkpoint that renews it, and the
-allowance of provider-outage refunds. A head no agent can change is then retired after one
+`lint-repair`, the rebase budget with the progress checkpoint that renews it, the
+allowance of provider-outage refunds, and the head that a pull request's last `fix-ci` attempt
+pushed after merging the base branch (`ci-main-merge-<PR>.json`, dropped by any later attempt).
+A head no agent can change is then retired after one
 budget of attempts, whichever workers made them. Review counters, retry deadlines and
 progress-report state stay with the worker.
 

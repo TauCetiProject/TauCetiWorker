@@ -889,6 +889,165 @@ class SharedAttemptsTests(unittest.TestCase):
             if not self.counters("surveyor").read(FIX):
                 self.run_fix_stage(first, candidate)
 
+    def ci_worker(self, name, live, *, agent=None):
+        """A worker whose fix-ci agent runs `agent`; the base branch is at `main`, the build fails throughout."""
+        row = {"state": "failure", "description": survey_mod.CI_FAILURE_VERDICTS[0]}
+        gh = SimpleNamespace(
+            api_jq=lambda path, _jq: "c" * 40 if path.endswith("/git/ref/heads/main") else "ahead",
+            pr_view=lambda *_args: dict(live),
+            commit_status_detail=lambda *_args: dict(row),
+        )
+        return SimpleNamespace(counters=self.counters(name), cfg=None, gh=gh, agent=agent or (lambda _c: 0))
+
+    def run_ci_stage(self, worker, head):
+        """One fix-ci stage of `worker` at `head`: its result and the extra prompt its agent was given."""
+        sv = survey_mod.Survey(worker_id="test", me_login="me", open_prs=[healthy()])
+        prompts = []
+
+        def fixlike(_w, _sv, c, *_args, extra_prompt="", **_kwargs):
+            prompts.append(extra_prompt)
+            return worker.agent(c)
+
+        with (
+            patch.dict(os.environ, {"TAUCETI_GITHUB_SHARED_DIR": str(self.root / "github")}),
+            patch.object(work_units, "_do_fixlike", side_effect=fixlike),
+        ):
+            rc = work_units._run_github_stage(
+                "fix-ci", work_units.do_fix_ci, worker, sv, survey_mod.Candidate(7, head), None, False
+            )
+        return rc, prompts
+
+    def test_a_peers_attempts_decide_which_fix_ci_head_may_close_a_pr(self):
+        pushed, per_pr = "d" * 40, "ci-pr-7"
+        limit = survey_mod.MAX_CI_PR_ATTEMPTS
+        live = {"state": "OPEN", "headRefOid": HEAD, "baseRefName": "main"}
+        peer = self.counters("peer")
+
+        def spent():
+            return work_units._budget_spent("fix-ci", SimpleNamespace(counters=self.counters("closer")), candidate)
+
+        def offered():
+            pr = replace(healthy(), head_oid=pushed, build_success=False, build_failed=True, build_failure_only=True)
+            sv = survey_mod.Survey(worker_id="test", me_login="me", open_prs=[pr])
+            survey_mod.classify_survey(
+                None,
+                None,
+                None,
+                self.counters("surveyor"),
+                sv,
+                enabled={"fix-ci"},
+                compact=(),
+                cached_only=False,
+                pending=set(),
+            )
+            return [c.final_resolution for c in sv.red_ci.actionable]
+
+        candidate = survey_mod.Candidate(7, pushed)
+
+        def push(c):
+            live["headRefOid"] = pushed
+            c.progress = {"published": pushed}
+            self.assertFalse(spent())  # recorded or not, this attempt is still in progress
+            return 0
+
+        first = self.ci_worker("first", live, agent=push)
+        for _ in range(limit - 2):
+            self.attempt(peer, per_pr)
+        # A peer's attempt in progress may be refunded, so the one that fills the budget beside it is not
+        # the last: it gets no merge instruction and leaves no evidence.
+        saved = peer.checkpoint((per_pr,))
+        self.assertTrue(peer.charge({per_pr: limit}))
+        rc, prompts = self.run_ci_stage(first, HEAD)
+        self.assertEqual((rc, prompts), (0, [""]))
+        self.assertEqual(peer.ci_main_merge_head(7), "")
+        peer.restore(saved)
+        self.assertEqual(offered(), [False])
+
+        # The attempt that spends the budget in completed attempts is the last, for every worker.
+        live["headRefOid"] = HEAD
+        rc, prompts = self.run_ci_stage(first, HEAD)
+        self.assertEqual(rc, 0)
+        self.assertIn("git merge --no-edit origin/main", prompts[0])
+        self.assertEqual(peer.ci_main_merge_head(7), pushed)
+        self.assertTrue((self.shared / "ci-main-merge-7.json").is_file())
+        self.assertTrue(spent())
+        self.assertEqual(offered(), [True])
+        # A candidate surveyed before that is declined, and leaves the evidence in place.
+        late = self.ci_worker("late", live, agent=Mock(side_effect=AssertionError("no attempt is left")))
+        self.assertEqual(self.run_ci_stage(late, pushed), (None, []))
+        self.assertTrue(spent())
+
+        # An operator gives one attempt back. The peer that makes it drops the evidence, pushing or not.
+        (self.shared / per_pr).write_text(str(limit - 1))
+        self.assertFalse(spent())
+        self.assertEqual(offered(), [False])
+        rc, _prompts = self.run_ci_stage(self.ci_worker("late", live), pushed)
+        self.assertEqual(rc, 0)
+        self.assertEqual(survey_mod.completed_attempts(peer, per_pr), limit)
+        self.assertFalse(spent())
+        self.assertEqual(offered(), [])
+
+    def test_a_reserved_fix_ci_attempt_keeps_the_recorded_head_open(self):
+        pushed, per_pr = "d" * 40, "ci-pr-7"
+        first = self.counters("first")
+        for _ in range(survey_mod.MAX_CI_PR_ATTEMPTS - 1):
+            self.attempt(first, per_pr)
+        saved = first.checkpoint((per_pr,))
+        self.assertTrue(first.charge({per_pr: survey_mod.MAX_CI_PR_ATTEMPTS}))
+        first.record_ci_main_merge(7, start=HEAD, head=pushed, base="main", main="c" * 40, failure="verdict")
+        closer = SimpleNamespace(counters=self.counters("closer"))
+        candidate = survey_mod.Candidate(7, pushed)
+        self.assertFalse(work_units._budget_spent("fix-ci", closer, candidate))
+        first.settle(saved)
+        self.assertTrue(work_units._budget_spent("fix-ci", closer, candidate))
+        # Found to fail differently by one worker, the head is declined for all of them.
+        closer.counters.decline_ci_main_merge(7, pushed)
+        self.assertFalse(work_units._budget_spent("fix-ci", SimpleNamespace(counters=first), candidate))
+
+    def test_a_pushed_head_a_peer_took_up_is_not_recorded(self):
+        pushed = "d" * 40
+        live = {"state": "OPEN", "headRefOid": HEAD, "baseRefName": "main"}
+        peer, per_head = self.counters("peer"), f"ci-7-{HEAD[:12]}"
+        for _ in range(survey_mod.MAX_CI_ATTEMPTS - 1):
+            self.attempt(peer, per_head)
+
+        def push(taken_up):
+            def agent(c):
+                live["headRefOid"] = pushed
+                c.progress = {"published": pushed}
+                if taken_up:
+                    self.attempt(peer, f"ci-7-{pushed[:12]}")
+                return 0
+
+            return agent
+
+        rc, prompts = self.run_ci_stage(self.ci_worker("first", live, agent=push(True)), HEAD)
+        self.assertEqual(rc, 0)
+        self.assertIn("git merge --no-edit origin/main", prompts[0])
+        self.assertEqual(peer.ci_main_merge_head(7), "")
+
+    def test_a_record_that_cannot_be_dropped_or_written_charges_or_closes_nothing(self):
+        pushed, per_pr = "d" * 40, "ci-pr-7"
+        live = {"state": "OPEN", "headRefOid": HEAD, "baseRefName": "main"}
+        full = OSError(errno.ENOSPC, "No space left on device")
+        worker = self.ci_worker("first", live, agent=Mock(side_effect=AssertionError("no attempt")))
+        with patch.object(worker.counters, "clear_ci_main_merge", side_effect=full):
+            self.assertEqual(self.run_ci_stage(worker, HEAD), (None, []))
+        self.assertEqual((worker.counters.read(per_pr), survey_mod.completed_attempts(worker.counters, per_pr)), (0, 0))
+
+        def push(c):
+            live["headRefOid"] = pushed
+            c.progress = {"published": pushed}
+            return 0
+
+        worker.agent = push
+        for _ in range(survey_mod.MAX_CI_PR_ATTEMPTS - 1):
+            self.attempt(worker.counters, per_pr)
+        with patch.object(worker.counters, "record_ci_main_merge", side_effect=full):
+            self.assertEqual(self.run_ci_stage(worker, HEAD)[0], 0)
+        self.assertEqual(survey_mod.completed_attempts(worker.counters, per_pr), survey_mod.MAX_CI_PR_ATTEMPTS)
+        self.assertEqual(worker.counters.ci_main_merge_head(7), "")
+
     def test_a_reset_budget_counts_only_the_attempts_made_since(self):
         pr = SimpleNamespace(number=7, automatic_bump=False, head_ref="feature", head_owner="me", head_repo="TauCeti")
         sv = SimpleNamespace(open_prs=[pr], owns=lambda _pr: True)
