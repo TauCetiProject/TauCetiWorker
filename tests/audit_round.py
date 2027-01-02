@@ -34,6 +34,7 @@ from tauceti_worker import credits as cr  # noqa: E402
 from tauceti_worker import work_units as wu  # noqa: E402
 from tauceti_worker.config import Die, NoProgress  # noqa: E402
 from tauceti_worker.constants import AUDIT_ATTEMPT_KEY, AUDIT_ERROR_KEY, CLAIM_TTL_S, TAUCETI  # noqa: E402
+from tauceti_worker.github import GitHub, GitHubError  # noqa: E402
 
 try:
     from tauceti_tools import section_state  # noqa: F401
@@ -166,6 +167,44 @@ class Source:
         self.viewed.append((number, tuple(fields)))
         row = self.views.get(number)
         return {f: row[f] for f in fields if f in row} if row else None
+
+
+class History(Source):
+    """A source whose closed pull requests, `history` in order of last update, are read two a page; the
+    cursor is the place (`positions`, by default the number) of the last row read."""
+
+    def __init__(self, history, **kwargs):
+        super().__init__(**{"views": history, **kwargs})
+        self.history, self.positions, self.turned, self.broken = history, {}, [], set()
+
+    def closed_prs_after(self, cursor, *, before):
+        self.turned.append(cursor)
+        if cursor in self.broken:
+            raise GitHubError("HTTP 502")
+        place = {n: self.positions.get(n, n) for n in self.history}
+        left = sorted((n for n in place if place[n] > int(cursor or 0)), key=place.get)
+        page = left[:2]
+        return [self.history[n] for n in page], str(place[page[-1]]) if page else cursor, len(left) > 2
+
+
+class Repeating(Source):
+    """A source whose closed pull requests, `history` with the time each was updated in `at`, are read by
+    time. The cursor includes the last time read, as Forgejo's `since` does, or with `settled` false
+    stays where it was, as while the rows are too recent to pass: either way rows come up again."""
+
+    settled = True
+
+    def __init__(self, history, at, **kwargs):
+        super().__init__(**{"views": history, **kwargs})
+        self.history, self.at, self.proven = history, at, {}
+
+    def closed_prs_after(self, cursor, *, before):
+        page = sorted((n for n in self.history if self.at[n] >= (cursor or "")), key=lambda n: (self.at[n], n))
+        rows = [{**self.history[n], "updatedAt": self.at[n]} for n in page]
+        return rows, self.at[page[-1]] if page and self.settled else cursor, False
+
+    def target_queue_landing(self, number, branch):
+        return self.proven.get(number)
 
 
 class NativeSource(Source):
@@ -1379,6 +1418,10 @@ class Round(unittest.TestCase):
                 ambient("listing")
                 return super().merged_prs(search, limit=limit)
 
+            def closed_prs_after(self, cursor, *, before):
+                ambient("history")
+                return [], cursor, False
+
             def pr_view(self, number, fields):
                 ambient("view")
                 return super().pr_view(number, fields)
@@ -1436,7 +1479,9 @@ class Round(unittest.TestCase):
             entry = {"key": "Alg.1.3", "evidence": [{"kind": "marker", "ref": key}, {"kind": "marker", "ref": "10"}]}
             evidence = ar.evidence_file(entry, ctx, ar.round_sources(self.worker))["evidence"]
             self.assertEqual([e["author"] for e in evidence], ["native", "writer"])
-        self.assertEqual({s for s, *_ in seen}, {"login", "pr list", "listing", "view", "lease", "pr create"})
+        self.assertEqual(
+            {s for s, *_ in seen}, {"login", "pr list", "listing", "history", "view", "lease", "pr create"}
+        )
         self.assertEqual({(source, *map(bool, rest)) for _, source, *rest in seen}, {(None, False, False, False)})
         branch = "assess/1234567/Alg"
         self.assertEqual(
@@ -1632,9 +1677,9 @@ class QueueLandings(unittest.TestCase):
         body = f"Work.\n\n<!--tauceti-target:v1 {data}-->\n"
         return {"number": number, "state": "MERGED", "baseRefName": "main", "body": body}
 
-    def view(self, number, **extra):
+    def view(self, number, key="Alg.1.1", focus="Alg", **extra):
         return {
-            **self.merged(number),
+            **self.merged(number, key, focus),
             "title": "x",
             "url": f"https://github.com/{TAUCETI}/pull/{number}",
             "author": {"login": "writer"},
@@ -1774,6 +1819,259 @@ class QueueLandings(unittest.TestCase):
         newer = [self.merged(1000 + n, key=f"Geo.1.{n}", focus="Geo") for n in range(MERGED_LIMIT)]
         source = Source(merged_rows=MergedPRs(newer, complete=False))
         return ar.landings(source, self.chosen, self.memory, cited), source
+
+    # --- landings older than the listing -----------------------------------------------------------
+
+    def test_landings_older_than_the_listing_are_found_a_few_pages_a_round_and_once(self):
+        source = History({n: self.view(n, key="Alg.1.1" if n % 2 else "Geo.1.1") for n in range(1, 11)})
+        with patch.object(ar, "HISTORY_PAGES", 2):  # of two rows each
+            self.assertEqual([f["number"] for f in ar.landings(source, self.chosen, self.memory)], [1, 3])
+            self.assertEqual(source.turned, [None, "2"])
+            facts = ar.landings(source, self.chosen, self.memory)
+            self.assertEqual(sorted(f["number"] for f in facts), [1, 3, 5, 7])
+            facts = ar.landings(source, self.chosen, self.memory)
+            self.assertEqual(sorted(f["number"] for f in facts), [1, 3, 5, 7, 9])
+            self.assertEqual(source.turned, [None, "2", "4", "6", "8"])
+            again = ar.landings(source, self.chosen, self.memory)
+        self.assertEqual(source.turned[5:], ["10"])
+        self.assertEqual([n for n, _ in source.viewed], [1, 3, 5, 7, 9])
+        self.assertEqual(sorted(f["number"] for f in again), [1, 3, 5, 7, 9])
+        # Kept in the form a listed row is kept in, and judged as one.
+        kept = json.loads(self.memory.read_text())["kept"][f"{TAUCETI}#1"]
+        other = self.tmp / "other.json"
+        ar.landings(Source(merged_rows=[self.merged(1)], views={1: self.view(1)}), self.chosen, other)
+        listed = json.loads(other.read_text())["kept"][f"{TAUCETI}#1"]
+        self.assertEqual({k: v for k, v in kept.items() if k not in ("url", "author")}, listed)
+        first = [f for f in again if f["number"] == 1]
+        self.assertEqual(self.judged(first, 1, "1" * 64), ("done", None, False))
+
+    def test_a_section_a_goal_adds_later_needs_no_second_pass(self):
+        source = History({7: self.view(7, key="Geo.1.1", focus="Geo")})
+        self.assertEqual(ar.landings(source, self.chosen, self.memory), [])
+        self.assertEqual(source.viewed, [])
+        added = [*self.chosen, aq.Section("Geo.1.1", "Geo", FP, 1, False)]
+        self.assertEqual([f["number"] for f in ar.landings(source, added, self.memory)], [7])
+        self.assertEqual(source.turned, [None, "7"])
+
+    def test_an_unreadable_page_moves_no_cursor_and_loses_nothing(self):
+        source = History({n: self.view(n) for n in range(1, 7)})
+        source.broken = {"2"}
+        self.assertEqual([f["number"] for f in ar.landings(source, self.chosen, self.memory)], [1, 2])
+        saved = json.loads(self.memory.read_text())
+        self.assertEqual(saved["history"], {TAUCETI: "2"})
+        source.broken = set()
+        facts = ar.landings(source, self.chosen, self.memory)
+        self.assertEqual(sorted(f["number"] for f in facts), [1, 2, 3, 4, 5, 6])
+        self.assertEqual(source.turned, [None, "2", "2", "4"])
+
+    def test_a_round_that_ends_after_the_pages_does_not_read_them_again(self):
+        class Dying(History):
+            def pr_view(self, number, fields):
+                raise KeyboardInterrupt
+
+        views = {n: self.view(n) for n in range(1, 4)}
+        with self.assertRaises(KeyboardInterrupt):
+            ar.landings(Dying(views), self.chosen, self.memory)
+        source = History(views)
+        self.assertEqual(sorted(f["number"] for f in ar.landings(source, self.chosen, self.memory)), [1, 2, 3])
+        self.assertEqual(source.turned, ["3"])
+
+    def test_a_queue_closure_found_in_the_history_needs_the_queues_proof(self):
+        landed = self.landed
+
+        class Queue(History):
+            answer, asked = GitHubError("unavailable"), 0
+
+            def target_queue_landing(self, number, branch):
+                self.asked += 1
+                if isinstance(self.answer, Exception):
+                    raise self.answer
+                return self.answer
+
+        closed = self.view(12, state="CLOSED", title="[Merged by Bors] - x", mergedAt=None, mergeCommit=None)
+        source = Queue({12: closed})
+        self.assertEqual(ar.landings(source, self.chosen, self.memory), [])
+        source.answer = None
+        with patch.object(ar, "REREAD_S", 0):
+            (fact,) = ar.landings(source, self.chosen, self.memory)
+        self.assertFalse(fact["verified"])
+        self.assertEqual(ar.landings(source, self.chosen, self.memory), [])  # asked for once a day
+        self.assertEqual(source.asked, 2)
+        self.assertEqual(json.loads(self.memory.read_text())["kept"], {})
+        source.answer = {"revision": landed, "at": "2026-12-01T00:00:00Z"}
+        with patch.object(ar, "REREAD_S", 0):
+            (fact,) = ar.landings(source, self.chosen, self.memory)
+        self.assertEqual((fact["verified"], fact["revision"]), (True, landed))
+        saved = json.loads(self.memory.read_text())
+        self.assertTrue(saved["resolved"][f"{TAUCETI}#12"]["queue"])
+        (fact,) = ar.landings(source, self.chosen, self.memory)
+        self.assertEqual((source.asked, fact["revision"]), (3, landed))
+
+    def test_the_history_never_replaces_a_correction_a_listing_showed(self):
+        ar.landings(Source(merged_rows=[self.merged(42)]), self.chosen, self.memory)
+        ar.landings(Source(merged_rows=[self.merged(42, partial=True)]), self.chosen, self.memory)
+        source = History({42: self.view(42)})  # an older copy, with the full marker
+        facts = ar.landings(source, self.chosen, self.memory)
+        self.assertEqual(self.judged(facts, 42, "1" * 64)[0], "open")
+        self.assertNotIn((42, tuple(ar._VIEW_FIELDS)), source.viewed)
+
+    def kept_for_another_section(self, **extra):
+        """#42 as a listing showed it, its marker naming a section no goal queues; observed days ago."""
+        row = {**self.merged(42, key="Geo.1.1", focus="Geo"), **extra}
+        ar.landings(Source(merged_rows=[row]), self.chosen, self.memory)
+        saved = json.loads(self.memory.read_text())
+        self.assertEqual([m["id"] for m in saved["kept"][f"{TAUCETI}#42"]["markers"]], ["Geo.1.1"])
+        saved["seen"][f"{TAUCETI}#42"] -= 3 * ar.REREAD_S
+        self.memory.write_text(json.dumps(saved))
+
+    def noted(self):
+        saved = json.loads(self.memory.read_text())
+        return [m["id"] for m in saved["kept"][f"{TAUCETI}#42"]["markers"]], saved["found"]
+
+    def test_a_kept_marker_corrected_to_a_queued_section_out_of_the_listing_is_read_again(self):
+        self.kept_for_another_section()
+        source = History({42: self.view(42)})
+        for _ in range(2):
+            facts = ar.landings(source, self.chosen, self.memory)
+            self.assertEqual(self.judged(facts, 42, "1" * 64), ("done", None, False))
+            self.assertEqual(source.viewed, [(42, tuple(ar._VIEW_FIELDS))])
+            self.assertEqual(self.noted(), (["Alg.1.1"], {}))
+
+    def test_a_correction_waits_for_the_goal_and_for_a_read_that_works(self):
+        self.kept_for_another_section()
+        source = History({42: self.view(42)}, views={})
+        waiting = {f"{TAUCETI}#42": [["Alg", "Alg.1.1"]]}
+        ar.landings(source, [s for s in self.chosen if s.key != "Alg.1.1"], self.memory)
+        self.assertEqual((source.viewed, self.noted()), ([], (["Geo.1.1"], waiting)))
+        for _ in range(2):  # the failed read is not repeated within a day
+            facts = ar.landings(source, self.chosen, self.memory)
+            self.assertEqual(aq.landed_markers(self.chosen[0], facts, "main"), [])
+            self.assertEqual((len(source.viewed), self.noted()), (1, (["Geo.1.1"], waiting)))
+        source.views = source.history
+        with patch.object(ar, "REREAD_S", 0):
+            facts = ar.landings(source, self.chosen, self.memory)
+        self.assertEqual(self.judged(facts, 42, "1" * 64)[0], "done")
+        self.assertEqual((source.turned, self.noted()), ([None, "42", "42", "42"], (["Alg.1.1"], {})))
+
+    def test_the_body_read_decides_over_the_row_that_asked_for_it(self):
+        self.kept_for_another_section()
+        source = History({42: self.view(42)}, views={42: self.view(42, key="Geo.1.1", focus="Geo")})
+        with patch.object(ar, "REREAD_S", 0):
+            for _ in range(2):
+                facts = ar.landings(source, self.chosen, self.memory)
+                self.assertEqual(aq.landed_markers(self.chosen[0], facts, "main"), [])
+                self.assertEqual((len(source.viewed), self.noted()), (1, (["Geo.1.1"], {})))
+
+    def test_a_corrected_queue_closure_is_read_and_its_proof_asked_for_once_a_day(self):
+        class Queue(History):
+            answer, asked = True, 0
+
+            def target_queue_landed(self, number, branch):
+                self.asked += 1
+                return self.answer
+
+        closed = {"state": "CLOSED", "title": "[Merged by Bors] - x"}
+        with patch.object(Source, "target_queue_landed", lambda *_: True, create=True):
+            self.kept_for_another_section(**closed)
+        source = Queue({42: self.view(42, **closed, mergedAt=None, mergeCommit=None)})
+        source.answer = False
+        for _ in range(2):
+            facts = ar.landings(source, self.chosen, self.memory)
+            self.assertEqual(aq.landed_markers(self.chosen[0], facts, "main"), [])
+            self.assertEqual(source.asked, 1)
+            self.assertEqual(self.noted(), (["Geo.1.1"], {f"{TAUCETI}#42": [["Alg", "Alg.1.1"]]}))
+        source.answer = True
+        with patch.object(ar, "REREAD_S", 0):
+            facts = ar.landings(source, self.chosen, self.memory)
+        self.assertEqual(len(aq.landed_markers(self.chosen[0], facts, "main")), 1)
+        self.assertEqual((source.asked, self.noted()), (2, (["Alg.1.1"], {})))
+
+    def test_a_row_found_and_edited_since_is_kept_as_it_reads_now(self):
+        source = History({42: self.view(42)})
+        source.views = {42: self.view(42, body="Work.\n")}
+        facts = ar.landings(source, self.chosen, self.memory)
+        self.assertEqual(aq.landed_markers(self.chosen[0], facts, "main"), [])
+        saved = json.loads(self.memory.read_text())
+        self.assertEqual((saved["kept"], saved["found"]), ({}, {}))
+        # The edit moved it to the end of the history, where a marker put back is seen.
+        source.history = {43: self.view(43, key="Geo.1.1"), 42: self.view(42)}
+        source.views = source.history
+        source.positions = {43: 43, 42: 44}
+        facts = ar.landings(source, self.chosen, self.memory)
+        self.assertEqual([f["number"] for f in facts], [42])
+
+    def test_older_landings_wait_behind_cited_markers_and_landing_commits(self):
+        views = {n: self.view(n) for n in range(1, 4)}
+        views |= {50: self.view(50), 60: self.view(60)}
+        source = History({n: views[n] for n in range(1, 4)}, merged_rows=[self.merged(60)], views=views)
+        with patch.object(ar, "MAX_ENRICHED", 3):
+            ar.landings(source, self.chosen, self.memory, {"50"})
+        self.assertEqual([n for n, _ in source.viewed], [50, 60, 1])
+
+    def reads(self, source, rounds=3):
+        source.viewed = []
+        for _ in range(rounds):
+            facts = ar.landings(source, self.chosen, self.memory)
+        return len(source.viewed), facts
+
+    def test_a_row_that_comes_up_again_is_asked_for_again_only_once_updated(self):
+        for settled in (True, False):
+            with self.subTest(settled=settled):
+                self.memory.unlink(missing_ok=True)
+                source = Repeating({12: self.closed(12)}, {12: "2026-12-01T00:00:01Z"})
+                source.settled = settled
+                self.assertEqual(self.reads(source)[0], 1)
+                source.at[12] = "2026-12-01T00:00:02Z"  # as after a comment
+                self.assertEqual(self.reads(source)[0], 1)
+                source.history[12]["body"] = marker_body("Alg.1.2")  # edited within that second
+                self.assertEqual(self.reads(source)[0], 1)
+                source.history[12]["body"] = marker_body("Alg.1.3")
+                source.at[12] = "2026-12-01T00:00:03Z"
+                source.proven[12] = {"revision": self.landed, "at": "2026-12-01T00:00:00Z"}
+                count, facts = self.reads(source)
+                self.assertEqual((count, [f["verified"] for f in facts]), (1, [True]))
+                (section,) = [s for s in self.chosen if s.key == "Alg.1.3"]
+                self.assertEqual(len(aq.landed_markers(section, facts, "main")), 1)
+                saved = json.loads(self.memory.read_text())
+                self.assertEqual((saved["found"], saved["updated"]), ({}, {}))
+
+    def test_unproven_closures_that_come_up_again_do_not_hold_up_an_older_landing(self):
+        older = ar.MAX_ENRICHED + 1
+        at = {n: "2026-12-01T00:00:02Z" for n in range(1, older)} | {older: "2026-12-01T00:00:01Z"}
+        source = Repeating({n: self.closed(n) for n in at}, at)
+        source.proven[older] = {"revision": self.landed, "at": "2026-12-01T00:00:00Z"}
+        ar.landings(source, self.chosen, self.memory)
+        self.assertEqual([n for n, _ in source.viewed], list(range(1, older)))
+        facts = ar.landings(source, self.chosen, self.memory)
+        self.assertEqual([n for n, _ in source.viewed][older - 1 :], [older])
+        self.assertEqual([f["number"] for f in facts if f["verified"]], [older])
+
+    def test_a_backlog_of_older_landings_and_the_other_reads_do_not_hold_each_other_up(self):
+        # Kept by an earlier round and due to be read again; the markers of #1 and #502 were corrected since.
+        kept = (1, 501, 502)
+        listing = Source(merged_rows=map(self.merged, kept), views={n: self.view(n) for n in kept})
+        ar.landings(listing, self.chosen, self.memory)
+        saved = json.loads(self.memory.read_text())
+        saved["seen"] = {k: at - 3 * ar.REREAD_S for k, at in saved["seen"].items()}
+        self.memory.write_text(json.dumps(saved))
+        views = {n: self.view(n) for n in (*range(2, 4 * ar.MAX_ENRICHED), 501)}
+        views |= {n: self.view(n, key="Alg.1.2") for n in (1, 502)}
+        source = Repeating(views, dict.fromkeys(views, "2026-12-01T00:00:01Z"))
+        source.settled = False
+        cited = {str(n) for n in range(601, 601 + ar.MAX_ENRICHED // 4)}  # none of which can be read yet
+        ar.landings(source, self.chosen, self.memory, cited)
+        first = {n for n, _ in source.viewed}
+        self.assertEqual((len(source.viewed), len(first)), (ar.MAX_ENRICHED, ar.MAX_ENRICHED))
+        self.assertLessEqual({*kept, *map(int, cited)}, first)
+        # A read that failed once does not wait for the end of the backlog.
+        source.views = views | {int(n): self.view(int(n)) for n in cited}
+        facts = ar.landings(source, self.chosen, self.memory, cited)
+        self.assertLessEqual({*kept, *map(int, cited)}, {f["number"] for f in facts})
+        # Nor does the backlog wait for reads that keep failing, however many.
+        cited, source.viewed = {str(n) for n in range(701, 701 + 2 * ar.MAX_ENRICHED)}, []
+        ar.landings(source, self.chosen, self.memory, cited)
+        self.assertEqual(sum(n > 700 for n, _ in source.viewed), ar.MAX_ENRICHED // 2)
+        self.assertEqual(sum(n < 500 for n, _ in source.viewed), ar.MAX_ENRICHED // 2)
 
     def test_a_marker_corrected_to_partial_stays_partial_after_it_leaves_the_listing(self):
         ar.landings(Source(merged_rows=[self.merged(42)], views={42: self.view(42)}), self.chosen, self.memory)
@@ -2284,6 +2582,45 @@ class Configuration(unittest.TestCase):
             self.assertEqual(audit_goals(), ["A", "B"])
         with patch.dict(os.environ, {"TAUCETI_AUDIT_GOALS": " "}):
             self.assertIsNone(audit_goals())
+
+
+class ClosedPages(unittest.TestCase):
+    """`GitHub.closed_prs_after` on GraphQL answers."""
+
+    def page(self, rows, more=True):
+        edges = [
+            {"cursor": f"c{n}", "node": {"number": n, "title": title, "body": "", "state": state, "updatedAt": at}}
+            for n, title, state, at in rows
+        ]
+        connection = {"pageInfo": {"hasNextPage": more}, "edges": edges}
+        return json.dumps({"data": {"repository": {"pullRequests": connection}}})
+
+    def read(self, stdout, cursor=None, returncode=0):
+        self.calls = []
+
+        def gh(args):
+            self.calls.append(args)
+            return subprocess.CompletedProcess(args, returncode, stdout, "HTTP 502")
+
+        source = GitHub(TAUCETI)
+        with patch.object(source, "_gh", gh):
+            return source.closed_prs_after(cursor, before=ar.aq._epoch("2026-12-02T00:00:00Z"))
+
+    def test_the_cursor_stops_at_the_last_settled_row(self):
+        old, new = "2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z"
+        rows = [(1, "a", "MERGED", old), (2, "[Merged by Bors] - b", "CLOSED", old), (3, "c", "CLOSED", old)]
+        landed, cursor, more = self.read(self.page(rows), "c0")
+        self.assertEqual(([d["number"] for d in landed], cursor, more), ([1, 2], "c3", True))
+        self.assertIn("cursor=c0", self.calls[0])
+        landed, cursor, more = self.read(self.page([*rows, (4, "d", "MERGED", new)]))
+        self.assertEqual(([d["number"] for d in landed], cursor, more), ([1, 2, 4], "c3", False))
+        self.assertEqual([d["updatedAt"] for d in landed], [old, old, new])
+        self.assertEqual(self.read(self.page([], more=False), "c3"), ([], "c3", False))
+
+    def test_a_page_that_cannot_be_read_raises(self):
+        for stdout, rc in (("", 1), ("{}", 0), ('{"errors": [1], "data": {}}', 0), ("<html>", 0)):
+            with self.subTest(stdout), self.assertRaises(GitHubError):
+                self.read(stdout, returncode=rc)
 
 
 if __name__ == "__main__":
