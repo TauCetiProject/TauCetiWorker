@@ -834,6 +834,39 @@ class LiveSkip(unittest.TestCase):
         self.assertEqual(roadmap_open_count(prs, "GRH", [RH], within={ANT, RH}), 1)
 
 
+class AreaList(RoundHarness):
+    """--roadmap-only AREA,AREA is an umbrella of those areas with equal weights."""
+
+    def test_a_round_draws_one_area_and_maintains_all(self):
+        self.roadmap_only.return_value = f"{ANT}, {RH}"
+        self.run_round([row(20, RH), row(30, "Other")], pick=ANT)
+        self.assertEqual(self.draws, [{ANT: 1, RH: 1}])
+        self.assertEqual(self.calls[0][:2], ("fix", 20))
+        self.assertEqual([p.number for p in self.calls[0][3].open_prs], [20])
+        self.assertEqual(umbrellas.umbrella_prompt(self.w.umbrella, ANT), "")
+
+    def test_every_entry_must_be_a_roadmap_area(self):
+        gh = roadmap_api()
+        self.assertIsNone(umbrellas.unknown_roadmap(gh, f"{ANT},{RH}"))
+        for entry, why in (
+            ("", "every entry"),
+            ("any", "every entry"),
+            ("GRH", "GRH is an umbrella"),
+            ("Topolgy", "did you mean Topology?"),
+        ):
+            with self.subTest(entry=entry):
+                self.assertIn(why, umbrellas.unknown_roadmap(gh, f"{ANT},{entry}"))
+        self.roadmap_only.return_value = f"{ANT},Topolgy"
+        self.w.gh.api_jq = gh.api_jq
+        with self.assertRaisesRegex(Die, "did you mean Topology"):
+            run_round(self.w, self.opts)
+
+    def test_source_material_refuses_a_list(self):
+        with patch.dict(os.environ, {"TAUCETI_ROADMAP_ONLY": f"{ANT},{RH}"}):
+            with self.assertRaisesRegex(SystemExit, "single roadmap area"):
+                cli.resolve_source(SimpleNamespace(source="/srv/source"), ["roadmap"])
+
+
 class Docs(unittest.TestCase):
     def test_the_flag_help_readme_and_reference_describe_umbrellas(self):
         probe = argparse.ArgumentParser(prog="probe")

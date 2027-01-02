@@ -74,6 +74,18 @@ def is_candidate(name: str | None) -> bool:
     return bool(name) and name not in ("any", "auto") and bool(_NAME_RE.fullmatch(name))
 
 
+def is_area_list(name: str | None) -> bool:
+    return bool(name and "," in name)
+
+
+def parse_area_list(name: str) -> tuple[str, ...]:
+    """The distinct areas of a comma-separated --roadmap-only value; Die on an entry that cannot be one."""
+    areas = [part.strip() for part in name.split(",")]
+    if not all(is_candidate(area) for area in areas):
+        raise Die(f"--roadmap-only {name!r}: every entry of a list must name a roadmap area")
+    return tuple(dict.fromkeys(areas))
+
+
 def parse_umbrella(name: str, data: bytes) -> Umbrella:
     """Parse an umbrella file; Die, naming the file, when it does not parse or lists no area."""
     where = f"umbrella {name} ({UMBRELLA_DIR}/{name}.toml in {ROADMAP})"
@@ -129,7 +141,10 @@ def _umbrella_file(gh, name: str) -> bytes | None:
 
 
 def read_umbrella(gh, name: str | None) -> Umbrella | None:
-    """The umbrella `name` names, or None when it names none (an area, no file, or no readable file)."""
+    """The umbrella `name` names, or None when it names none (an area, no file, or no readable file).
+    A comma-separated list of areas is an umbrella of those areas with equal weights."""
+    if is_area_list(name):
+        return Umbrella(name, "", tuple(Member(area) for area in parse_area_list(name)))
     if not is_candidate(name):
         return None
     data = _umbrella_file(gh, name)
@@ -186,6 +201,18 @@ def unknown_roadmap(gh, name: str | None) -> str | None:
     the name as given and see none of them (TauCetiWorker issue 1164)."""
     if name is None or name in ("", "any", "auto"):
         return None
+    if is_area_list(name):
+        try:
+            entries = parse_area_list(name)
+        except Die as error:
+            return str(error)
+        nested = set(umbrella_names(gh) or ()) - set(roadmap_areas(gh))
+        for entry in entries:
+            if entry in nested:
+                return f"--roadmap-only {name!r}: {entry} is an umbrella; a list takes only roadmap areas"
+            if problem := unknown_roadmap(gh, entry):
+                return problem
+        return None
     areas = roadmap_areas(gh)
     if not areas or name in areas:
         return None
@@ -228,10 +255,10 @@ def display_umbrella(gh) -> UmbrellaRound | None:
 
 
 def umbrella_prompt(scope: UmbrellaRound | None, area: str, *, assigned: bool = False) -> str:
-    """The roadmap prompt's umbrella sentences, or "" outside an umbrella round. They follow the sentence
+    """The roadmap prompt's umbrella sentences, or "" for a plain area or area list. They follow the sentence
     naming the assigned roadmap; the section preference applies only to a drawn area, not to an item a
     target list assigned."""
-    if scope is None:
+    if scope is None or is_area_list(scope.umbrella.name):
         return ""
     umbrella = scope.umbrella
     text = (

@@ -2877,7 +2877,7 @@ def add_workers_parser(subparsers) -> None:
         help="run all five quality-pass checks even under $TAUCETI_FULL_QUALITY=0 (writes full_quality = true); "
         "with neither flag the worker inherits the environment, which means all five when unset",
     )
-    add.add_argument("--roadmap-only", help="pin roadmap rounds to one area or umbrella")
+    add.add_argument("--roadmap-only", help="pin roadmap rounds to an area, several (comma-separated), or an umbrella")
     add.add_argument("--roadmap-skip", default="", help="comma-separated roadmap areas to exclude")
     add.add_argument(
         "--all-roadmaps",

@@ -217,7 +217,7 @@ multiple workers (share a host and coordinate through GitHub; a distinct id name
 environment (each flag overrides its matching variable; full reference linked below):
   TAUCETI_AGENT          default for --agent
   TAUCETI_WORKER_ID      pins the worker id (else `work` auto-assigns worker1, worker2, ...)
-  TAUCETI_ROADMAP_ONLY   single roadmap area or umbrella (unset = a fresh random area each round; "" = the agent chooses)
+  TAUCETI_ROADMAP_ONLY   roadmap area, comma-separated areas, or umbrella (unset = a fresh random area each round; "" = the agent chooses)
   TAUCETI_ROADMAP_SKIP   comma-separated roadmap areas to exclude from selection
   TAUCETI_PROGRESS_STRATEGY / _MAX_OPEN / _SKIP   defaults for the --progress-* flags
   TAUCETI_ALL_ROADMAPS=1 same as --all-roadmaps
@@ -377,8 +377,8 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         "--roadmap-only",
         dest="roadmap_only",
         default=None,
-        metavar="AREA",
-        help="for roadmap rounds, the single roadmap area to steer toward: a subdirectory of "
+        metavar="AREA[,AREA...]",
+        help="for roadmap rounds, the roadmap area to steer toward, or several separated by commas: a subdirectory of "
         "the TauCetiRoadmap repo. List them by opening the dashboard (bare `tauceti`) and "
         "expanding the roadmap row, or browse github.com/TauCetiProject/TauCetiRoadmap. "
         "Or an umbrella, a named set of areas defined by umbrellas/NAME.toml in that repo "
@@ -407,7 +407,8 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         help="for roadmap rounds, a comma-separated list of roadmap areas to exclude from "
         "selection (so concurrent workers can divide the roadmap) — e.g. "
         "--roadmap-skip OneParameterSemigroups. Excludes them from the auto-random pick and the "
-        "all-areas case; --roadmap-only takes precedence if it names a skipped area. Overrides "
+        "all-areas case; a single --roadmap-only area wins on overlap, "
+        "while a list or an umbrella loses the skipped areas. Overrides "
         "$TAUCETI_ROADMAP_SKIP for this run",
     )
     p.add_argument(
@@ -805,7 +806,7 @@ def resolve_source(args, only: list[str]) -> str | None:
     if only and "roadmap" not in only:
         raise SystemExit("--source requires the 'roadmap' phase to be enabled")
     area = roadmap_only()
-    if area is None or area.strip().lower() in ("", "any", "auto"):
+    if area is None or area.strip().lower() in ("", "any", "auto") or "," in area:
         raise SystemExit("--source requires a single roadmap area (use --roadmap-only AREA)")
     if not raw.strip():
         raise SystemExit("--source value must not be empty")

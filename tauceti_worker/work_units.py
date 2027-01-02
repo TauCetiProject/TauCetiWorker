@@ -756,11 +756,11 @@ def round_scope(w, opts, use_fleet_focus=True, *, display=False):
     else:
         # An umbrella is an explicit choice like a pinned area, so it takes no fleet focus either:
         # the scope stays its name, and its member areas widen the survey (Survey.covers).
-        w.umbrella = umbrella_round(w, opts, scope, display=display)
         # A misspelled area must stop the round before its survey: authoring would guess the area
         # meant while backpressure counted the misspelling and found nothing (issue 1164).
-        if w.umbrella is None and not display and (problem := unknown_roadmap(w.gh, scope)):
+        if not display and (problem := unknown_roadmap(w.gh, scope)):
             raise Die(problem)
+        w.umbrella = umbrella_round(w, opts, scope, display=display)
         # A target list or a goal names its own areas, so its worker takes no fleet focus.
         if use_fleet_focus and scope in (None, "auto") and roadmap_targets() is None and goal() is None:
             from .fleet_capacity import roadmap_focus

@@ -376,8 +376,8 @@ other top-level key is an error, as is any unrecognized field inside a
 | `sandbox` | string | `"host"` | `host` or `bubble`. Progress-report rounds always run on the host |
 | `ignore_quota` | bool | `false` | Skip soft pacing. Provider hard limits still apply; an `auto` worker cannot launch with this enabled |
 | `auto_refresh` | bool | `false` | Renew this worker's Claude access token when it expires, instead of parking until a human runs `claude`. Only safe when nothing else uses the same credential file — the refresh token is single-use. See [quota and pacing](quota.md) |
-| `roadmap_only` | string | unset | The single roadmap area for roadmap rounds. `""` leaves the area to the agent; unset means a fresh random area each round |
-| `roadmap_skip` | string list | `[]` | Roadmap areas to exclude. `roadmap_only` wins on overlap |
+| `roadmap_only` | string | unset | The roadmap area for roadmap rounds, several separated by commas, or an [umbrella](umbrellas.md). `""` leaves the area to the agent; unset means a fresh random area each round |
+| `roadmap_skip` | string list | `[]` | Roadmap areas to exclude. A single `roadmap_only` area wins on overlap; a list or an umbrella loses the skipped areas |
 | `all_roadmaps` | bool | unset | `true`: rounds that choose their own area choose among every roadmap, not only the core ones. `false`: only the core ones, even when the manager's environment sets `TAUCETI_ALL_ROADMAPS=1`. Unset: as that environment says |
 | `roadmap_targets` | string | unset | Absolute path of an operator [target list](target-lists.md). Roadmap rounds author only its open items whose prerequisites have landed, one claimed item per round. Owned marked pull requests also take priority within each existing maintenance/review stage. Several workers may name the same file |
 | `roadmap_targets_fallback` | bool | `false` | With `roadmap_targets`, a round the list offers nothing [authors open work](target-lists.md#open-work-when-the-list-offers-nothing) under `max_open_prs` |
@@ -998,7 +998,7 @@ entry with `enabled = true`.
 | `--ignore-quota` | `ignore_quota`; use with an explicit subscription agent |
 | `--auto-refresh` | `auto_refresh` |
 | `--full-quality`, `--not-full-quality` | `full_quality` (`true`, `false`); neither leaves it unset |
-| `--roadmap-only AREA` | `roadmap_only` |
+| `--roadmap-only AREA[,AREA...]` | `roadmap_only` |
 | `--roadmap-skip AREAS` | `roadmap_skip`, as a comma-separated list |
 | `--all-roadmaps`, `--no-all-roadmaps` | `all_roadmaps` (`true`, `false`); neither leaves it unset |
 | `--roadmap-targets FILE` | `roadmap_targets`, made absolute |

@@ -13,6 +13,10 @@ tauceti work --loop --roadmap-only GRH
 `TAUCETI_ROADMAP_ONLY=GRH` and `roadmap_only = "GRH"` in `workers.toml` do the
 same.
 
+For a one-off set, list the areas instead: `--roadmap-only FairDivision,EValues`
+works like an umbrella of those areas with equal weights, and adds nothing to the
+authoring prompt. Every entry must be a roadmap area, not another umbrella.
+
 ## The file
 
 The umbrella `NAME` is the file `umbrellas/NAME.toml` on the default branch of
@@ -52,8 +56,9 @@ wins) and the file exists. A name that is neither an area nor an umbrella file
 stops `tauceti work` before it starts, and any round before its survey, with a
 message suggesting the closest names: a misspelled area would otherwise let
 the agent author in the area meant while `--max-open-prs` counted the
-misspelling. When the lists cannot be read, the name is taken to name one
-area, as before umbrellas existed.
+misspelling. When the lists cannot be read, a single name is taken to name one
+area, as before umbrellas existed; with a list of areas, a round with the
+roadmap phase enabled ends before any work.
 
 ## Selection
 
