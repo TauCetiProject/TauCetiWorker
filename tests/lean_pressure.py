@@ -475,6 +475,210 @@ class LeanPressure(unittest.TestCase):
             ):
                 self.assertEqual(gate.real_lean(), actual / "lean")
 
+    def test_target_file_extracts_short_lean_path(self):
+        self.assertEqual(
+            gate._target_file(["-o", "out.olean", "/repo/TauCeti/Bernstein/Operator.lean", "--json"]),
+            "Bernstein/Operator.lean",
+        )
+        self.assertEqual(gate._target_file(["Main.lean"]), "Main.lean")
+        self.assertIsNone(gate._target_file(["--server"]))
+
+    def test_short_wait_stays_silent_and_long_wait_logs_out_of_band_only(self):
+        gib = 1024**3
+        with tempfile.TemporaryDirectory() as directory:
+            wait_log = Path(directory) / "waits.jsonl"
+            # Short wait (< 15s grace): no out-of-band event, no stdout/stderr.
+            with (
+                patch.dict(os.environ, {gate.WAIT_LOG_VARIABLE: str(wait_log)}, clear=False),
+                patch.object(gate, "cpu_usage", return_value=10),
+                patch.object(gate, "memory", side_effect=[(28 * gib, 9 * gib), (28 * gib, 20 * gib)]),
+                patch.object(gate, "memory_limit", return_value=60),
+                patch.object(gate, "limit_headroom", return_value=None),
+                patch.object(gate.time, "monotonic", side_effect=[100.0]),
+                patch.object(gate.time, "sleep"),
+                contextlib.redirect_stdout(io.StringIO()) as stdout,
+                contextlib.redirect_stderr(io.StringIO()) as stderr,
+            ):
+                gate.wait_for_capacity(target="Bernstein/Operator.lean")
+            self.assertFalse(wait_log.exists())
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertEqual(stderr.getvalue(), "")
+
+            # Prolonged wait: emits once after >=15s grace, suppresses intermediate ticks,
+            # repeats after >=60s, and emits resumed when capacity returns — all without touching stdout/stderr.
+            with (
+                patch.dict(os.environ, {gate.WAIT_LOG_VARIABLE: str(wait_log)}, clear=False),
+                patch.object(gate, "cpu_usage", return_value=12.5),
+                patch.object(
+                    gate,
+                    "memory",
+                    side_effect=[
+                        (28 * gib, 9 * gib),
+                        (28 * gib, 9 * gib),
+                        (28 * gib, 9 * gib),
+                        (28 * gib, 9 * gib),
+                        (28 * gib, 20 * gib),
+                    ],
+                ),
+                patch.object(gate, "memory_limit", return_value=60),
+                patch.object(gate, "limit_headroom", return_value=None),
+                patch.object(gate.time, "monotonic", side_effect=[100.0, 116.0, 140.0, 180.0, 195.0]),
+                patch.object(gate.time, "sleep"),
+                contextlib.redirect_stdout(io.StringIO()) as stdout,
+                contextlib.redirect_stderr(io.StringIO()) as stderr,
+            ):
+                gate.wait_for_capacity(target="Bernstein/Operator.lean")
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertEqual(stderr.getvalue(), "")
+            events = [json.loads(line) for line in wait_log.read_text().splitlines()]
+            self.assertEqual([e["event"] for e in events], ["waiting", "waiting", "resumed"])
+            self.assertEqual(events[0]["reason"], "ram")
+            self.assertEqual(events[0]["target"], "Bernstein/Operator.lean")
+            self.assertEqual(events[0]["waited_seconds"], 16.0)
+            self.assertEqual(events[1]["waited_seconds"], 80.0)
+            self.assertEqual(events[2]["waited_seconds"], 95.0)
+
+    def test_unwritable_wait_log_never_fails_compilation(self):
+        with (
+            patch.dict(os.environ, {gate.WAIT_LOG_VARIABLE: "/nonexistent-dir/waits.jsonl"}, clear=False),
+            patch.object(gate, "cpu_usage", return_value=10),
+            patch.object(gate, "memory", side_effect=[(100, 10), (100, 10), (100, 90)]),
+            patch.object(gate, "memory_limit", return_value=60),
+            patch.object(gate, "limit_headroom", return_value=None),
+            patch.object(gate.time, "monotonic", side_effect=[10.0, 30.0, 35.0]),
+            patch.object(gate.time, "sleep"),
+        ):
+            gate.wait_for_capacity(target="Main.lean")
+
+
+class LeanPressureMonitorTest(unittest.TestCase):
+    def test_coalesces_parallel_waiters_rate_limits_and_announces_resume(self):
+        from tauceti_worker.lean_pressure_monitor import LeanPressureMonitor
+
+        gib = 1024**3
+        now = [100.0]
+        emitted: list[str] = []
+        alive = {101, 102}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "waits.jsonl"
+            path.write_text("")
+            monitor = LeanPressureMonitor(
+                path,
+                owned=False,
+                emit=emitted.append,
+                report_interval=60.0,
+                stale_after=150.0,
+                pid_alive=lambda pid: pid in alive,
+                clock=lambda: now[0],
+            )
+            with path.open("a", encoding="utf-8") as fh:
+                for pid, target in ((101, "Bernstein/Operator.lean"), (102, "Choose/Unimodal.lean")):
+                    fh.write(
+                        json.dumps(
+                            {
+                                "event": "waiting",
+                                "pid": pid,
+                                "reason": "ram",
+                                "mem_used": 64.3,
+                                "mem_limit": 60,
+                                "mem_available_bytes": int(9.4 * gib),
+                                "mem_total_bytes": 28 * gib,
+                                "headroom_bytes": None,
+                                "target": target,
+                            }
+                        )
+                        + "\n"
+                    )
+            monitor.poll_once()
+            self.assertEqual(len(emitted), 1)
+            self.assertIn("2 Lean compiler(s) waiting for RAM", emitted[0])
+            self.assertIn("memory 64.3% / 60% used", emitted[0])
+            self.assertIn("9.4 / 28.0 GiB available", emitted[0])
+            self.assertIn("Bernstein/Operator.lean (+1 more)", emitted[0])
+
+            # Polling again before report_interval emits nothing.
+            now[0] = 130.0
+            monitor.poll_once()
+            self.assertEqual(len(emitted), 1)
+
+            # After report_interval, repeats while still waiting; one PID died so count drops to 1.
+            alive.discard(102)
+            now[0] = 165.0
+            monitor.poll_once()
+            self.assertEqual(len(emitted), 2)
+            self.assertIn("1 Lean compiler(s) waiting for RAM", emitted[1])
+
+            # Remaining PID resumes -> single resume notice; subsequent polls stay quiet.
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"event": "resumed", "pid": 101}) + "\n")
+            now[0] = 170.0
+            monitor.poll_once()
+            self.assertEqual(len(emitted), 3)
+            self.assertEqual(emitted[2], "lean-pressure: capacity available; Lean compilation resumed")
+            now[0] = 200.0
+            monitor.poll_once()
+            self.assertEqual(len(emitted), 3)
+
+    def test_start_does_not_mutate_env_and_cleans_up_temp_file(self):
+        from tauceti_worker.lean_pressure_monitor import WAIT_LOG_VARIABLE, LeanPressureMonitor
+
+        original = {"PATH": "/usr/bin"}
+        with patch("tauceti_worker.lean_pressure_monitor.sys.platform", "linux"):
+            child_env, monitor = LeanPressureMonitor.start(original)
+        self.assertNotIn(WAIT_LOG_VARIABLE, original)
+        self.assertIsNotNone(monitor)
+        assert monitor is not None
+        self.assertEqual(child_env[WAIT_LOG_VARIABLE], str(monitor.path))
+        self.assertTrue(monitor.path.exists())
+        monitor.close()
+        self.assertFalse(monitor.path.exists())
+
+    def test_run_agent_proc_surfaces_out_of_band_wait_events_and_cleans_up(self):
+        import sys
+
+        from tauceti_worker import agents, lean_pressure_monitor
+
+        if sys.platform != "linux":
+            self.skipTest("Linux-only monitor")
+        emitted: list[str] = []
+        child_script = (
+            "import json, os, time\n"
+            "p = os.environ['TAUCETI_LEAN_PRESSURE_WAIT_LOG']\n"
+            "with open(p, 'a') as f:\n"
+            "    f.write(json.dumps({'event':'waiting','pid':os.getpid(),'reason':'ram',"
+            "'mem_used':65.0,'mem_limit':60,'mem_available_bytes':9*1024**3,"
+            "'mem_total_bytes':28*1024**3,'target':'Main.lean'}) + '\\n')\n"
+            "time.sleep(0.15)\n"
+            "with open(p, 'a') as f:\n"
+            "    f.write(json.dumps({'event':'resumed','pid':os.getpid()}) + '\\n')\n"
+            "time.sleep(0.15)\n"
+        )
+        orig_start = lean_pressure_monitor.LeanPressureMonitor.start
+        created_paths: list[Path] = []
+
+        def fast_start(env, **kwargs):
+            child_env, mon = orig_start(env, emit=emitted.append, poll_interval=0.05)
+            if mon is not None:
+                created_paths.append(mon.path)
+            return child_env, mon
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.object(lean_pressure_monitor.LeanPressureMonitor, "start", side_effect=fast_start),
+        ):
+            rc = agents.run_agent_proc(
+                [sys.executable, "-c", child_script],
+                env=dict(os.environ),
+                logdir=Path(td),
+                label="agent-test",
+                provider="deepseek",
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(created_paths), 1)
+        self.assertFalse(created_paths[0].exists())
+        self.assertTrue(any("1 Lean compiler(s) waiting for RAM" in m for m in emitted), emitted)
+        self.assertTrue(any("Lean compilation resumed" in m for m in emitted), emitted)
+
 
 if __name__ == "__main__":
     unittest.main()
