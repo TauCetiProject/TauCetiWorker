@@ -29,7 +29,10 @@ focused worker for steady catch-up. Dashboard keys `9` and `0` select
 scan and repair; previous keys remain unchanged. `--pr` excludes both phases.
 
 Scanning runs on the host even with `--bubble`: its inputs are local source
-snapshots and the host publishes issues. Repair supports ordinary host and
+snapshots and the host publishes issues. When a snapshot is refreshed, unpinned
+snapshot directories older than 24 hours (`TAUCETI_OVERLAP_SNAPSHOT_PRUNE_HOURS`)
+are removed; persistent workers can set that variable in their existing `env`
+table. Repair supports ordinary host and
 Bubble authoring, provider selection, and pacing.
 
 ## Coordination and recovery
