@@ -582,7 +582,7 @@ def test_multi_source_budgets(root):
                 7, "head-7", "conflicting", attempts=3, budget=3, budget_unread=unread, source_repository=FORGEJO
             )
         ]
-        worker = SimpleNamespace(gh=SimpleNamespace(repository=FORGEJO, repo=tc.TAUCETI))
+        worker = SimpleNamespace(gh=SimpleNamespace(repository=FORGEJO, repo=tc.TAUCETI), counters=None)
         options = {"dry_run": False, **options}
         opts = tc.RoundOpts(only=["rebase"], agent="claude", work_model="claude", sandbox_host=True, **options)
         with (

@@ -432,6 +432,72 @@ picker in shadow mode before changing selection; track missed candidates, time t
 oldest uninspected PR and requests per productive round. This bounds discovery delays without
 turning a missing/deleted comment or a stale cache into permission to spend.
 
+## Shared attempt budgets
+
+Each worker counts its repair attempts in its own state directory.
+`TAUCETI_SHARED_ATTEMPTS_DIR` names a directory that holds those counts for every worker
+started with the same value: the per-head and per-PR budgets of `fix`, `fix-ci`, `bump` and
+`lint-repair`, the rebase budget with the progress checkpoint that renews it, and the
+allowance of provider-outage refunds. A head no agent can change is then retired after one
+budget of attempts, whichever workers made them. Review counters, retry deadlines and
+progress-report state stay with the worker.
+
+Pull requests of `TauCetiProject/TauCeti` keep their counters at the top of the directory, and
+those of another GitHub repository named by `TAUCETI_REPO` in `github/<owner>/<name>/`, in
+lower case. A Forgejo source keeps them in `sources/<digest>/`, where `<digest>` is the name of
+that source's state directory: it is derived from the repository and its native ID, so every
+worker of every host working that repository shares it, and pull request N on Forgejo never
+shares a budget with pull request N on GitHub. Subdirectories take the top directory's mode.
+
+Set it in the environment the workers start from, or in each worker's `env` table. A charge
+or refund takes an exclusive `flock` on the directory, which must be on a local filesystem,
+and synced writes. A stage checks its budgets and charges its attempt under one lock, to all of its
+counters or to none, so a candidate surveyed before another worker spent the last attempt is skipped
+at dispatch. A refund hands back only what the refunding process charged, so it leaves a peer's
+concurrent attempt counted. A worker closes its spent pull request only on attempts whose stage has
+ended, counted under the same lock; one whose worker was stopped or died mid-stage stays charged but
+never counts as ended, so that head is not closed automatically.
+
+If a file cannot be written, an attempt that could not be charged is not made, and its round ends with
+the error. A refund is tried again when the stage ends; if that fails too, the attempt stays charged
+but does not count as ended. So a full or failing disk can use up a budget early, which a reset
+(below) puts right, but it does not close a pull request.
+
+A counter file holds the number of attempts charged and, after it, a stamp that repeats the number and
+names the budget's generation. Only a missing file counts as zero. While a file exists but cannot be
+read, or holds anything else, workers start no attempt on that budget, refund nothing to it and leave
+the file as it is; the log names the pull request and the counter. An attempt that ends meanwhile stays
+charged but does not count as ended.
+
+To start a budget again, delete its file; to give back some of its attempts, or to repair the file,
+write the number alone. Workers need not be stopped first. The next charge begins a new generation, and
+an attempt still in progress from an earlier one belongs to that one: it is not refunded to the new
+budget, and its end does not count there. Take the lock on the file's directory for the change, so that
+a worker writing the same counter at that moment does not undo it:
+
+```
+flock /srv/tauceti/attempts rm /srv/tauceti/attempts/ci-pr-1234
+```
+
+Without the lock the change may be undone, and the budget goes on as before. A worker that has already
+made its last check of a spent budget still closes the pull request, whose branch is kept.
+
+The count of ended attempts beside it (`done-*`) needs no change. No more of the attempts that ended
+before the reset still count than the number written, and none after a deletion, so those neither close
+the pull request nor make a new attempt the last; the next charge corrects the count. An unreadable
+`done-*` count only keeps the pull request from being closed; the first charge after a reset removes it.
+
+Counter files take the directory's read and write bits. Workers running as different users
+share a budget through a directory their common group can write, with the setgid bit so new
+files carry that group and without the sticky bit so one user can replace another's file:
+
+```
+install -d -m 2770 -g <group> /srv/tauceti/attempts
+```
+
+Counts a worker already holds in its own state are not carried over: the shared directory
+starts empty, so a head retired before the change gets one fresh budget.
+
 ## Codex accounts
 
 `--account EMAIL_OR_ID` (or `TAUCETI_ACCOUNT`) requires the Codex credential to
@@ -559,10 +625,12 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_GH_MIN_BUDGET` | `200` | GitHub requests (REST core and GraphQL) the loop requires before launching a round; below it on either bucket, the loop waits for the hourly reset. A loop dedicated to `overlap-scan` requires only REST core. |
 | `TAUCETI_OVERLAP_BATCH_COMMITS` | `160` | First-parent Mathlib commits examined per overlap-scan conversation; `--overlap-batch-commits` overrides it. Calibrated with Codex `gpt-6.1-sol` at high effort. |
 | `TAUCETI_OVERLAP_RECLAIM_DAYS` | `5` | Days a contributor's `awaiting-author` overlap fix PR may go without a push before overlap-fix reclaims its issue with a new PR crediting it; `0` disables. See [Mathlib overlap maintenance](mathlib-overlaps.md). |
+| `TAUCETI_OVERLAP_SNAPSHOT_PRUNE_HOURS` | `24` | Hours an unpinned overlap source snapshot must sit before it is removed. Invalid values are logged and ignored. Set it in a worker's `env` table. |
 | `TAUCETI_GH_PROXY_WAIT` | `900` | Maximum host child `gh` quota wait, capped at 900 seconds to preserve the round deadline. |
 | `TAUCETI_GH_FALLBACK_SHARE` | `0.5` | Fraction of the account's remaining GitHub quota per hour one host may spend on direct reads while the state service is unavailable. |
 | `TAUCETI_GH_RESET_JITTER` | `120` | Maximum random delay (seconds) added to a wait for a GitHub quota reset. |
 | `TAUCETI_GITHUB_SHARED_DIR` | `state/github-shared` | Stable cross-worker cache, quota state, host gh wrapper and HTTP accounting directory. |
+| `TAUCETI_SHARED_ATTEMPTS_DIR` | _(unset)_ | Directory holding the repair attempt budgets for every worker that names it, in place of each worker's own state. See [shared attempt budgets](#shared-attempt-budgets). |
 | `TAUCETI_GITHUB_CACHE_BYPASS` | _(unset)_ | Set to `1` to bypass shared cached reads for diagnosis. A reviewer's worker then reads the comments of every PR with a board whose author the survey does not name, thousands on Tau Ceti, again in every pass. |
 | `TAUCETI_META_TTL` | `120` | How long a cached scoreboard stays fresh (seconds). |
 | `TAUCETI_INCIDENTS_DIR` | _(unset)_ | Directory, shared by a fleet's workers, for [incident records](incidents.md): a `rebase`, `fix`, or `fix-ci` round that left nothing on GitHub writes the agent's final message there, and a spent attempt budget is noted once per head. Unset writes nothing. |

@@ -3,12 +3,16 @@ picker, `status`, and the TUI all consume."""
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import math
 import os
 import random
 import re
+import secrets
+import stat
 import subprocess
 import tempfile
 import time
@@ -72,62 +76,430 @@ from .survey_facts import in_scope, roadmap_focuses, target_focuses
 # ============================================================================
 
 
-class RebaseBudgetUnavailable(ValueError):
+class AttemptsUnavailable(ValueError):
+    """An attempt counter exists but no count could be read from it."""
+
+
+class RebaseBudgetUnavailable(AttemptsUnavailable):
     """Existing retry evidence could not be read safely."""
 
+
+# The attempt budgets of the branch-writing stages, the provider-outage refunds charged against them,
+# and the rebase checkpoint that rebase budget keys derive from.
+SHARED_ATTEMPT_RE = re.compile(
+    r"(?:fix|ci|bump|lint-repair)-\d+-\w+|(?:ci|bump|lint-repair)-pr-\d+|rebase-pr-\d+(?:-\w+)?"
+    r"|infra-(?:fix|fix-ci|rebase|bump|lint-repair)-\d+|rebase-progress-\d+\.json"
+)
+# The GitHub repository whose shared counters sit at the top of the directory; another TAUCETI_REPO
+# keeps them in `github/<owner>/<name>/`.
+DEFAULT_TAUCETI = "TauCetiProject/TauCeti"
 
 # How long an engine "already published at this head" result suppresses re-dispatching a PR whose
 # review history is incomplete. A new push changes the head and is reviewed at once; the TTL bounds
 # how late a contest reply on such a PR is noticed while its history is still being filled in.
 UNCHANGED_REVIEW_TTL = peer_claims.UNCHANGED_REVIEW_TTL_S
 
+COMPLETED_PREFIX = "done-"
+
+# A shared counter: its number, then the stamp of the last worker to write it, `<number>-<generation>`.
+SHARED_COUNT_RE = re.compile(r"(\d+)(?: (\d+)-([0-9a-f]{16}))?", re.ASCII)
+
+# What `checkpoint_counters` saves of each counter: its value, and the net charges this process has made
+# to it by budget generation.
+SavedCounters = dict[str, tuple[int, dict[str, int]]]
+
+
+def checkpoint_counters(counters, names) -> SavedCounters:
+    take = getattr(counters, "checkpoint", None)
+    return take(names) if take else {name: (counters.read(name), {}) for name in names}
+
+
+def restore_counters(counters, saved: SavedCounters) -> None:
+    """Undo the attempts charged since `checkpoint_counters`, leaving a refund already made in place."""
+    restore = getattr(counters, "restore", None)
+    if restore:
+        restore(saved)
+        return
+    for name, (value, _charges) in saved.items():
+        counters.write(name, min(value, counters.read(name)))
+
+
+def settle_counters(counters, saved: SavedCounters) -> None:
+    settle = getattr(counters, "settle", None)
+    if settle:
+        settle(saved)
+
+
+def completed_attempts(counters, name: str, *, charged: bool = False, rebase_pr: int | None = None) -> int:
+    """Attempts on `name` whose stage has finished: a peer's attempt still in progress may yet be refunded.
+    `charged`: the calling stage has charged its own attempt to `name`, which is left out. `rebase_pr`:
+    the pull request whose rebase budget `name` was; none count once a checkpoint has renewed that budget."""
+    completed = getattr(counters, "completed", None)
+    if completed:
+        return completed(name, charged=charged, rebase_pr=rebase_pr)
+    return max(0, counters.read(name) - charged)
+
+
+def charge_attempts(counters, limits: dict[str, int | None]) -> bool:
+    """Charge one attempt to each counter; False, with nothing charged, if another worker sharing the
+    counters spent one of the limits since the survey. `None` is no limit. Raises AttemptsUnavailable,
+    with nothing charged, when a count cannot be read."""
+    charge = getattr(counters, "charge", None)
+    if charge:
+        return charge(limits)
+    for name in limits:
+        counters.write(name, counters.read(name) + 1)
+    return True
+
 
 class Counters:
+    """Integer files in the worker's state directory.
+
+    With TAUCETI_SHARED_ATTEMPTS_DIR set, the names matching SHARED_ATTEMPT_RE live in that directory,
+    which every worker naming it reads and charges. There `write` applies the caller's change, the
+    difference from this process's last `read`, under the directory's lock, and lowers a counter by no
+    more than this process has added to it: a refund hands back the caller's own charge and leaves
+    what peers charged meanwhile. A counter there that exists but cannot be read raises
+    AttemptsUnavailable and is never replaced; only a missing one is 0.
+
+    An operator resets a shared counter by deleting its file or changing its number, perhaps while an
+    attempt charged to it is in progress. The first charge after that begins a new generation of the
+    budget, and a charge is refunded to, or completed in, only the generation it was made in.
+
+    The shared files keep these rules. Whoever writes one holds the directory's lock from its first read
+    to its last write.
+    - A counter holds the attempts charged in its current generation and not refunded: in progress, ended,
+      or abandoned by a worker that was stopped. `charge` adds an attempt to all of its counters, within
+      their limits, or to none. Only the process that charged an attempt hands it back.
+    - `done-<counter>` holds the attempts of that generation whose stage ended with the attempt still
+      charged. Only `settle` adds to it, and never an attempt that was not made: a charge that failed, or
+      one that was to be handed back. After a reset it may hold more until the next charge, so no more
+      attempts count as completed than the counter holds.
+    - `rebase-progress-<PR>.json` names the rebase budget the pull request has now. It moves only to a
+      head that turned green later, and no pull request is closed on the attempts of another budget. An
+      attempt is charged to the budget its survey found, even if that is renewed before the charge.
+    A failure or a stopped worker can leave a counter too high or a completed count too low, not the
+    reverse. That can keep a pull request open and without repairs until someone resets the counter; it
+    cannot close one, nor allow more attempts than the budget.
+    """
+
     def __init__(self, cfg: Config):
         self.state = cfg.state
+        shared = os.environ.get("TAUCETI_SHARED_ATTEMPTS_DIR", "").strip()
+        self._shared_root = Path(shared) if shared else None
+        self.shared = self._shared_root
+        if self._shared_root is not None and self.state.parent.name == "sources":
+            # A forge source's state is `sources/<repository digest>` (worker_sources.source_config), and
+            # the digest names the same repository on every host.
+            self.shared = self._shared_root / "sources" / self.state.name
+        elif self._shared_root is not None and TAUCETI.casefold() != DEFAULT_TAUCETI.casefold():
+            # Another GitHub repository (TAUCETI_REPO) numbers its pull requests independently.
+            self.shared = self._shared_root.joinpath("github", *TAUCETI.casefold().split("/"))
+        self._seen: dict[str, int] = {}
+        self._added: dict[str, dict[str, int]] = {}
+        # Shared counters still charged for an attempt this process's current stage did not make.
+        self._unmade: set[str] = set()
+
+    def _store(self, name: str) -> Path:
+        shared = self.shared is not None and SHARED_ATTEMPT_RE.fullmatch(name.removeprefix(COMPLETED_PREFIX))
+        return self.shared if shared else self.state
+
+    @contextlib.contextmanager
+    def _locked(self):
+        self._make_shared()
+        # The lock is on the directory itself: every user who can list it can take it.
+        lock = os.open(self.shared, os.O_RDONLY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(lock)
 
     def read(self, name: str) -> int:
+        value = self._seen[name] = self._read(name)
+        return value
+
+    def _read(self, name: str) -> int:
+        return self._load(name)[0]
+
+    def _load(self, name: str) -> tuple[int, str]:
+        """`name`'s count and, for a shared counter, its budget generation: "" when its file is missing or
+        its number was changed by hand, until the next charge begins a new one."""
+        store = self._store(name)
+        # Taken for 0, an unreadable count would reopen a budget the workers have spent, and the next
+        # charge would replace it. Among a worker's own counters only the rebase budget is this strict.
+        unavailable = None
+        if name.startswith("rebase-pr-"):
+            unavailable, what = RebaseBudgetUnavailable, "rebase counter"
+        elif store is not self.state:
+            unavailable, what = AttemptsUnavailable, f"shared attempt counter {name}"
         try:
-            txt = (self.state / name).read_text().strip()
+            txt = (store / name).read_text().strip()
         except FileNotFoundError:
-            return 0
+            return 0, ""
         except (OSError, UnicodeError):
-            if name.startswith("rebase-pr-"):
-                raise RebaseBudgetUnavailable("rebase counter is unreadable") from None
-            return 0
-        if (not txt.isascii() or not txt.isdigit()) and name.startswith("rebase-pr-"):
-            raise RebaseBudgetUnavailable("rebase counter is malformed")
-        return int(txt) if txt.isdigit() else 0
+            if unavailable:
+                raise unavailable(f"{what} is unreadable") from None
+            return 0, ""
+        if store is not self.state:
+            if not (counter := SHARED_COUNT_RE.fullmatch(txt)):
+                raise unavailable(f"{what} is malformed")
+            count, stamped, generation = counter.groups()
+            return int(count), generation if stamped == count else ""
+        if unavailable and not (txt.isascii() and txt.isdigit()):
+            raise unavailable(f"{what} is malformed")
+        return int(txt) if txt.isdigit() else 0, ""
 
     def write(self, name: str, value: int) -> None:
-        self._atomic_write(name, str(value))
+        self._write(name, value)
+
+    def _write(self, name: str, value: int) -> int:
+        if self._store(name) is self.state:
+            self._atomic_write(name, str(value))
+            return value
+        with self._locked():
+            loaded = self._load(name)
+            stored = self._apply({name: loaded}, value - self._seen.get(name, loaded[0]))[name]
+        self._seen[name] = value
+        return stored
+
+    def _apply(self, loaded: dict[str, tuple[int, str]], change: int) -> dict[str, int]:
+        """Change the counters just `loaded` under the lock, all of them or none: if a file operation
+        fails, or a signal unwinds it, those already replaced are put back. Returns their numbers."""
+        changed = {}
+        for name, (stored, generation) in loaded.items():
+            step = change if change > 0 else -min(-change, stored, self._added.get(name, {}).get(generation, 0))
+            if step > 0:
+                self._drop_stale_completions(name, stored, generation)
+            if step:
+                changed[name] = (stored + step, generation or secrets.token_hex(8), step)
+        replaced: list[str] = []
+        try:
+            self._replace_files({name: self._stamped(*new[:2]) for name, new in changed.items()}, replaced)
+        except BaseException:
+            replaced[:] = [name for name in replaced if not self._put_back(name, *loaded[name])]
+            raise
+        finally:
+            # Only a published change is this process's: `settle` counts what it added as attempts made.
+            for name in replaced:
+                _count, generation, step = changed[name]
+                added = self._added.setdefault(name, {})
+                added[generation] = added.get(generation, 0) + step
+        return {name: changed[name][0] if name in changed else loaded[name][0] for name in loaded}
+
+    @staticmethod
+    def _stamped(count: int, generation: str) -> str:
+        return f"{count} {count}-{generation}" if generation else str(count)
+
+    def _put_back(self, name: str, stored: int, generation: str) -> bool:
+        """Return a counter to what `_load` found in it; False if its changed file could not be replaced."""
+        replaced: list[str] = []
+        with contextlib.suppress(OSError):
+            if stored or generation:
+                self._replace_files({name: self._stamped(stored, generation)}, replaced)
+            else:
+                (self._store(name) / name).unlink(missing_ok=True)
+                replaced.append(name)
+        return bool(replaced)
+
+    def _charged_since(self, charges: dict[str, int], name: str, generation: str) -> int:
+        """This process's net charge to `name` in `generation` since `checkpoint` saved `charges`."""
+        return self._added.get(name, {}).get(generation, 0) - charges.get(generation, 0)
+
+    def _drop_stale_completions(self, name: str, stored: int, generation: str) -> None:
+        """Lower `name`'s completed count to the `stored` attempts charged to it. More than that were
+        completed only before someone reset the counter, by deleting its file or lowering its number,
+        and would count as attempts of the new budget once enough new ones are charged."""
+        done = COMPLETED_PREFIX + name
+        if stored:
+            try:
+                if self._read(done) > stored:
+                    self._atomic_write(done, str(stored))
+                return
+            except AttemptsUnavailable:
+                if generation:
+                    return  # not reset, so not stale: `completed` takes it for 0, and `settle` leaves it alone
+                # It may hold too many, and be readable again once new attempts are charged.
+        (self._store(done) / done).unlink(missing_ok=True)
+
+    def checkpoint(self, names) -> SavedCounters:
+        """Each counter's value and this process's net charges to it, for `restore` and `settle`."""
+        self._unmade.difference_update(names)
+        return {name: (self.read(name), dict(self._added.get(name, {}))) for name in names}
+
+    def refund_failed(self, name: str, error: Exception) -> None:
+        """Let the caller of a refund to `name` that raised `error` go on with the decline or pause it was
+        refunding for. The attempt is not completed: `settle` hands it back or leaves it charged. A
+        worker's own counter that cannot be written still raises."""
+        if isinstance(error, OSError) and not self.shares(name):
+            raise error
+        self._unmade.add(name)
+        log(f"  {self._failure(name, error)}; nothing is refunded to it")
+
+    @staticmethod
+    def _failure(name: str, error: Exception) -> str:
+        if isinstance(error, OSError):
+            return f"shared attempt counter {name} cannot be written ({error.strerror or error})"
+        return str(error)
+
+    def restore(self, saved: SavedCounters) -> None:
+        """Hand back what this process charged since `checkpoint`; a private counter returns to at most
+        its checkpoint value, and a shared one keeps whatever peers charged or refunded meanwhile. One
+        that was reset since the charge has nothing to hand back."""
+        for name, (value, charges) in saved.items():
+            try:
+                if self._store(name) is self.state:
+                    self.write(name, min(value, self.read(name)))
+                    continue
+                with self._locked():
+                    loaded = self._load(name)
+                    change = min(0, -self._charged_since(charges, name, loaded[1]))
+                    self._seen.update(self._apply({name: loaded}, change))
+            except (AttemptsUnavailable, OSError) as error:
+                self.refund_failed(name, error)
+
+    def settle(self, saved: SavedCounters) -> None:
+        """Record what this process still has charged since `checkpoint` as completed attempts. One
+        charged before the counter was reset is no attempt of the budget that is there now. One that was
+        not made, but could not be handed back, is handed back now or stays charged, never completed."""
+        for name, (_value, charges) in saved.items():
+            if self._store(name) is self.state:
+                continue
+            if not any(self._charged_since(charges, name, generation) > 0 for generation in self._added.get(name, {})):
+                continue
+            done = COMPLETED_PREFIX + name
+            unmade = name in self._unmade
+            try:
+                with self._locked():
+                    loaded = self._load(name)
+                    if (attempts := self._charged_since(charges, name, loaded[1])) <= 0:
+                        continue
+                    if unmade:
+                        self._seen.update(self._apply({name: loaded}, -attempts))
+                    else:
+                        self._atomic_write(done, str(self._read(done) + attempts))
+                if unmade:
+                    log(f"  {name}: the attempt that was not made is refunded now")
+            except (AttemptsUnavailable, OSError) as error:
+                # The stage's own result stands.
+                kept = (
+                    "the attempt that was not made stays charged" if unmade else "the finished attempt is not recorded"
+                )
+                log(f"  {self._failure(name, error)}; {kept}")
+
+    def completed(self, name: str, *, charged: bool = False, rebase_pr: int | None = None) -> int:
+        """`completions` of one counter. A count that cannot be read is 0: it closes no pull request
+        and makes no attempt the last."""
+        try:
+            return self.completions((name,), charged=charged, rebase_pr=rebase_pr)[name]
+        except AttemptsUnavailable:
+            return 0
+
+    def completions(self, names, *, charged: bool = False, rebase_pr: int | None = None) -> dict[str, int]:
+        """In the shared directory, the attempts on each counter whose stage has settled; otherwise the
+        counter itself, less the caller's own unfinished attempt when it has `charged` one. A shared
+        counter that was reset leaves its `done-` count behind until the next charge, so no more attempts
+        are completed than the counter holds. With `rebase_pr`, none are unless `names` holds the rebase
+        budget that pull request has now.
+
+        Everything is read under one lock. Read one by one, a `done-` count from before a reset and a
+        charge made after it could add up to a spent budget that never was; so could a rebase budget's
+        key, once a checkpoint has renewed it, and an attempt that ended after that."""
+        shared = any(self._store(name) is not self.state for name in names)
+        try:
+            with self._locked() if shared else contextlib.nullcontext():
+                if rebase_pr is not None and self.rebase_budget_key(rebase_pr) not in names:
+                    return dict.fromkeys(names, 0)
+                return {name: self._completed(name, charged) for name in names}
+        except OSError as error:
+            raise AttemptsUnavailable(f"shared attempt directory is unavailable ({error.strerror})") from None
+
+    def _completed(self, name: str, charged: bool) -> int:
+        count = self._read(name) - charged
+        if self._store(name) is not self.state:
+            count = min(count, self._read(COMPLETED_PREFIX + name))
+        return max(0, count)
+
+    def shares(self, name: str) -> bool:
+        """Whether other workers charge and refund `name` too."""
+        return self._store(name) is not self.state
+
+    def _make_shared(self) -> None:
+        self._shared_root.mkdir(parents=True, exist_ok=True)
+        mode = stat.S_IMODE(self._shared_root.stat().st_mode)
+        directory = self._shared_root
+        for part in self.shared.relative_to(self._shared_root).parts:
+            directory = directory / part
+            try:
+                directory.mkdir()
+            except FileExistsError:
+                continue
+            # Workers of other users write here too: give it the shared directory's mode, not the umask's.
+            directory.chmod(mode)
 
     def _atomic_write(self, name: str, text: str) -> None:
-        self.state.mkdir(parents=True, exist_ok=True)
-        temporary = None
+        self._replace_files({name: text}, [])
+
+    def _replace_files(self, texts: dict[str, str], replaced: list[str]) -> None:
+        """Replace files of one store, adding the name of each to `replaced` once it is. All are written
+        out before the first is replaced, so a full disk stops them together."""
+        if not texts:
+            return
+        store = self._store(next(iter(texts)))
+        if store is self.shared:
+            self._make_shared()
+        else:
+            store.mkdir(parents=True, exist_ok=True)
+        temporary: dict[str, Path] = {}
         try:
-            with tempfile.NamedTemporaryFile(mode="w", dir=self.state, prefix=f".{name}-", delete=False) as target:
-                temporary = Path(target.name)
-                target.write(text)
-                target.flush()
-                os.fsync(target.fileno())
-            os.replace(temporary, self.state / name)
-            directory = os.open(self.state, os.O_RDONLY)
+            for name, text in texts.items():
+                with tempfile.NamedTemporaryFile(mode="w", dir=store, prefix=f".{name}-", delete=False) as target:
+                    temporary[name] = Path(target.name)
+                    target.write(text)
+                    target.flush()
+                    os.fsync(target.fileno())
+                if store is self.shared:
+                    # Peers of another user must read the file; the directory's mode says who they are.
+                    os.chmod(temporary[name], store.stat().st_mode & 0o666)
+            for name, written in temporary.items():
+                os.replace(written, store / name)
+                replaced.append(name)
+            directory = os.open(store, os.O_RDONLY)
             try:
                 os.fsync(directory)
             finally:
                 os.close(directory)
         finally:
-            if temporary is not None:
+            for written in temporary.values():
                 try:
-                    temporary.unlink(missing_ok=True)
+                    written.unlink(missing_ok=True)
                 except OSError:
                     pass
 
     def incr(self, name: str) -> int:
-        v = self.read(name) + 1
-        self.write(name, v)
-        return v
+        return self._write(name, self.read(name) + 1)
+
+    def charge(self, limits: dict[str, int | None]) -> bool:
+        """Count one attempt on every counter in `limits`. In the shared directory the counters are
+        checked against their limits and charged under one lock, and none is charged when one is spent,
+        cannot be read (AttemptsUnavailable) or cannot be written (OSError)."""
+        shared = {name: limit for name, limit in limits.items() if self._store(name) is not self.state}
+        if shared:
+            try:
+                with self._locked():
+                    loaded = {name: self._load(name) for name in shared}
+                    if any(limit is not None and loaded[name][0] >= limit for name, limit in shared.items()):
+                        return False
+                    self._seen.update(self._apply(loaded, 1))
+            except BaseException:
+                # The attempt will not be made. `settle` must not complete it on a counter that is still
+                # charged because it could not be put back.
+                self._unmade.update(shared)
+                raise
+        for name in limits:
+            if name not in shared:
+                self.incr(name)
+        return True
 
     def record_unchanged_review(self, pr: int, head: str, *, at: float | None = None) -> None:
         """Remember that the review engine, in a round started at `at`, found this head's verdict
@@ -160,8 +532,13 @@ class Counters:
         )
 
     def _rebase_progress(self, pr: int) -> dict | None:
+        checkpoint = self._rebase_checkpoint(pr)
+        return None if checkpoint is None else {"head": checkpoint["head"]}
+
+    def _rebase_checkpoint(self, pr: int) -> dict | None:
+        name = f"rebase-progress-{pr}.json"
         try:
-            value = json.loads((self.state / f"rebase-progress-{pr}.json").read_text())
+            value = json.loads((self._store(name) / name).read_text())
         except FileNotFoundError:
             return None
         except (OSError, ValueError) as error:
@@ -174,7 +551,7 @@ class Counters:
         at = checkpoint.get("build_status_at")
         if not checkpoint["head"] or (at is not None and (type(at) is not int or at <= 0)):
             raise RebaseBudgetUnavailable("rebase checkpoint has invalid evidence")
-        return {"head": checkpoint["head"]}
+        return {"head": checkpoint["head"], "build_status_at": at}
 
     def rebase_budget_key(self, pr: int) -> str:
         checkpoint = self._rebase_progress(pr)
@@ -201,17 +578,32 @@ class Counters:
         at = patch.build_status_at
         if at is not None and (type(at) is not int or at <= 0):
             return
-        checkpoint = {"head": patch.head_oid}
-        if self._rebase_progress(patch.number) == checkpoint:
-            return
+        name = f"rebase-progress-{patch.number}.json"
+        shared = self._store(name) is self.shared
         try:
-            self._atomic_write(
-                f"rebase-progress-{patch.number}.json",
-                json.dumps({"schema": "tauceti-rebase-progress/v1", "checkpoint": checkpoint}),
-            )
+            with self._locked() if shared else contextlib.nullcontext():
+                stored = self._rebase_checkpoint(patch.number)
+                if stored is not None and stored["head"] == patch.head_oid:
+                    # The budget key names only the head, so recording its latest build time (a rerun
+                    # can post a later one for the same head) keeps its budget and lets the time reject
+                    # a delayed survey's older head.
+                    if not shared or not self._rebase_checkpoint_is_newer(at, stored):
+                        return
+                elif stored is not None and shared and not self._rebase_checkpoint_is_newer(at, stored):
+                    # Workers survey at different times, so a shared checkpoint moves only forward. A
+                    # worker's own surveys are in order: any new healthy head renews its private budget.
+                    return
+                checkpoint = {"head": patch.head_oid, "build_status_at": at}
+                self._atomic_write(name, json.dumps({"schema": "tauceti-rebase-progress/v1", "checkpoint": checkpoint}))
         except OSError:
             # If the checkpoint cannot be persisted, retain the existing budget.
             return
+
+    @staticmethod
+    def _rebase_checkpoint_is_newer(at: int | None, stored: dict) -> bool:
+        """Whether a head whose build turned green at `at` supersedes the stored checkpoint. The times
+        are the forge's own, so they order surveys made by any worker; an untimed head is unordered."""
+        return at is not None and (stored["build_status_at"] is None or at > stored["build_status_at"])
 
 
 # ============================================================================
@@ -253,6 +645,11 @@ def _review_error_state(counters, p, attempts: int, now: float) -> str:
     if attempts >= MAX_REVIEW_ERRORS:
         return "capped"
     return "backoff" if review_error_retry_at(counters, p.number, attempts) > now else "ready"
+
+
+def _suppress_uncounted(kind, c, error) -> None:
+    """Hold back a candidate whose attempts cannot be counted: its budget may be spent."""
+    kind.suppressed.append(replace(c, reason=f"{c.reason}; {error}", budget=0, budget_unread=True))
 
 
 def _file_review_candidate(sv, counters, p, c) -> None:
@@ -441,6 +838,7 @@ class Candidate:
     ready_at: int | None = None  # when this exact review unit became actionable
     preferred_reviewer: str = ""  # latest scoreboard publisher; gets a short first refusal
     rebase_budget_key: str = ""  # immutable budget chosen by this survey, including its verified progress epoch
+    rebase_handoff: bool = False  # a requested integration repair: its per-PR budget is never renewed
     budget_unread: bool = False  # attempts set to the cap only because the stored count could not be read
     foreign_repair_base: str = ""  # explicit one-PR operator scope; never adds the fork to other stages
     import_repair: bool = False  # keep ordinary CI on every publication from the import-only route
@@ -1372,7 +1770,7 @@ def classify_survey(
                 if pending_handoff
                 else "authenticated request for integration repair"
             )
-        c = Candidate(p.number, p.head_oid, reason)
+        c = Candidate(p.number, p.head_oid, reason, rebase_handoff=bool(handoff))
         if foreign:
             c.foreign_repair_base = integration
             c.reason = "explicitly scoped foreign-fork integration repair"
@@ -1393,7 +1791,14 @@ def classify_survey(
         c.budget = 1 if foreign else MAX_REBASE_ATTEMPTS
         if held := incidents.declined("rebase", p.number, p.head_oid, source):
             c.reason = incidents.HELD
-        elif c.attempts >= c.budget and not (foreign or handoff or c.budget_unread) and sv.owns(p):
+        elif (
+            c.attempts >= c.budget
+            and not (foreign or handoff or c.budget_unread)
+            and sv.owns(p)
+            # Closure waits until every reserved attempt has completed, as for fix: a peer's attempt in
+            # progress may yet be refunded, and one a stopped worker abandoned never completes.
+            and completed_attempts(counters, c.rebase_budget_key) >= c.budget
+        ):
             # Dispatch closes it after re-reading the budget, the claim and the live PR.
             c.final_resolution = True
             c.reason = "rebase attempts spent; close the authored PR"
@@ -1577,16 +1982,22 @@ def classify_survey(
                         p.number,
                         p.head_oid,
                         "author action requested; cached history incomplete, investigate on PR",
-                        attempts=counters.read(f"fix-{p.number}-{p.head_oid[:12]}"),
                         budget=MAX_FIX_ATTEMPTS,
                         partial_history=True,
                     )
-                    c.final_resolution = c.attempts >= c.budget - 1 and sv.owns(p) and not p.automatic_bump
+                    try:
+                        c.attempts = counters.read(f"fix-{p.number}-{p.head_oid[:12]}")
+                    except AttemptsUnavailable as error:
+                        _suppress_uncounted(sv.needs_fix, c, error)
+                        continue
+                    completed = completed_attempts(counters, f"fix-{p.number}-{p.head_oid[:12]}")
+                    c.final_resolution = completed >= c.budget - 1 and sv.owns(p) and not p.automatic_bump
                     if held := incidents.declined("fix", p.number, p.head_oid, source):
                         c.reason, c.final_resolution = incidents.HELD, False
+                    # With every attempt reserved, only closure is left, and only on completed attempts.
                     (
                         sv.needs_fix.suppressed
-                        if held or (c.attempts >= c.budget and not c.final_resolution)
+                        if held or (c.attempts >= c.budget and not (c.final_resolution and completed >= c.budget))
                         else sv.needs_fix.actionable
                     ).append(c)
                 continue
@@ -1595,7 +2006,13 @@ def classify_survey(
                 sv.fix_waiting.append((p.number, "review index not refreshed this survey"))
                 continue
             blocking = rs.ledger_blocking(p.number, p.head_oid)
-            per_head = counters.read(f"fix-{p.number}-{p.head_oid[:12]}")
+            try:
+                per_head = counters.read(f"fix-{p.number}-{p.head_oid[:12]}")
+            except AttemptsUnavailable as error:
+                sv.fix_waiting.append((p.number, str(error)))
+                if blocking:
+                    _suppress_uncounted(sv.needs_fix, Candidate(p.number, p.head_oid, "blocking review at head"), error)
+                continue
             pending_contest = False
             if blocking and str(meta.data.get("head_sha") or "") == p.head_oid:
                 reply = rs.newest_contest_reply(p.number)
@@ -1630,7 +2047,10 @@ def classify_survey(
                     "blocking review at head",
                     attempts=per_head,
                     budget=MAX_FIX_ATTEMPTS,
-                    final_resolution=per_head >= MAX_FIX_ATTEMPTS - 1 and sv.owns(p) and not p.automatic_bump,
+                    final_resolution=completed_attempts(counters, f"fix-{p.number}-{p.head_oid[:12]}")
+                    >= MAX_FIX_ATTEMPTS - 1
+                    and sv.owns(p)
+                    and not p.automatic_bump,
                 )
                 sv.needs_fix.actionable.append(c)
                 continue
@@ -1639,7 +2059,10 @@ def classify_survey(
                 c = Candidate(
                     p.number, p.head_oid, "blocking review at head", attempts=per_head, budget=MAX_FIX_ATTEMPTS
                 )
-                if sv.owns(p) and not p.automatic_bump:
+                # No attempt is left to reserve, so the only action is closure, which waits until every
+                # reserved attempt has completed; one a stopped worker abandoned never does.
+                completed = completed_attempts(counters, f"fix-{p.number}-{p.head_oid[:12]}")
+                if sv.owns(p) and not p.automatic_bump and completed >= MAX_FIX_ATTEMPTS:
                     c.final_resolution = True
                     c.reason = "fix attempts spent; resolve or close the authored PR"
                     sv.needs_fix.actionable.append(c)
@@ -1654,8 +2077,12 @@ def classify_survey(
         if not p.needs_ci_repair or p.head_ref.startswith((BUMP_HEAD_PREFIX, LINT_REPAIR_HEAD_PREFIX)):
             continue
         c = Candidate(p.number, p.head_oid, "build failed at head")
-        per_head = counters.read(f"ci-{p.number}-{p.head_oid[:12]}")
-        per_pr = counters.read(f"ci-pr-{p.number}")
+        try:
+            per_head = counters.read(f"ci-{p.number}-{p.head_oid[:12]}")
+            per_pr = counters.read(f"ci-pr-{p.number}")
+        except AttemptsUnavailable as error:
+            _suppress_uncounted(sv.red_ci, c, error)
+            continue
         c.attempts, c.budget = per_head, MAX_CI_ATTEMPTS
         if held := incidents.declined("fix-ci", p.number, p.head_oid, source):
             c.reason = incidents.HELD
@@ -1700,8 +2127,12 @@ def classify_survey(
             bump_pending=pending,
             automatic_bump=p.automatic_bump,
         )
-        per_head = counters.read(f"bump-{p.number}-{p.head_oid[:12]}")
-        per_pr = counters.read(f"bump-pr-{p.number}")
+        try:
+            per_head = counters.read(f"bump-{p.number}-{p.head_oid[:12]}")
+            per_pr = counters.read(f"bump-pr-{p.number}")
+        except AttemptsUnavailable as error:
+            _suppress_uncounted(sv.bump, c, error)
+            continue
         c.attempts, c.budget = per_head, MAX_BUMP_ATTEMPTS
         # One round per pending head; once CI fails, the ordinary red-build retries apply.
         if (pending and per_head) or (
@@ -1719,8 +2150,12 @@ def classify_survey(
         if not (p.head_ref.startswith(LINT_REPAIR_HEAD_PREFIX) and p.build_failed):
             continue
         c = Candidate(p.number, p.head_oid, "lint-repair, build red")
-        per_head = counters.read(f"lint-repair-{p.number}-{p.head_oid[:12]}")
-        per_pr = counters.read(f"lint-repair-pr-{p.number}")
+        try:
+            per_head = counters.read(f"lint-repair-{p.number}-{p.head_oid[:12]}")
+            per_pr = counters.read(f"lint-repair-pr-{p.number}")
+        except AttemptsUnavailable as error:
+            _suppress_uncounted(sv.lint_repair, c, error)
+            continue
         # Report whichever budget is the binding one, so a lifetime-capped PR does not read as 0/3.
         if per_pr >= MAX_LINT_REPAIR_PR_ATTEMPTS:
             c.attempts, c.budget = per_pr, MAX_LINT_REPAIR_PR_ATTEMPTS

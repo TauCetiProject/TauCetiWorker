@@ -567,7 +567,7 @@ class Round(unittest.TestCase):
             home=self.tmp / "home",
             quota_cache=self.tmp / "quota",
         )
-        self.w = SimpleNamespace(cfg=cfg, gh=github(), claims=self.claims)
+        self.w = SimpleNamespace(cfg=cfg, gh=github(), claims=self.claims, counters=tc.Counters(cfg))
 
     def author(self, area="auto"):
         opts = SimpleNamespace(agent_name="Claude Code", work_model="claude", source=None)
