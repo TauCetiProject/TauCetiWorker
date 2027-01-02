@@ -6133,6 +6133,133 @@ exit 1
         self.assertIn("`kind` `rerun` is not a compile error", "\n".join(stream.prompt_section()))
 
 
+class MissingModuleInTheStream(Fixture):
+    """Batch 1927 (2027-01-01): a parallel check is claimed before staging fails, so its agent never gets
+    staging's import findings, only its own build's. `main` moved the module that members 1 and 3 import."""
+
+    BROKEN = ()
+    MODULE = "".join(f"theorem m{i} : True := trivial\n" for i in range(9))
+    BASE_FILES = {"TauCeti/Old/Basic.lean": MODULE}
+    MEMBER_FILES = {n: {f"TauCeti/Imp{n}.lean": "import TauCeti.Old\n"} for n in (1, 3)}
+    SCRIPT = """\
+✖ [1/4] Running TauCeti.Old
+error: no such file or directory (error code: 2)
+  file: {worktree}/TauCeti/Old.lean
+✖ [2/4] Running TauCeti.Imp1
+error: TauCeti/Imp1.lean: bad import 'TauCeti.Old'
+✖ [3/4] Running TauCeti.Old
+error: no such file or directory (error code: 2)
+  file: {worktree}/TauCeti/Old.lean
+✖ [4/4] Running TauCeti.Imp3
+error: TauCeti/Imp3.lean: bad import 'TauCeti.Old'
+exit 1
+"""
+    script = StreamRepair.script
+    parallel_check_task = StreamRepair.parallel_check_task
+
+    def setUp(self):
+        original = commit
+
+        def moving(repo, message, files):
+            if message == "base":
+                original(repo, "add Old", {"TauCeti/Old.lean": self.MODULE, "TauCeti/Gone.lean": "def gone := 1\n"})
+                sh(repo, "rm", "--quiet", "TauCeti/Old.lean", "TauCeti/Gone.lean")
+                message = "refactor: move Old (#40)"
+            return original(repo, message, files)
+
+        with patch.dict(globals(), commit=moving):
+            super().setUp()
+        self.parallel_check_task()
+        self.script(self.SCRIPT.format(worktree=self.root / "state" / "worktrees" / "task-1"))
+
+    def run_task(self) -> tuple[list[dict], str]:
+        """The error list once the build has ended, and the first agent's prompt."""
+        cfg = self.config(keep_worktree=True)
+        repair_task.claim_and_run(cfg, self.client(cfg))
+        lines = (self.root / "state/worktrees/task-1/.tauceti-repair/errors.jsonl").read_text().splitlines()
+        errors = [e for e in map(json.loads, lines) if e.get("unlocated")]
+        self.assertEqual([e["file"] for e in errors], [f"TauCeti/{n}.lean" for n in ("Old", "Imp1", "Imp3")])
+        return errors, self.agent_calls()[0]["prompt"]
+
+    def test_the_error_list_says_where_the_module_went_and_the_prompt_explains_it(self):
+        with patch.object(repair, "removal_text", side_effect=repair.removal_text) as lookup:
+            errors, prompt = self.run_task()
+        self.assertEqual(
+            [e.get("moved") for e in errors],
+            [
+                f"no commit of this batch modifies this file; the base's commit `{self.content.base[:12]}` (refactor: "
+                "move Old (#40)) moved this file to `TauCeti/Old/Basic.lean`, below this batch",
+                None,
+                None,
+            ],
+        )
+        self.assertEqual(lookup.call_count, 1, "one lookup for a module two files import")
+        self.assertIn("may have `moved`: which commit moved or deleted it, and where to", prompt)
+        self.assertNotIn("missing project import", prompt)
+
+    def missing(self, *names: str) -> tuple[repair_stream.StreamingBuild, list[dict]]:
+        """A build, and the entries its parser gives for these modules' missing sources."""
+        chain = repair.read_chain(self.content.clone, self.content.base, self.content.tip)
+        build = repair_stream.StreamingBuild(
+            self.content.clone, self.root / "listing", {}, chain=chain, repository=PROJECT
+        )
+        build.directory.mkdir()
+        message = queue_diagnostics.MISSING_MESSAGE
+        return build, [{"module": f"TauCeti.{n}", "file": f"TauCeti/{n}.lean", "message": message} for n in names]
+
+    def test_each_missing_module_has_its_own_text_and_one_that_never_existed_has_none(self):
+        build, entries = self.missing("Old", "Gone", "Never")
+        build._record(entries)
+        old, gone, never = build.errors
+        self.assertIn("moved this file to `TauCeti/Old/Basic.lean`", old["moved"])
+        self.assertIn("deleted this file", gone["moved"])
+        self.assertNotIn("moved", never)
+        finding = {
+            "path": "TauCeti/Imp1.lean",
+            "message": "missing project import TauCeti.Never: expected TauCeti/Never.lean in",
+        }
+        line = repair.compiler_error_line(build.worktree, build.chain, finding)
+        self.assertEqual(line, f"- `TauCeti/Imp1.lean` (PR #1's commit `{build.chain[0].sha[:12]}` modifies this file)")
+
+    def test_a_lookup_that_fails_leaves_the_error_as_it_was(self):
+        build, entries = self.missing("Old")
+        with patch.object(repair, "removal_text", side_effect=RuntimeError("git failed")):
+            build._record([dict(entries[0])])
+        self.assertEqual(build.errors, [{**entries[0], "member": None, "commit": None}])
+        self.assertTrue(build.ready.is_set())
+
+    def test_hung_lookups_share_one_limit_hold_no_lock_and_leave_no_git_running(self):
+        tools, pids = self.root / "hung", self.root / "hung-pids"
+        tools.mkdir()
+        fake = tools / "git"
+        fake.write_text(
+            f'#!/bin/sh\ncase "$*" in *--diff-filter=D*) echo $$ >> {pids}; exec sleep 30;; esac\n'
+            f'exec {shutil.which("git")} "$@"\n'
+        )
+        fake.chmod(0o755)
+        with patch.object(repair_stream, "MOVED_SECONDS", 2.0):
+            build, entries = self.missing("Old", "Gone", "Never")
+        with patch.dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}"):
+            started = time.monotonic()
+            reader = threading.Thread(target=build._record, args=(entries,), daemon=True)
+            reader.start()
+            while not pids.exists() and time.monotonic() < started + 10:
+                time.sleep(0.01)
+            free = build._lock.acquire(timeout=0.5)
+            if free:
+                build._lock.release()
+            self.assertTrue(build.ready.wait(20))
+            seconds = time.monotonic() - started
+            reader.join()
+        self.assertTrue(free, "the lookup holds the error list's lock")
+        self.assertLess(seconds, 4, "three hung lookups take one limit, not three")
+        self.assertEqual([e["file"] for e in build.errors], [e["file"] for e in entries])
+        self.assertFalse([e for e in build.errors if "moved" in e])
+        for pid in pids.read_text().split():
+            with self.assertRaises(ProcessLookupError, msg="a hung git is still running"):
+                os.kill(int(pid), 0)
+
+
 class PreRebasedPrepare(Fixture):
     """A ``prepare`` task of the next batch's pre-rebased chain is run like an own-base preparation, on
     the head's tip: warm from the outputs published for that tip, built with the streaming build,
@@ -6515,6 +6642,130 @@ class ErrorParsing(unittest.TestCase):
         remaining = repair_parallel.remaining_findings(empty, [], ["TauCeti/Imp.lean", "TauCeti/B.lean"], unlocated)
         self.assertEqual(remaining["compiler_errors"], [findings["compiler_errors"][1]])
         self.assertEqual([f["module"] for f in remaining["other"]], ["TauCeti/B.lean"])
+
+    def test_a_preflight_finding_says_where_the_imported_module_went(self):
+        """Staging's import-header preflight names the importer. The prompt also says which commit moved or
+        deleted the module it imports, and gives the similarity when Git's rename is not exact."""
+        repo = scratch(self, "preflight-")
+        sh(repo, "init", "--quiet", "-b", "main")
+        sh(repo, "config", "user.name", "Fixture")
+        sh(repo, "config", "user.email", "fixture@example.invalid")
+        names = ("Exact", "Edited", "Gone")
+        lean = {n: "".join(f"theorem {n.lower()}{i} : True := trivial\n" for i in range(9)) for n in names}
+        commit(repo, "add", {f"TauCeti/{n}.lean": text for n, text in lean.items()})
+        sh(repo, "rm", "--quiet", "TauCeti/Exact.lean")
+        base = commit(repo, "refactor: move Exact (#40)", {"TauCeti/Exact/Basic.lean": lean["Exact"]})
+
+        def member(number: int, files: dict[str, str]) -> None:
+            commit(repo, f"pr {number} (#{number})\n\nSource-PR: {PROJECT}#{number}\nAccepted-Head: {'a' * 40}", files)
+
+        sh(repo, "rm", "--quiet", "TauCeti/Edited.lean")
+        member(1, {"TauCeti/Edited/Basic.lean": lean["Edited"] + "theorem more : 1 = 1 := rfl\n"})
+        sh(repo, "rm", "--quiet", "TauCeti/Gone.lean")
+        member(2, {})
+        member(3, {"TauCeti/Imp.lean": "".join(f"import TauCeti.{n}\n" for n in names)})
+        chain = repair.read_chain(repo, base, sh(repo, "rev-parse", "HEAD"))
+        status = sh(repo, "diff-tree", "-r", "-M", "--name-status", "--no-commit-id", chain[0].sha)
+        similar = int(status.split("\t")[0].removeprefix("R"))
+        self.assertTrue(50 <= similar < 100, status)
+        log = [
+            f"TauCeti/Imp.lean: missing project import TauCeti.{n}: expected TauCeti/{n}.lean in the exact "
+            "candidate source tree (add the source or fix the import)"
+            for n in names
+        ]
+        findings = repair.findings_from_diagnostics(queue_diagnostics.parse_log(log))
+        importer = f"- `TauCeti/Imp.lean` (PR #3's commit `{chain[2].sha[:12]}` modifies this file); missing "
+        self.assertEqual(
+            [repair.compiler_error_line(repo, chain, e) for e in findings["compiler_errors"]],
+            [
+                f"{importer}`TauCeti/Exact.lean` (no commit of this batch modifies this file; the base's commit "
+                f"`{base[:12]}` (refactor: move Exact (#40)) moved this file to `TauCeti/Exact/Basic.lean`, below "
+                "this batch)",
+                f"{importer}`TauCeti/Edited.lean` (PR #1's commit `{chain[0].sha[:12]}` removed this file, which Git "
+                f"records as renamed to `TauCeti/Edited/Basic.lean` ({similar}% similar, not an exact match))",
+                f"{importer}`TauCeti/Gone.lean` (PR #2's commit `{chain[1].sha[:12]}` deleted this file)",
+            ],
+        )
+        quoted = {
+            "path": "TauCeti/Imp.lean",
+            "message": "missing project import TauCeti.Gone.«B-C»: expected TauCeti/Gone/B-C.lean in",
+        }
+        self.assertNotIn("missing", repair.compiler_error_line(repo, chain, quoted), "not TauCeti/Gone.lean")
+
+    def test_a_removal_is_followed_until_a_path_the_batch_has(self):
+        """The new path may be gone as well: moved again by the base or by a member, or deleted. Every git
+        call has the caller's deadline."""
+        repo = scratch(self, "moves-")
+        sh(repo, "init", "--quiet", "-b", "main")
+        sh(repo, "config", "user.name", "Fixture")
+        sh(repo, "config", "user.email", "fixture@example.invalid")
+        names = ("Twice", "Poincaré", "Lost", "Back", "Far")
+        lean = {n: "".join(f"theorem {n.lower()}{i} : True := trivial\n" for i in range(9)) for n in names}
+        commit(repo, "add", {f"TauCeti/{n}.lean": text for n, text in lean.items()})
+
+        def move(message: str, old: str, new: str | None, files: dict[str, str] | None = None) -> str:
+            text = (repo / f"TauCeti/{old}.lean").read_text()
+            sh(repo, "rm", "--quiet", f"TauCeti/{old}.lean")
+            return commit(repo, message, {**({f"TauCeti/{new}.lean": text} if new else {}), **(files or {})})
+
+        def member(number: int) -> str:
+            return f"pr {number} (#{number})\n\nSource-PR: {PROJECT}#{number}\nAccepted-Head: {'a' * 40}"
+
+        shas = {n: move(f"move {n}", n, f"{n}/A") for n in names}
+        for old, new in ("AB", "BC", "CD"):
+            move(f"move to {new}", f"Far/{old}", f"Far/{new}")
+        base = move("move Twice again", "Twice/A", "Twice/B")
+        move(member(1), "Poincaré/A", "Poincaré/B", {"TauCeti/Back.lean": lean["Back"]})
+        move(member(2), "Lost/A", None)
+        chain = repair.read_chain(repo, base, sh(repo, "rev-parse", "HEAD"))
+        none = "no commit of this batch modifies this file; "
+
+        def first(name: str) -> str:
+            at = f"the base's commit `{shas[name][:12]}` (move {name})"
+            new = f"`TauCeti/{name}/A.lean`"
+            return f"{at} moved this file to {new}, below this batch; {new} is missing too "
+
+        deadline = time.monotonic() + 600
+        with patch.object(repair, "git", side_effect=repair.git) as calls:
+            texts = [repair.removal_text(repo, chain, f"TauCeti/{n}.lean", deadline) for n in names]
+            self.assertTrue(texts.pop().endswith("; `TauCeti/Far/C.lean` is missing too))"), "three moves, then stop")
+            one = repair.removal_text(repo, chain, "TauCeti/Twice.lean", deadline, moves=1)
+        self.assertEqual(
+            texts,
+            [
+                f"{none}{first('Twice')}({none}the base's commit `{base[:12]}` (move Twice again) moved this file to "
+                "`TauCeti/Twice/B.lean`, below this batch)",
+                f"{none}{first('Poincaré')}(PR #1's commit `{chain[0].sha[:12]}` moved this file to `TauCeti/Poincaré/B.lean`)",
+                f"{none}{first('Lost')}(PR #2's commit `{chain[1].sha[:12]}` deleted this file)",
+                None,
+            ],
+        )
+        self.assertEqual(one, f"{none}{first('Twice')}".rstrip())
+        # `-c` is diff-tree's, before the subcommand.
+        self.assertEqual({c.args[1] for c in calls.call_args_list}, {"ls-tree", "rev-list", "-c", "log"})
+        self.assertEqual({c.kwargs.get("deadline") for c in calls.call_args_list}, {deadline})
+
+    def test_a_lookup_git_cannot_answer_leaves_the_hint_out(self):
+        """The moving commit also has a file name that is not UTF-8, or the path leaves the repository."""
+        repo = scratch(self, "unreadable-")
+        sh(repo, "init", "--quiet", "-b", "main")
+        sh(repo, "config", "user.name", "Fixture")
+        sh(repo, "config", "user.email", "fixture@example.invalid")
+        commit(repo, "add", {"TauCeti/Old.lean": "theorem old : True := trivial\n"})
+        blob = sh(repo, "rev-parse", "HEAD:TauCeti/Old.lean")
+        sh(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob}," + os.fsdecode(b"caf\xe9"))
+        sh(repo, "rm", "--quiet", "TauCeti/Old.lean")
+        base = commit(repo, "move Old", {"TauCeti/New.lean": "theorem old : True := trivial\n"})
+        tip = commit(repo, f"pr 1 (#1)\n\nSource-PR: {PROJECT}#1\nAccepted-Head: {'a' * 40}", {})
+        chain = repair.read_chain(repo, base, tip)
+        none = "(no commit of this batch modifies this file)"
+        for path, error in (("TauCeti/Old.lean", UnicodeDecodeError), ("TauCeti/../../Old.lean", RuntimeError)):
+            with self.subTest(path), self.assertRaises(error):
+                repair.removal_text(repo, chain, path)
+            finding = {"path": "TauCeti/Imp.lean", "message": f"missing project import TauCeti.X: expected {path} in"}
+            self.assertEqual(repair.compiler_error_line(repo, chain, finding), f"- `TauCeti/Imp.lean` {none}")
+        finding = {"path": "TauCeti/Old.lean", "message": "no such file", "reason": "missing_source"}
+        self.assertEqual(repair.compiler_error_line(repo, chain, finding), f"- `TauCeti/Old.lean` {none}")
 
 
 class Records(unittest.TestCase):

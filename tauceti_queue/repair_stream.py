@@ -5,7 +5,8 @@ before touching anything. Here the worker runs that build itself, in the backgro
 worktree: the log goes to ``.tauceti-repair/build.log``, the worker tails it and appends each compiler
 error to ``.tauceti-repair/errors.jsonl`` as it appears (module, file, line, column, the message with
 its continuation lines, and the member whose squash commit last touched the file; Lake's unlocated
-"bad import" and missing-source errors at line 1, column 0), and
+"bad import" and missing-source errors at line 1, column 0, the latter with ``moved`` when git
+finds which commit moved or deleted the file), and
 ``.tauceti-repair/build.lock`` exists while the build runs. The agent is launched at the first error,
 or when the build ends, whichever comes first, with a "Build in progress" prompt section naming the
 files and the rule that exactly one ``lake build`` runs at a time: no build of its own while the lock
@@ -41,7 +42,7 @@ import time
 from collections.abc import Iterable
 from pathlib import Path
 
-from tauceti_queue import repair_sandbox, repair_tools
+from tauceti_queue import repair, repair_sandbox, repair_tools
 from tauceti_queue.diagnostics import (
     ANSI,
     BAD_IMPORT,
@@ -62,6 +63,7 @@ ERRORS_FILE = "errors.jsonl"
 LOCK_FILE = repair_tools.LOCK_DIR
 POLL_SECONDS = 0.25
 MAX_MESSAGE = 4000
+MOVED_SECONDS = 20.0  # the longest one build's error list waits, in total, for where missing modules went
 # Lines that end an error's continuation: a job line, another located message, a Lake summary.
 JOB_LINE = re.compile(r"^(?:[✔✖⚠ℹ✓×!]\s*)?\[\d+/\d+\] ")
 LOCATED = re.compile(r"^(?:(?:error|warning|info|trace): )?\S+\.lean:\d+:\d+:")
@@ -275,6 +277,7 @@ class StreamingBuild:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._owners: dict[str, dict] = {}
+        self._moved_seconds = MOVED_SECONDS  # what is left for `_moved`
 
     # -- lifecycle --------------------------------------------------------------------------------
 
@@ -386,7 +389,8 @@ class StreamingBuild:
             status
             + f" Its log is `{directory}/{BUILD_LOG}` and its error list is `{directory}/{ERRORS_FILE}`, one JSON "
             "object per line with `module`, `file`, `line`, `column`, `message` (continuation lines included), "
-            "`member` (the PR whose squash commit last touched the file) and `commit`; both grow while the build "
+            "`member` (the PR whose squash commit last touched the file) and `commit`. The entry of a source file "
+            "that is missing may have `moved`: which commit moved or deleted it, and where to. Both grow while the build "
             "runs, so read the error list again before deciding what is left. When the build ends, the worker "
             f"appends a `build finished, exit N, M errors total` line to the error list and removes `{directory}/{LOCK_FILE}`; "
             + (
@@ -491,6 +495,9 @@ class StreamingBuild:
     def _record(self, errors: list[dict]) -> None:
         if not errors:
             return
+        for error in errors:  # before the lock: git may be slow
+            if error["message"] == MISSING_MESSAGE and (moved := self._moved(error["file"])):
+                error["moved"] = moved
         with self._lock:
             with self.errors_path.open("a") as handle:
                 for error in errors:
@@ -534,6 +541,18 @@ class StreamingBuild:
             self.findings += found
         if found:
             self.ready.set()  # something to fix: launch the agent now if no compiler error has yet
+
+    def _moved(self, path: str) -> str | None:
+        """Which commit moved or deleted the missing source ``path``, and where to, as the prompt says it
+        (``repair.removal_text``). None when no commit did, or when the lookup fails or the build's
+        ``MOVED_SECONDS`` run out: the error is then listed without it."""
+        started = time.monotonic()
+        try:
+            return repair.removal_text(self.worktree, self.chain, path, started + self._moved_seconds)
+        except Exception:
+            return None
+        finally:
+            self._moved_seconds -= time.monotonic() - started
 
     def _owner(self, path: str) -> dict:
         """The member whose squash commit last touched ``path``: ``member`` (``owner/repo#N``) and ``commit``."""
