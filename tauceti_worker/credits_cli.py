@@ -162,10 +162,36 @@ def command(args) -> int:
         raise Die(f"credits: {error}") from None
 
 
+def _listed(path: Path, ledger: dict) -> list[cr.PairState]:
+    """The credit pairs that count for the current text of each item of the list at `path`, or one of state
+    `none` for an item with records for other texts alone. The fingerprint changes that carry an earlier
+    text to the current one are those of the roadmap checkout whose `goals/` directory holds the list."""
+    from . import audit_queue as aq
+    from .config import Die
+    from .targets import load_targets
+
+    listed = load_targets(path)
+    roadmap = path.resolve().parent.parent
+    try:
+        changes, _ = aq.read_classifications(roadmap)
+        inputs = aq.Inputs(now=time.time(), classifications=changes, ledger=ledger)
+        index, rows = aq.Index(inputs), []
+        for section in aq.sections([listed], roadmap)[0]:
+            pair = cr.Pair.of(section.item)
+            if pair is None or (section.area, section.key) not in index.chains:
+                continue
+            none = cr.PairState(pair, "none", problem="records exist only for other fingerprints")
+            rows += aq.credit_states(section, inputs, index).values() or [none]
+    except aq.AuditQueueError as error:
+        raise Die(f"credits: {error}") from None
+    return rows
+
+
 def _read(args, store: cr.Store) -> int:
     from .config import Die
 
-    pairs = cr.states(store.read())
+    ledger = store.read()
+    pairs = cr.states(ledger)
     if args.credits_action == "show":
         area, _, slug = args.key.partition("/")
         chosen = [s for p, s in sorted(pairs.items()) if (p.area, p.slug) == (area, slug)]
@@ -178,19 +204,7 @@ def _read(args, store: cr.Store) -> int:
         return 0
     rows = [s for _, s in sorted(pairs.items())]
     if args.targets is not None:
-        from .targets import load_targets
-
-        listed = load_targets(args.targets)
-        keyed = {(p.area, p.slug) for p in pairs}
-        rows = []
-        for item in listed.items():
-            pair = cr.Pair.of(item)
-            if pair is None:
-                continue
-            if pair in pairs:
-                rows.append(pairs[pair])
-            elif (item.area, item.slug) in keyed:
-                rows.append(cr.PairState(pair, "none", problem="records exist only for other fingerprints"))
+        rows = _listed(args.targets, ledger)
     if args.json:
         print(json.dumps([_summary(s) for s in rows], indent=2))
     elif not rows:

@@ -122,6 +122,9 @@ first `## ` heading is shown to the agent with the items of its area.
   and `archived: <path>` on a `[x]` item that its roadmap is archived. All are
   passed to the agent like any other clause; see
   [sections with fingerprints](#sections-with-fingerprints) for what they change.
+- `ctx: <digest>` is the digest of the text the section inherits from its roadmap and
+  layer, which fingerprint rule 2 leaves out of `fp:`. It is not shown to the agent, and a
+  change of it changes no item's status; the [audit queue](audit-queue.md) reads it.
 - Malformed item lines, empty/invalid or duplicate slugs, undefined `needs:`
   references and dependency cycles reject the list before any model starts.
   Prerequisites may appear later in the file or in another area.
@@ -170,8 +173,8 @@ whose items carry fingerprints works [as below](#sections-with-fingerprints)):
 
 When the item has an `fp:` clause, the marker the worker asks for also records
 it, the file's rule and the commit of the roadmap checkout the agent is given:
-`{"focus":"<Area>","id":"<slug>","fp":"<hex>","fp_rule":1,"roadmap_sha":"<sha>"}`.
-Markers are read with or without these fields. A list whose items carry
+`{"focus":"<Area>","id":"<slug>","fp":"<hex>","fp_rule":2,"ctx":"<digest>","roadmap_sha":"<sha>"}`,
+`ctx` when the item has one. Markers are read with or without these fields. A list whose items carry
 fingerprints takes their statuses from
 [the records about each section](#sections-with-fingerprints); the rest of this
 section is about lists without them, which never read those records.
@@ -255,10 +258,10 @@ An item whose section is done unlocks what needs it; nothing else does.
   an assessment confirms it or it is known to have been reviewed against the section.
 - **A reopened item** is assigned although a pull request landed for it, and the
   prompt says so and points to the assessment.
-- **An item this worker's account already credited** under the same fingerprint is
-  not handed to it again while that credit waits for confirmation (`credit: this
-  worker's account already reported it complete, awaiting confirmation`), unless an
-  assessment has since judged the section.
+- **An item this worker's account already credited**, under the same fingerprint or one
+  that `editorial` changes or a conversion carry to it, is not handed to it again while
+  that credit waits for confirmation (`credit: this worker's account already reported it
+  complete, awaiting confirmation`), unless an assessment has since judged the section.
 - **Assessments are placed on the library's history.** When a listed section has an
   assessment that confirms, rejects or finds it incomplete, the round fetches the
   content base once and reads its first-parent history, for the order of the
@@ -269,6 +272,10 @@ An item whose section is done unlocks what needs it; nothing else does.
   which reviewer compared a landing with its section. A whole-roadmap `[[roadmap]]`
   classification does not name its sections, so evidence from before such a change
   counts as for an earlier text the records do not classify; the log says how many there are.
+- **Records of an earlier fingerprint rule** count through a `[[conversion]]` entry of
+  `goals/fingerprint-changes/`, which gives the two fingerprints of one text. The log names each
+  record that nothing converts as `KEY FP ROADMAP_COMMIT`, the input of TauCetiRoadmap's
+  `convert_fingerprints.py`; until it is converted or audited it is evidence for an earlier text.
 
 Records that cannot be read never stand for none. A credit store, a pull request
 listing, a queue proof, the content history, or an `ASSESSMENTS.md` or

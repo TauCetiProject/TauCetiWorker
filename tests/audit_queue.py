@@ -9,8 +9,10 @@ import argparse
 import contextlib
 import gzip
 import io
+import itertools
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,7 +28,7 @@ from tauceti_worker import audits_cli  # noqa: E402
 from tauceti_worker import credits as cr  # noqa: E402
 from tauceti_worker.config import Die, audits_per_day  # noqa: E402
 from tauceti_worker.constants import TAUCETI  # noqa: E402
-from tauceti_worker.targets import parse_targets  # noqa: E402
+from tauceti_worker.targets import parse_targets, target_markers  # noqa: E402
 
 try:
     from tauceti_tools import section_state  # noqa: F401
@@ -35,7 +37,7 @@ except ImportError:
     section_state = None
 NEEDS_STATE = unittest.skipIf(section_state is None, "tauceti_tools.section_state is not importable")
 
-FP, OLD = "aaaaaaaaaaaa", "bbbbbbbbbbbb"
+FP, OLD, OTHER = "aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"
 R1, R2, R3, R4 = ("1" * 40, "2" * 40, "3" * 40, "4" * 40)
 POSITIONS = {R1: 1, R2: 2, R3: 3, R4: 4}
 GOAL = f"""<!-- tauceti-targets:v1 -->
@@ -50,12 +52,12 @@ GOAL = f"""<!-- tauceti-targets:v1 -->
 """
 
 
-def body(key, fp=FP, rule=1, partial=False):
+def body(key, fp=FP, rule=1, partial=False, **more):
     data = {"focus": "Alg", "id": key}
     if partial:
         data["partial"] = True
     if fp is not None:
-        data.update(fp=fp, fp_rule=rule)
+        data.update(fp=fp, fp_rule=rule, **more)
     return f"Work.\n\n<!--tauceti-target:v1 {json.dumps(data, separators=(',', ':'))}-->\n"
 
 
@@ -336,6 +338,253 @@ class Queue(Fixture):
             ],
         )
         self.assertEqual(bulk, ["goals/fingerprint-changes/Alg-1.toml#roadmap1"])
+
+
+CONVERSION = (
+    f'[[conversion]]\nkey = "Alg.1.1"\nfrom_rule = 1\nfrom_fp = "{OLD}"\nto_rule = 2\nto_fp = "{FP}"\n'
+    f'context = "o1/l1"\nroadmap_commit = "{R1}"\n'
+)
+
+
+@NEEDS_STATE
+class Rules(Fixture):
+    """A list under fingerprint rule 2, with a context digest, and records of both rules."""
+
+    GOAL = GOAL.replace("fingerprint-rule: 1", "fingerprint-rule: 2").replace("(fp: ", "(ctx: o2/l1; fp: ")
+
+    def convert(self, text=CONVERSION):
+        directory = self.roadmap / "goals" / "fingerprint-changes"
+        directory.mkdir(exist_ok=True)
+        (directory / "rule-2.toml").write_text(text)
+
+    def converter(self, lines, whole):
+        """What TauCetiRoadmap's `convert_fingerprints.py --write` does with `lines` where the text of
+        Alg.1.1 at R1 has the rule 1 fingerprint `whole`: it checks every digit given against the text's
+        and writes 12 of them. Returns the lines it refuses."""
+        refused, entries = [], []
+        for line in lines:
+            m = re.fullmatch(r"(\S+)\s+([0-9a-f]{12,64})\s+([0-9a-f]{40})", line)
+            if m and m[1] == "Alg.1.1" and whole.startswith(m[2]) and m[3] == R1:
+                entries.append(CONVERSION.replace(OLD, m[2][:12]).replace("o1/l1", "o2/l1"))
+            else:
+                refused.append(line)
+        self.convert("\n".join(entries))
+        return refused
+
+    def inputs(self, landings=(), records=(), ledger=None):
+        self.write_assessments(records)
+        rows, _ = aq.read_classifications(self.roadmap)
+        return aq.Inputs(
+            now=5000,
+            assessments=aq.read_assessments(self.roadmap),
+            classifications=rows,
+            landings=list(landings),
+            ledger=ledger or {},
+            revisions=dict(POSITIONS),
+            base="main",
+        )
+
+    def due(self, landings=(), records=(), ledger=None):
+        data, unread = self.inputs(landings, records, ledger), []
+        chosen, _ = aq.sections([parse_targets(self.GOAL)], self.roadmap)
+        return [(e["key"], e["reason"]) for e in aq.entries(chosen, data, unread)], unread
+
+    def test_the_context_clause_is_no_part_of_the_item_shown_or_remembered(self):
+        item = parse_targets(self.GOAL).find("Alg.1.1")
+        self.assertEqual((item.context, item.fp, item.fp_rule), ("o2/l1", FP, 2))
+        self.assertEqual(item.meta, (f"fp: {FP}",))
+        self.assertIn('"ctx":"o2/l1"', target_markers(item, R1)[0])
+        self.assertNotIn('"ctx"', target_markers(parse_targets(GOAL).find("Alg.1.1"), R1)[0])
+
+    def test_a_record_of_rule_1_is_named_until_it_is_converted(self):
+        landed = [pull(7, "Alg.1.1", fp=OLD)]
+        self.assertEqual(self.due(landed), ([("Alg.1.1", "unconverted-record")], [f"Alg.1.1 {OLD} -"]))
+        self.convert()
+        self.assertEqual(self.due(landed), ([("Alg.1.1", "unreviewed-marker")], []))
+        confirmed = assessment("a1", "Alg.1.1", "confirms", [("marker", "7")], fp=FP, fp_rule=2, context="o2/l1")
+        self.assertEqual(self.due(landed, [confirmed]), ([], []))
+
+    def test_only_unconverted_records_are_named_and_whatever_reason_comes_first(self):
+        self.convert()
+        converted = [pull(7, "Alg.1.1", fp=OLD)]
+        read = assessment("a1", "Alg.1.1", "confirms", [("marker", "7")], fp=OLD)
+        self.assertEqual(self.due(converted, [read])[1], [])
+        landed = [*converted, pull(42, "Alg.1.1", fp=OTHER, roadmap_sha=R1)]
+        named = [f"Alg.1.1 {OTHER} {R1}"]
+        self.assertEqual(self.due(landed, [read]), ([("Alg.1.1", "unconverted-record")], named))
+        unreviewed = [*landed, pull(50, "Alg.1.1", rule=2)]
+        self.assertEqual(self.due(unreviewed, [read]), ([("Alg.1.1", "unreviewed-marker")], named))
+        disputed = assessment("a2", "Alg.1.1", "rejects", [("marker", "7")], fp_rule=2)
+        self.assertEqual(self.due(landed, [read, disputed]), ([("Alg.1.1", "conflicting-assessments")], named))
+
+    def test_a_record_is_not_named_once_assessments_of_the_current_text_answer_it(self):
+        third, fourth = "d" * 12, "e" * 12
+        landed = [pull(42, "Alg.1.1", fp=OTHER), pull(43, "Alg.1.1", fp=third)]
+        both = assessment("a1", "Alg.1.1", "confirms", [("marker", "42"), ("marker", "43")], fp=fourth)
+        lines = [f"Alg.1.1 {OTHER} -", f"Alg.1.1 {third} -", f"Alg.1.1 {fourth} {R1}"]
+        self.assertEqual(self.due(landed, [both])[1], lines)
+        rejects = assessment("a2", "Alg.1.1", "rejects", [("marker", "42")], revision=R4, fp_rule=2)
+        self.assertEqual(self.due(landed, [both, rejects])[1], lines[1:])
+        # Two verdicts answer the old one together.
+        confirms = assessment("a3", "Alg.1.1", "confirms", [("marker", "43")], revision=R4, fp_rule=2)
+        self.assertEqual(self.due(landed, [both, rejects, confirms]), ([], []))
+
+    def test_a_conversion_checks_every_digit_a_record_gives(self):
+        whole = OLD + "1" * 52
+        evidence = {"declarations": [{"name": "Lib.thm", "in": "TauCeti"}], "coverage": "Lib.thm is the section."}
+
+        def credit(fp):
+            pair = cr.Pair.checked("Alg", "Alg.1.1", 1, fp)
+            data = cr.credit_record(
+                pair, repository="org/lib", revision=R2, evidence=evidence, author="writer", roadmap_sha=R1, now=1000
+            )
+            confirmed = cr.confirmation_record("a" * 40, "reader", now=1100)
+            return {"ledger": {pair: cr.Chain("b" * 40, (cr.Record("a" * 40, data), cr.Record("b" * 40, confirmed)))}}
+
+        def marker(fp):
+            return {"landings": [{**pull(7, "Alg.1.1", fp=fp, roadmap_sha=R1), "reviewer": "reader"}]}
+
+        def judged(fp):
+            confirms = assessment("a1", "Alg.1.1", "confirms", [("marker", "7")], fp=fp)
+            return {"landings": [pull(7, "Alg.1.1", rule=2, ctx="o2/l1")], "records": [confirms]}
+
+        def status(given):
+            section = next(s for s in aq.sections([parse_targets(self.GOAL)], self.roadmap)[0] if s.key == "Alg.1.1")
+            return aq.state_of(section, self.inputs(**given))[0].status
+
+        for record in (credit, marker, judged):
+            for fp in (OLD + "0" * 52, whole[:-1] + "0", OLD, whole[:13], whole):
+                with self.subTest(record=record.__name__, fp=fp):
+                    self.convert("")
+                    given, line = record(fp), f"Alg.1.1 {fp} {R1}"
+                    before = status(given)
+                    self.assertNotEqual(before, "done")
+                    self.assertEqual(self.due(**given)[1], [line])
+                    right = whole.startswith(fp)
+                    self.assertEqual(self.converter([line], whole), [] if right else [line])
+                    self.assertEqual(status(given), "done" if right else before)
+                    self.assertEqual(self.due(**given)[1], [] if right else [line])
+
+    def test_records_alike_in_the_shown_digits_alone_are_each_named(self):
+        fps = [OLD, OLD + "0" * 52, OLD + "1" * 52]
+        landed = [pull(n, "Alg.1.1", fp=fp, roadmap_sha=R1) for n, fp in enumerate((*fps, OLD), 7)]
+        self.assertEqual(self.due(landed)[1], [f"Alg.1.1 {fp} {R1}" for fp in fps])
+
+    def test_an_assessment_without_12_to_64_digits_of_a_fingerprint_is_refused(self):
+        for fp in ("b" * 11, OLD + "0" * 53, OLD + "x", f"{OLD} {R1}\n"):
+            with self.subTest(fp=fp), self.assertRaisesRegex(aq.AuditQueueError, "fingerprint"):
+                self.due(records=[assessment("a1", "Alg.1.1", "confirms", [("marker", "7")], fp=fp)])
+
+    def test_credits_and_unreadable_chains_of_rule_1_are_named(self):
+        pair = cr.Pair("Alg", "Alg.1.1", 1, OTHER + "0" * 52)
+        evidence = {"declarations": [{"name": "Lib.thm", "in": "TauCeti"}], "coverage": "Lib.thm is the section."}
+        data = cr.credit_record(
+            pair, repository="org/lib", revision=R2, evidence=evidence, author="writer", roadmap_sha=R1, now=1000
+        )
+        credit, broken = cr.Record("a" * 40, data), cr.Record("b" * 40, {"unreadable": "not JSON"})
+        landed, named = [pull(50, "Alg.1.1", rule=2)], [f"Alg.1.1 {pair.fp} {R1}"]
+        for records in ((credit,), (credit, broken)):
+            ledger = {pair: cr.Chain(records[-1].oid, records)}
+            self.assertEqual(self.due(ledger=ledger), ([("Alg.1.1", "unconverted-record")], named))
+            self.assertEqual(self.due(landed, ledger=ledger), ([("Alg.1.1", "unreviewed-marker")], named))
+        judged = assessment("a1", "Alg.1.1", "confirms", [("credit", credit.oid)], fp_rule=2, context="o2/l1")
+        self.assertEqual(self.due((), [judged], {pair: cr.Chain(credit.oid, (credit,))}), ([], []))
+
+    def chain(self, rule, fp, *credits, broken=False):
+        """A credit chain of Alg.1.1: (created, expires, its confirmation or withdrawal and when) each."""
+        evidence = {"declarations": [{"name": "Lib.thm", "in": "TauCeti"}], "coverage": "Lib.thm is the section."}
+        pair, records = cr.Pair("Alg", "Alg.1.1", rule, fp), []
+        for created, expires, *decided in credits:
+            data = cr.credit_record(
+                pair,
+                repository="org/lib",
+                revision=R2,
+                evidence=evidence,
+                author="writer",
+                now=created,
+                lifetime=expires - created,
+            )
+            records.append(cr.Record(f"{rule}{len(records)}".ljust(40, "a"), data))
+            for kind, at in decided:
+                of = records[-1].oid
+                data = (
+                    cr.confirmation_record(of, "reader", now=at)
+                    if kind == "confirmed"
+                    else cr.withdrawal_record(of, "reader", "weaker", now=at)
+                )
+                records.append(cr.Record(f"{rule}{len(records)}".ljust(40, "a"), data))
+        if broken:
+            records.append(cr.Record(f"{rule}f".ljust(40, "a"), {"unreadable": "not JSON"}))
+        return {pair: cr.Chain(records[-1].oid, tuple(records))}
+
+    def test_the_credits_of_one_text_hold_its_section_as_the_state_function_says(self):
+        self.convert()
+        section = next(s for s in aq.sections([parse_targets(self.GOAL)], self.roadmap)[0] if s.key == "Alg.1.1")
+        histories = (
+            [(1000, 9000)],
+            [(1000, 4000)],
+            [(1000, 9000, ("withdrawn", 2000))],
+            [(1000, 4000, ("withdrawn", 2000))],
+            [(1000, 4000, ("withdrawn", 4500))],
+            [(1000, 9000, ("confirmed", 2000))],
+            [(1000, 4000), (4500, 9000)],
+            [(1000, 4000, ("withdrawn", 2000)), (4500, 9000, ("withdrawn", 4600))],
+        )
+        seen = set()
+        for earlier, now in itertools.product(histories, histories):
+            with self.subTest(earlier=earlier, now=now):
+                inputs = self.inputs(ledger=self.chain(1, OLD, *earlier) | self.chain(2, FP, *now))
+                found = {state.state for state in aq.credit_states(section, inputs).values()}
+                want = "done" if "confirmed" in found else "provisional" if "live" in found else "open"
+                self.assertEqual(aq.state_of(section, inputs)[0].status, want)
+                seen.add(want)
+        self.assertEqual(seen, {"done", "provisional", "open"})
+        self.convert("")
+        self.assertEqual([p.fp_rule for p in aq.credit_states(section, self.inputs(ledger=inputs.ledger))], [2])
+
+    def test_a_converted_credit_is_evidence_where_an_unreadable_chain_holds_its_section(self):
+        ledger = self.chain(1, OLD, (1000, 9000)) | self.chain(2, FP, (1000, 9000), broken=True)
+        chosen, _ = aq.sections([parse_targets(self.GOAL)], self.roadmap)
+        for change, cited in (("", []), (CONVERSION, [{"kind": "credit", "ref": "10".ljust(40, "a")}])):
+            self.convert(change)
+            (entry,) = aq.entries(chosen, self.inputs(ledger=ledger))
+            self.assertEqual((entry["reason"], entry["evidence"]), ("malformed-chain", cited))
+
+    def test_an_assessment_under_the_earlier_rule_is_of_the_current_text_once_converted(self):
+        landed = [pull(7, "Alg.1.1", rule=2)]
+        record = assessment("a1", "Alg.1.1", "not-assessed", [("marker", "7")], fp=OLD)
+        chosen, _ = aq.sections([parse_targets(self.GOAL)], self.roadmap)
+        last = {"revision": R3, "id": record["id"]}
+        editorial = (
+            f'[[section]]\nkey = "Alg.1.1"\nfrom_fp = "{OTHER}"\nto_fp = "{OLD}"\nfp_rule = 1\nkind = "editorial"\n'
+        )
+        for change, fp, found in (
+            ("", OLD, None),
+            (CONVERSION, OLD, last),
+            # An editorial change gives another text, which a conversion of the later one does not join.
+            (CONVERSION + editorial, OTHER, None),
+        ):
+            self.convert(change)
+            (entry,) = aq.entries(chosen, self.inputs(landed, [{**record, "fp": fp}]))
+            self.assertEqual((entry["reason"], entry.get("last_assessed")), ("unreviewed-marker", found))
+
+    def test_a_marker_naming_no_roadmap_commit_is_named_without_one(self):
+        for sha, shown in ((R1, R1), ([], "-"), (7, "-"), (None, "-"), ("main", "-"), (R1 + "\n", "-")):
+            with self.subTest(sha=sha):
+                landed = [pull(7, "Alg.1.1", fp=OLD, roadmap_sha=sha)]
+                self.assertEqual(self.due(landed)[1], [f"Alg.1.1 {OLD} {shown}"])
+
+    def test_a_changed_context_comes_after_every_other_reason(self):
+        landed = [pull(7, "Alg.1.1", rule=2, merged_at=1), pull(8, "Alg.1.2", rule=2)]
+        confirmed = assessment("a1", "Alg.1.1", "confirms", [("marker", "7")], fp_rule=2, context="o1/l1")
+        self.assertEqual(
+            self.due(landed, [confirmed])[0], [("Alg.1.2", "unreviewed-marker"), ("Alg.1.1", "context-changed")]
+        )
+
+    def test_a_malformed_conversion_is_refused(self):
+        self.convert(CONVERSION.replace("to_rule = 2", "to_rule = 1"))
+        with self.assertRaisesRegex(aq.AuditQueueError, r"\[\[conversion\]\] #1"):
+            aq.read_classifications(self.roadmap)
 
 
 @NEEDS_STATE

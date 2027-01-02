@@ -5072,9 +5072,9 @@ def _open_link(item, source) -> str | None:
 
 
 def _reported_by_this_account(store, states: dict) -> set:
-    """The pairs whose credits hold nothing now although this worker's account wrote one that was not
-    withdrawn: it found the section complete under this fingerprint already, and its credit waits for
-    a second opinion. Empty, with a log line, when the account cannot be named."""
+    """The pairs of `states` whose credits hold nothing now although this worker's account wrote one that
+    was not withdrawn: it found the section complete already, and its credit waits for a second opinion.
+    Empty, with a log line, when the account cannot be named."""
     from . import credits
 
     waiting = [pair for pair, state in states.items() if state.state == "expired"]

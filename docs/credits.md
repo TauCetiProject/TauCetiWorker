@@ -60,12 +60,17 @@ decide what becomes of the item
   `expires_at` of any of its credits, withdrawn ones included. A credit holds
   the item only inside that window, so a later credit, whatever evidence it
   names, cannot extend the delay; one recorded after the window ended is kept as
-  `unconfirmed` and counts once it is confirmed.
+  `unconfirmed` and counts once it is confirmed. Pairs whose texts `editorial`
+  changes or conversions join share one window: once one of them has spent it, a
+  new credit at another holds nothing until it is confirmed.
 - **A withdrawal outranks a confirmation**, whichever was written first.
 - **A confirmation by the credit's author counts for nothing.** Fleets that
   share one account need another account, or a person, to confirm.
 - **A credit for another fingerprint holds nothing.** When the section's text
-  changes, its old credits stay as history.
+  changes, its old credits stay as history, unless the change is classified
+  `editorial`. A credit made under an earlier fingerprint rule counts for the same
+  text through its conversion
+  ([sections with fingerprints](target-lists.md#sections-with-fingerprints)).
 
 The state depends only on what the records say (pair, times, accounts), never
 on the order in which they arrived.
@@ -109,9 +114,9 @@ After an agent that exits normally, the worker checks the finding:
   `Mathlib` declarations are recorded unchecked.
 
 It then writes the credit, with the worker's account as author, and reads the
-pair back. A credit that holds the section (the pair's window is open) makes
-the round a completed round with the outcome `credited`. One recorded after the
-pair's window ended holds nothing; the round's text says so, and its outcome is
+section's credits back. A credit that holds the section (its window is open) makes
+the round a completed round with the outcome `credited`. One recorded after its
+window ended holds nothing; the round's text says so, and its outcome is
 `credit-queued`: the credit waits for another account to confirm it. A finding
 that fails a check, or one this worker cannot record (it leases outside the
 shared claims repository, or the store cannot be reached), records nothing: the
@@ -124,7 +129,8 @@ of the content base, one pull-request read per named pull request, a local
 around one push.
 
 A worker does not take again a section its own account has already reported
-complete under the same fingerprint: when the pair's credits hold nothing and
+complete under the same fingerprint, or one that `editorial` changes or a
+conversion carry to it: when the credits at those fingerprints hold nothing and
 one of them, not withdrawn, was written by this worker's account, the item is
 skipped for this worker (the listing marks it, and a round that finds nothing
 else eligible says how many). The store's records are this memory; nothing is
@@ -158,7 +164,10 @@ tauceti credits withdraw 545f8a8e --reason "..."
 `confirm` and `withdraw` take a credit's record id or seven or more of its first
 digits. `confirm` refuses the credit's own author, and requires
 `--compared-whole-section`: you state that you compared the cited declarations
-with everything the section requires, and the record names you. `--json` prints
+with everything the section requires, and the record names you. `list --targets`
+shows the credits at each item's fingerprint and at those that the `editorial`
+changes and conversions of the roadmap checkout holding the list carry to it; an
+item whose only records are for other fingerprints is `none`. `--json` prints
 the states as JSON. Each command reads the whole credit prefix once (one fetch);
 a write is one more push. On GitHub the commands act as `--github-account LOGIN`
 (or `TAUCETI_GITHUB_ACCOUNT`) when given, as `tauceti work` does, and that login

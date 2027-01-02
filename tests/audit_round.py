@@ -766,9 +766,9 @@ class Round(unittest.TestCase):
         counted, ended = threading.Barrier(2), threading.Event()
         judged, outcomes, build = [], {}, aq.entries
 
-        def entries(chosen, inputs):
+        def entries(chosen, inputs, unread):
             counted.wait(60)
-            return build(chosen, inputs)
+            return build(chosen, inputs, unread)
 
         def model(cwd, prompt, profile, logdir, **_):
             judged.append(ar._read_json(Path(cwd).parent / "queue.json")["entries"][0]["key"])
@@ -1448,9 +1448,9 @@ class Round(unittest.TestCase):
         """Run a round; the statements commit the queue was built with (None without) and the log."""
         used, build = [], aq.entries
 
-        def entries(chosen, inputs):
+        def entries(chosen, inputs, unread):
             used.append(inputs.validity[0].statements.commit if inputs.validity else None)
-            return build(chosen, inputs)
+            return build(chosen, inputs, unread)
 
         with patch.object(ar.aq, "entries", entries), patch.object(ar, "log") as log:
             rc, _ = self.run_round(["GOOD"])
@@ -1462,8 +1462,8 @@ class Round(unittest.TestCase):
     def test_a_round_on_another_forge_queues_no_marker_and_names_the_landings_it_leaves_out(self):
         queued, build = {}, aq.entries
 
-        def entries(chosen, inputs):
-            due = build(chosen, inputs)
+        def entries(chosen, inputs, unread):
+            due = build(chosen, inputs, unread)
             queued[type(self.worker.gh).__name__] = {e["key"]: [x["kind"] for x in e["evidence"]] for e in due}
             return due
 
@@ -1950,10 +1950,10 @@ class Choosing(unittest.TestCase):
             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at)),
         }
 
-    def held(self, now, records, *refs, landed=(), fp=FP):
-        section = aq.Section(key="Alg.1.1", area="Alg", fp=fp, fp_rule=1, archived=False)
+    def held(self, now, records, *refs, landed=(), fp=FP, rule=1, classifications=()):
+        section = aq.Section(key="Alg.1.1", area="Alg", fp=fp, fp_rule=rule, archived=False)
         ctx = self.ctx(
-            unanswered=ar.unanswered_assessments([section], records),
+            unanswered=ar.unanswered_assessments([section], records, classifications),
             landed={"Alg.1.1": list(landed)},
             positions={"1" * 40: 5, "2" * 40: 8},
         )
@@ -1973,6 +1973,17 @@ class Choosing(unittest.TestCase):
         self.assertTrue(self.held(now + ar.NOT_ASSESSED_HOLD_S - 2 * aq.DAY_S, one, "10", "11"))
         self.assertFalse(self.held(now + ar.NOT_ASSESSED_HOLD_S, one, "10", "11"))
         self.assertFalse(self.held(now, one, "10", "11", fp="b" * 12))
+
+    def test_a_not_assessed_section_waits_on_when_only_its_fingerprint_rule_changes(self):
+        now, new = time.time(), "b" * 12
+        one = [self.not_assessed("10", at=now - aq.DAY_S)]
+        change = {"id": "c#1", "key": "Alg.1.1", "kind": "editorial", "from_fp": FP, "to_fp": new}
+        converted = {**change, "from_rule": 1, "to_rule": 2}
+        self.assertTrue(self.held(now, one, "10", fp=new, rule=2, classifications=[converted]))
+        self.assertFalse(self.held(now, one, "10", fp=new, rule=2))
+        self.assertFalse(self.held(now, one, "10", fp=new, rule=2, classifications=[{**converted, "key": "Alg.1.2"}]))
+        # An edited text releases the section, also when the edit is editorial.
+        self.assertFalse(self.held(now, one, "10", fp=new, classifications=[{**change, "fp_rule": 1}]))
 
     def test_a_later_verdict_ends_the_wait_and_workers_with_different_views_do_not_alternate(self):
         now = time.time()

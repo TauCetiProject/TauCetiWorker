@@ -338,8 +338,10 @@ def settle(w, item, path: Path, roadmap_sha: str = "", checkout: Path | None = N
     worker's checkout by default) and record its credit. None when
     the agent wrote none. A finding that fails a check, or that cannot be recorded (a worker that
     leases outside the shared claims repository, an unreachable store), records nothing and says so in
-    the returned outcome text. A recorded credit whose pair's one automatic window has ended holds
-    nothing (`holds` is False), and the text says so."""
+    the returned outcome text. A recorded credit holds nothing (`holds` is False) once the section's one
+    automatic window has ended, and the text says so. That window counts the credits for every text that
+    the roadmap checkout's editorial changes carry to the item's."""
+    from . import audit_queue
     from .worker_sources import activity_repository, current, pull_url
 
     pair = credits.Pair.of(item)
@@ -411,8 +413,14 @@ def settle(w, item, path: Path, roadmap_sha: str = "", checkout: Path | None = N
         f"roadmap: {name} is already in the library ({_summary(evidence)}); credit {oid[:12]} recorded in {store.name}"
     )
     try:
-        state = credits.pair_state(pair, credits.chain_of(store.read(), pair).records, time.time())
-    except (credits.StoreUnavailable, Die) as error:
+        changes, _ = audit_queue.read_classifications(w.cfg.state / "refs" / "roadmap")
+        section = audit_queue.Section(item.slug, item.area, audit_queue.shown(item.fp), item.fp_rule, archived=False)
+        read_back = audit_queue.Inputs(now=time.time(), classifications=changes, ledger=store.read())
+        states = audit_queue.credit_states(section, read_back)
+        # A confirmed credit for any of the texts makes the section done; else an unreadable chain holds it.
+        ranked = [s for name in ("confirmed", "malformed") for s in states.values() if s.state == name]
+        state = (ranked or [states.get(pair, credits.PairState(pair, "none"))])[0]
+    except (credits.StoreUnavailable, Die, audit_queue.AuditQueueError) as error:
         text = f"{head}; whether it holds the section could not be read back ({error})"
         return _report(item, True, text, evidence, credit=oid, store=store.name)
     if state.state == "live":

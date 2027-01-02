@@ -126,6 +126,15 @@ class Fixture(unittest.TestCase):
             f'[[section]]\nkey = "Alg.1"\nfrom_fp = "{OLD}"\nto_fp = "{FP1}"\nfp_rule = 1\nkind = "{kind}"\n'
         )
 
+    def convert(self, *pairs):
+        (self.roadmap / "goals" / "fingerprint-changes" / "rule-2.toml").write_text(
+            "\n".join(
+                f'[[conversion]]\nkey = "Alg.1"\nfrom_rule = 1\nfrom_fp = "{was}"\nto_rule = 2\nto_fp = "{now}"\n'
+                f'context = "o/l"\nroadmap_commit = "{R1}"\n'
+                for was, now in pairs
+            )
+        )
+
     def view(self, *sources, listed=None, **options):
         options.setdefault("history", lambda: gs.History(dict(POSITIONS), dict(self.landed)))
         view = gs.View(t.parse_targets(goal() if listed is None else listed), self.roadmap, {}, **options)
@@ -223,6 +232,24 @@ class Evidence(Fixture):
         self.assertEqual(self.states(forge, listed=V2), ("done", "", ["Alg.2"]))
         self.classify("strengthened")
         self.assertEqual(self.states(forge, listed=V2), ("open", "earlier-text", ["Alg.1"]))
+
+    def test_changes_recorded_under_rule_1_decide_a_list_of_rule_2(self):
+        now, forge = "3" * 12, Forge([pull(fp=OLD)])
+        listed = goal().replace("rule: 1", "rule: 2").replace(FP1, now)
+        self.convert((FP1, now))
+        for kind, saved, expected in (
+            ("editorial", "v2", ("inflight", "landed", [])),
+            ("strengthened", "v1", ("open", "earlier-text", ["Alg.1"])),
+            ("editorial", "v1", ("done", "", ["Alg.2"])),
+        ):
+            with self.subTest(kind=kind, saved=saved):
+                self.classify(kind)
+                self.assertEqual(self.states(forge, listed=listed.replace("targets:v1", f"targets:{saved}")), expected)
+        # A record nothing converts is named in the log, in the form the converter reads.
+        self.convert()
+        with patch.object(gs, "log") as log:
+            self.states(forge, listed=listed)
+        self.assertIn(f"Alg.1 {OLD} -", " ".join(c.args[0] for c in log.call_args_list))
 
     def test_partial_excused_and_other_branch_landings_count_for_nothing(self):
         other = {**pull(), "baseRefName": "release"}

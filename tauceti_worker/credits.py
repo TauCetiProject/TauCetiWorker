@@ -8,6 +8,7 @@ with the whole section, makes it done. docs/credits.md has the rules; what the r
 
     Pair.of(item)                    the (section, fingerprint) a list item's credits are about
     pair_state(pair, records, now)   what the records of one pair amount to, at a time
+    one_window(states)               the states of pairs whose texts share one automatic window
     store_for(state_dir)             the credit store of this worker, for reading and writing
     record_credit / confirm / withdraw   append one record, by compare-and-swap
 
@@ -30,7 +31,7 @@ import re
 import subprocess
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 NS = "refs/tauceti-credits/v1"
@@ -399,6 +400,26 @@ def _window_spent(states: list[CreditState], window_end: int, now: float) -> boo
         if not settled or min(settled) > max(window_end, s.record.data["created_at"]):
             return True
     return False
+
+
+def one_window(states: dict[Pair, PairState]) -> dict[Pair, PairState]:
+    """`states`, those of one section's pairs whose texts editorial changes carry to the current one,
+    with the one automatic window such texts share (`section_state`): once a pair has spent it, a live
+    credit of another holds nothing, and that pair is `expired` here. Until then the window of every live
+    pair ends with the first of theirs."""
+    spent = {pair: state.window_end for pair, state in states.items() if state.window_spent is not False}
+    live = [state.window_end for state in states.values() if state.state == "live"]
+    out = {}
+    for pair, state in states.items():
+        if state.state == "live":
+            ended = [end for other, end in spent.items() if other != pair]
+            if ended:
+                lapsed = (replace(c, state="expired") if c.state == "live" else c for c in state.credits)
+                state = replace(state, state="expired", credits=tuple(lapsed), window_end=min(ended))
+            else:
+                state = replace(state, window_end=min(live))
+        out[pair] = state
+    return out
 
 
 def states(ledger: dict[Pair, Chain], now: float | None = None) -> dict[Pair, PairState]:

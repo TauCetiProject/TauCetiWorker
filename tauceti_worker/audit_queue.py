@@ -37,7 +37,8 @@ and a content checkout. Fetching them is the caller's.
     landing_facts(rows, source)                pull request rows as `tauceti-target-landings/v1` rows
     marker_ref(source, number)                 the evidence ref of a landing, or None
     landed_markers(section, landings, base)    the verified landings whose marker names a section
-    at_current_text(section, records)          its assessments at its current text, oldest first
+    at_current_text(section, records, changes) its assessments at its current text, oldest first
+    credit_states(section, inputs, index)      its credit pairs that count for its current text
     ref_number(source, ref)                    the inverse: the number of `source`'s pull request, or None
     left_out(sections, landings)               landings with a marker no assessment can cite
     audits_used(records, auditor, now)         this auditor's assessments in the last day
@@ -120,9 +121,11 @@ class Section:
     fp_rule: int
     archived: bool
     item: TargetItem | None = field(default=None, compare=False)
+    context: str | None = None
 
     def spec(self) -> dict:
-        return {"key": self.key, "fp": self.fp, "fp_rule": self.fp_rule, "archived": self.archived}
+        spec = {"key": self.key, "fp": self.fp, "fp_rule": self.fp_rule, "archived": self.archived}
+        return spec if self.context is None else {**spec, "context": self.context}
 
 
 def archived(roadmap: Path, area: str) -> bool:
@@ -141,7 +144,7 @@ def sections(targets: Iterable[Targets], roadmap: Path) -> tuple[list[Section], 
                 skipped.add(item.slug)
                 continue
             finished = item.archived or archived(roadmap, item.area)
-            section = Section(item.slug, item.area, shown(item.fp), item.fp_rule, finished, item)
+            section = Section(item.slug, item.area, shown(item.fp), item.fp_rule, finished, item, item.context)
             if found.setdefault(section.key, section) != section:
                 skipped.add(section.key)
     return [s for key, s in found.items() if key not in skipped], sorted(skipped)
@@ -166,6 +169,7 @@ def parse_assessments(text: str, where: str) -> list[dict]:
             and isinstance(section.get("id"), str)
             and isinstance(record.get("id"), str)
             and isinstance(record.get("fp"), str)
+            and _FP.fullmatch(record["fp"])
             and type(record.get("fp_rule")) is int
             and isinstance(record.get("revision"), str)
             and isinstance(record.get("evidence"), list)
@@ -213,11 +217,20 @@ def _for_section(records: Iterable[dict], section: Section) -> list[dict]:
     return [r for r in records if r["section"] == {"focus": section.area, "id": section.key}]
 
 
-def at_current_text(section: Section, records: Iterable[dict]) -> list[dict]:
-    """The assessments of `section` at its current text, oldest first."""
-    found = [
-        r for r in _for_section(records, section) if (r["fp_rule"], shown(r["fp"])) == (section.fp_rule, section.fp)
-    ]
+def carried(section: Section, changes: Iterable[dict]) -> frozenset[tuple[int, str]]:
+    """The texts (fingerprint rule and shown fingerprint) that the editorial changes among `changes`, the
+    section's classification rows, carry to its current one, which is among them."""
+    try:
+        return _state().carried_texts(list(changes), (section.fp_rule, section.fp))
+    except ValueError as error:
+        raise AuditQueueError(f"{section.key}: its fingerprint changes are not consistent: {error}") from None
+
+
+def at_current_text(section: Section, records: Iterable[dict], changes: Iterable[dict] = ()) -> list[dict]:
+    """The assessments of `section` at its current text, oldest first. A conversion among `changes`, its
+    classification rows, gives the same text's fingerprint under an earlier rule."""
+    texts = carried(section, (c for c in changes if "from_rule" in c))
+    found = [r for r in _for_section(records, section) if (r["fp_rule"], shown(r["fp"])) in texts]
     return sorted(found, key=lambda r: (str(r.get("at", "")), r["id"]))
 
 
@@ -230,6 +243,7 @@ def _assessment_row(record: dict) -> dict:
         "fp": shown(record["fp"]),
         "fp_rule": record["fp_rule"],
         "independent": record.get("independent"),
+        **({"context": record["context"]} if isinstance(record.get("context"), str) else {}),
     }
 
 
@@ -237,8 +251,8 @@ def _assessment_row(record: dict) -> dict:
 
 
 def read_classifications(roadmap: Path) -> tuple[list[dict], list[str]]:
-    """The `[[section]]` entries of `goals/fingerprint-changes/*.toml` as classification rows, and
-    where each `[[roadmap]]` entry is. A roadmap entry is bound to a set of changes by a digest alone,
+    """The `[[section]]` entries of `goals/fingerprint-changes/*.toml` as classification rows, its
+    `[[conversion]]` entries as editorial rows from one fingerprint rule to a later one, and where each `[[roadmap]]` entry is. A roadmap entry is bound to a set of changes by a digest alone,
     so the sections it covers cannot be read from it."""
     rows, bulk = [], []
     directory = Path(roadmap) / CHANGES_DIR
@@ -265,6 +279,29 @@ def read_classifications(roadmap: Path) -> tuple[list[dict], list[str]]:
                     "from_fp": shown(entry["from_fp"]),
                     "to_fp": shown(entry["to_fp"]),
                     "fp_rule": entry["fp_rule"],
+                }
+            )
+        for n, entry in enumerate(data.get("conversion", []), 1):
+            if not (
+                isinstance(entry, dict)
+                and isinstance(entry.get("key"), str)
+                and type(entry.get("from_rule")) is int
+                and type(entry.get("to_rule")) is int
+                and entry["from_rule"] < entry["to_rule"]
+                and isinstance(entry.get("context"), str)
+                and all(isinstance(entry.get(f), str) and _FP.fullmatch(entry[f]) for f in ("from_fp", "to_fp"))
+            ):
+                raise AuditQueueError(f"{rel}: [[conversion]] #{n} is not a conversion")
+            rows.append(
+                {
+                    "id": f"{rel}#conversion{n}",
+                    "key": entry["key"],
+                    "kind": "editorial",
+                    "from_rule": entry["from_rule"],
+                    "from_fp": shown(entry["from_fp"]),
+                    "to_rule": entry["to_rule"],
+                    "to_fp": shown(entry["to_fp"]),
+                    "context": entry["context"],
                 }
             )
         bulk += [f"{rel}#roadmap{n}" for n, _ in enumerate(data.get("roadmap", []), 1)]
@@ -458,10 +495,16 @@ def _excused(item: TargetItem | None, source: str, row: dict) -> bool:
     return not own.isdisjoint(ref_key(u) for u in re.findall(r"https?://[^\s,;]+", clauses, re.I))
 
 
-def _marker_rows(section: Section, inputs: Inputs, index: Index) -> list[tuple[dict, int | None]]:
-    """The target markers for `section` among the landings, each with its landing time. A landing with
-    no `marker_ref` is left out, so its number never stands for another source's pull request, unless
-    `inputs.every_landing` asks for it under a ref of its own that no record cites."""
+def _commit(value) -> str | None:
+    """`value` if it is a full commit id: a pull request's marker may hold any JSON value there."""
+    return value if isinstance(value, str) and _SHA40.fullmatch(value) else None
+
+
+def _marker_rows(section: Section, inputs: Inputs, index: Index) -> list[tuple[dict, int | None, tuple]]:
+    """The target markers for `section` among the landings, each with its landing time and the text it
+    names (`Gathered.texts`). A landing with no `marker_ref` is left out, so its number never stands for
+    another source's pull request, unless `inputs.every_landing` asks for it under a ref of its own that
+    no record cites."""
     out = []
     for row, found in index.landings.get((section.area, section.key), ()):
         source = landing_source(row)
@@ -485,12 +528,15 @@ def _marker_rows(section: Section, inputs: Inputs, index: Index) -> list[tuple[d
         fp, rule = basis.get("fp"), basis.get("fp_rule")
         if isinstance(fp, str) and _FP.fullmatch(fp) and type(rule) is int:
             marker.update(fp=shown(fp), fp_rule=rule)
+            if isinstance(basis.get("ctx"), str) and basis["ctx"]:
+                marker["context"] = basis["ctx"]
         if isinstance(row.get("reviewer"), str) and row["reviewer"]:
             marker["reviewer"] = row["reviewer"]
         if isinstance(row.get("revision"), str) and row["revision"]:
             marker["revision"] = row["revision"]
         merged_at = row.get("merged_at")
-        out.append((marker, merged_at if type(merged_at) is int else None))
+        text = (fp if "fp" in marker else None, _commit(basis.get("roadmap_sha")))
+        out.append((marker, merged_at if type(merged_at) is int else None, text))
     return out
 
 
@@ -500,7 +546,7 @@ def landed_markers(section: Section, landings: Iterable[dict], base: str) -> lis
     inputs = Inputs(now=0, landings=list(landings), base=base)
     return [
         (m["ref"], m.get("revision"))
-        for m, _ in _marker_rows(section, inputs, Index(inputs))
+        for m, *_ in _marker_rows(section, inputs, Index(inputs))
         if m["landing"] == "merged" and m["verified"]
     ]
 
@@ -668,6 +714,9 @@ class Gathered:
     citable: list[dict]
     times: dict
     last_assessed: dict | None
+    # The text each marker, credit, chain and assessment names, by `KIND:ID`: its fingerprint with every
+    # digit given, which `records` cuts to those `shown`, and its roadmap commit; None for one not given.
+    texts: dict[str, tuple[str | None, str | None]]
 
 
 def gather(section: Section, inputs: Inputs, index: Index | None = None) -> Gathered:
@@ -676,14 +725,17 @@ def gather(section: Section, inputs: Inputs, index: Index | None = None) -> Gath
     is the `Index` of `inputs`, made here when a caller judging one section gives none."""
     index = Index(inputs) if index is None else index
     where = (section.area, section.key)
-    current = (section.fp_rule, section.fp)
+    changes = index.classifications.get(section.key, [])
+    counting = carried(section, changes)
     times: dict[str, int | None] = {}
+    texts: dict[str, tuple[str | None, str | None]] = {}
     citable: list[dict] = []
 
     markers = []
-    for marker, merged_at in _marker_rows(section, inputs, index):
+    for marker, merged_at, text in _marker_rows(section, inputs, index):
         markers.append(marker)
         times["marker:" + marker["ref"]] = merged_at
+        texts["marker:" + marker["ref"]] = text
         if marker["landing"] == "merged" and marker["verified"] and not marker["partial"]:
             citable.append({"kind": "marker", "ref": marker["ref"]})
 
@@ -708,16 +760,20 @@ def gather(section: Section, inputs: Inputs, index: Index | None = None) -> Gath
                 ],
             }
         )
+        made_at = {"credit:" + r.oid: _commit(r.data.get("roadmap_sha")) for r in chain.records if r.kind == "credit"}
+        # The credits of a chain are for one text, so a commit any of them names has it.
+        made_at["chain:" + pair.ref] = next(filter(None, made_at.values()), None)
+        texts |= {name: (pair.fp, commit) for name, commit in made_at.items()}
         for c in state.credits:
             facts.append(
                 {"kind": "credit", "ref": c.record.oid, "material_revision": c.record.data["content"]["revision"]}
             )
             times["credit:" + c.record.oid] = c.record.data["created_at"]
-            if (pair.fp_rule, shown(pair.fp)) == current and c.state != "withdrawn":
+            if (pair.fp_rule, shown(pair.fp)) in counting and c.state != "withdrawn":
                 citable.append({"kind": "credit", "ref": c.record.oid})
 
     own = index.assessments.get(where, [])
-    changes = index.classifications.get(section.key, [])
+    texts |= {"assessment:" + r["id"]: (r["fp"], _commit(r.get("roadmap_commit"))) for r in own}
     for provider in inputs.validity:
         facts += provider(section, own, inputs.revisions, changes)
     # `effective` checks every position it is given, and a library history has tens of thousands.
@@ -730,9 +786,23 @@ def gather(section: Section, inputs: Inputs, index: Index | None = None) -> Gath
         "evidence": facts,
         "revisions": {r: inputs.revisions[r] for r in named if r in inputs.revisions},
     }
-    at_text = at_current_text(section, own)
+    at_text = at_current_text(section, own, changes)
     last = {"revision": at_text[-1]["revision"], "id": at_text[-1]["id"]} if at_text else None
-    return Gathered(records, citable, times, last)
+    return Gathered(records, citable, times, last, texts)
+
+
+def credit_states(section: Section, inputs: Inputs, index: Index | None = None) -> dict[cr.Pair, cr.PairState]:
+    """The state of each of the section's credit pairs at its current text or one that editorial changes
+    carry to it, under the one window those texts share (`credits.one_window`)."""
+    index = Index(inputs) if index is None else index
+    counting = carried(section, index.classifications.get(section.key, []))
+    return cr.one_window(
+        {
+            pair: cr.pair_state(pair, chain.records, inputs.now)
+            for pair, chain in index.chains.get((section.area, section.key), ())
+            if (pair.fp_rule, shown(pair.fp)) in counting
+        }
+    )
 
 
 def state_of(section: Section, inputs: Inputs, index: Index | None = None) -> tuple:
@@ -742,6 +812,64 @@ def state_of(section: Section, inputs: Inputs, index: Index | None = None) -> tu
         return _state().effective(section.spec(), got.records), got
     except ValueError as error:
         raise AuditQueueError(f"{section.key}: the records about it are not consistent: {error}") from None
+
+
+def unconverted(section: Section, state, got: Gathered) -> list[str]:
+    """The records that `effective` finds due as `unconverted-record` at `section`, one line each as
+    TauCetiRoadmap's `convert_fingerprints.py` reads them: `KEY FP ROADMAP_COMMIT`, `-` for a commit a
+    record lacks. FP has every digit the record gives, since the converter holds each to the text and
+    keeps 12. Neither a converted record nor one that an assessment has judged is among them.
+
+    `state` names only the first of its reasons, so `effective` is asked about each record of another
+    rule alone, beside the assessments of the current text: the confirming ones, then the others, as
+    the two together can be a conflict, which comes before `unconverted-record`."""
+    if not state.due_for_audit:  # as any such record makes it
+        return []
+    rows, tools = got.records, _state()
+    carried = tools.carried_texts(rows["classifications"], (section.fp_rule, section.fp))
+    answers = [a for a in rows["assessments"] if (a["fp_rule"], a["fp"]) in carried]
+    sides = [[a for a in answers if (a["verdict"] == "confirms") is confirms] for confirms in (True, False)]
+    shared = {name: rows[name] for name in ("classifications", "evidence", "revisions")}
+
+    def earlier(name: str) -> list[dict]:
+        found = (r for r in rows[name] if r.get("fp_rule") not in (None, section.fp_rule))
+        return [r for r in found if (r["fp_rule"], r["fp"]) not in carried]
+
+    def due(assessments=(), **alone) -> set[str] | None:
+        """The due evidence of these records that neither side judges; None when a side leaves none due."""
+        left = []
+        for side in sides:
+            asked = tools.effective(section.spec(), {**shared, **alone, "assessments": [*assessments, *side]})
+            if asked.reason != "unconverted-record":
+                return None
+            left.append(set(asked.due_evidence))
+        return set.intersection(*left)
+
+    out = {got.texts["marker:" + m["ref"]] for m in earlier("markers") if due(markers=[m])}
+    for chain in earlier("credit_chains"):
+        out |= {got.texts[key] for key in due(credit_chains=[chain]) or ()}
+    # Whether a verdict is answered depends on when the evidence it names landed, not on its state.
+    named = {
+        "markers": [{**m, "landing": "closed"} for m in rows["markers"]],
+        "credit_chains": [
+            {**c, "state": "withdrawn", "credits": [{"id": x["id"], "state": "withdrawn"} for x in c["credits"]]}
+            for c in rows["credit_chains"]
+            if c["credits"]
+        ],
+    }
+    for a in earlier("assessments"):
+        # It is answered once each piece of its evidence is, by one assessment or by several.
+        parts = [{**a, "evidence": part} for part in ([e] for e in a["evidence"])] or [a]
+        if any(due([part], **named) is not None for part in parts):
+            out.add(got.texts["assessment:" + a["id"]])
+    return sorted(f"{section.key} {fp} {commit or '-'}" for fp, commit in out)
+
+
+def unconverted_note(lines: list[str]) -> str:
+    return (
+        f"{len(lines)} record(s) of another fingerprint rule count for nothing until TauCetiRoadmap's "
+        f"convert_fingerprints.py converts them or an audit judges them: {'; '.join(lines)}"
+    )
 
 
 def _ref_order(e: dict):
@@ -797,8 +925,9 @@ def entry_for(section: Section, state, got: Gathered) -> tuple[dict, int | None]
     return entry, (None if not ages or None in ages else min(ages))
 
 
-def entries(chosen: Iterable[Section], inputs: Inputs) -> list[dict]:
-    """The due sections of `chosen`, in queue order (see the module docstring)."""
+def entries(chosen: Iterable[Section], inputs: Inputs, unread: list[str] | None = None) -> list[dict]:
+    """The due sections of `chosen`, in queue order (see the module docstring). The records of another
+    fingerprint rule that nothing converts are added to `unread` (`unconverted`)."""
     reasons = _state().REASONS
     index = Index(inputs)
     ranked = []
@@ -806,6 +935,8 @@ def entries(chosen: Iterable[Section], inputs: Inputs) -> list[dict]:
         state, got = state_of(section, inputs, index)
         if not state.due_for_audit:
             continue
+        if unread is not None:
+            unread += unconverted(section, state, got)
         entry, oldest = entry_for(section, state, got)
         # Evidence of unknown age sorts as the oldest.
         ranked.append(((reasons.index(state.reason), -1 if oldest is None else oldest, section.key), entry))

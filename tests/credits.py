@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -153,6 +154,10 @@ class State(unittest.TestCase):
             state = self.state([first, bad], 1000 + 40 * DAY)
             self.assertEqual((state.state, state.holds, state.done), ("malformed", True, False))
             self.assertIn("bbbbbbbbbbbb", state.problem)
+
+
+def day(stamp):
+    return time.strftime("%Y-%m-%d", time.gmtime(stamp))
 
 
 def git(*args, cwd=None):
@@ -432,6 +437,37 @@ class Command(unittest.TestCase):
             out.strip(), "none       Probability/P.2.2  fp 1:999999999999  (records exist only for other fingerprints)"
         )
 
+    def test_a_goals_list_shows_the_credits_that_count_for_its_texts(self):
+        now = int(time.time())
+        two = cr.Pair(PAIR.area, PAIR.slug, 2, "9" * 12)
+        for pair, author, created in ((PAIR, "alice", now - 40 * DAY), (two, "dave", now)):
+            data = cr.credit_record(
+                pair, repository="org/lib", revision=SHA, evidence=EVIDENCE, author=author, now=created
+            )
+            cr.record_credit(self.store(), pair, data)
+        goals = self.tmp / "roadmap" / "goals"
+        goals.mkdir(parents=True)
+        listed = goals / "LLN-items.md"
+        listed.write_text(
+            "<!-- tauceti-targets:v1 -->\n<!-- fingerprint-rule: 2 -->\n## Probability\n"
+            f"- [ ] `P.2.2` — the strong law (needs: none; fp: {two.fp})\n"
+        )
+
+        def states():
+            rows = json.loads(self.run_cli("--json", "list", "--targets", str(listed))[1])
+            return [(row["fp_rule"], row["state"]) for row in rows]
+
+        self.assertEqual(states(), [(2, "live")])
+        write_change(goals, conversion(PAIR, two))
+        # The two texts share one window, which the earlier credit has spent.
+        self.assertEqual(states(), [(1, "expired"), (2, "expired")])
+        self.assertNotIn("holds until", self.run_cli("list", "--targets", str(listed))[1])
+        listed.write_text(listed.read_text().replace(two.fp, "8" * 12))
+        self.assertEqual(states(), [(2, "none")])
+        write_change(goals, conversion(PAIR, two).replace("to_rule = 2", "to_rule = 1"))
+        with self.assertRaisesRegex(Die, r"rule-2.toml: \[\[conversion\]\] #1"):
+            states()
+
     def test_list_names_an_unreadable_chain(self):
         data = cr.credit_record(PAIR, repository="org/lib", revision=SHA, evidence=EVIDENCE, author="alice")
         cr.record_credit(self.store(), PAIR, data)
@@ -460,6 +496,19 @@ GOAL = """# Goal: the strong law
 """
 ZERO_ONE = cr.Pair("MeasureTheory", "MT.1.2", 1, "89abcdef0123")
 TRUNCATION = cr.Pair("Probability", "P.2.1", 1, "456789abcdef")
+
+
+def conversion(was, now):
+    """The `[[conversion]]` entry that gives the text of pair `was` its fingerprint in pair `now`."""
+    return (
+        f'[[conversion]]\nkey = "{now.slug}"\nfrom_rule = {was.fp_rule}\nfrom_fp = "{was.fp}"\n'
+        f'to_rule = {now.fp_rule}\nto_fp = "{now.fp}"\ncontext = "o/l"\nroadmap_commit = "{SHA}"\n'
+    )
+
+
+def write_change(goals, text):
+    (goals / "fingerprint-changes").mkdir(exist_ok=True)
+    (goals / "fingerprint-changes" / "rule-2.toml").write_text(text)
 
 
 def forge(open_bodies=(), merged=()):
@@ -532,6 +581,16 @@ class RoundFixture:
     def decide(self, pair, record):
         writer = cr.Store(str(self.remote), self.tmp / "writer.git")
         writer.append(pair, writer.read()[pair].tip, record)
+
+    def break_chain(self, pair):
+        self.credit(pair)
+        self.decide(pair, cr.confirmation_record("f" * 40, "bob"))
+
+    def empty_store(self):
+        shutil.rmtree(self.remote)
+        git("init", "--quiet", "--bare", str(self.remote))
+        for cache in ("reader.git", "writer.git", "check.git"):
+            shutil.rmtree(self.tmp / cache, ignore_errors=True)
 
     def effective(self, listed):
         return self.work.goal_view(self.w, listed, self.tmp / "refs" / "roadmap").targets()
@@ -607,10 +666,6 @@ class Hold(RoundFixture, unittest.TestCase):
         self.assertEqual(type(ended.exception).__name__, "NoEligibleTarget")
         self.assertEqual(self.reads, 1)
         self.claims.begin_target_work.assert_not_called()
-
-    def break_chain(self, pair):
-        self.credit(pair)
-        self.decide(pair, cr.confirmation_record("f" * 40, "bob"))
 
     def test_a_goal_held_only_by_an_unreadable_chain_starts_no_agent(self):
         self.break_chain(ZERO_ONE)
@@ -1137,6 +1192,76 @@ class Findings(RoundFixture, unittest.TestCase):
         with patch.object(cr, "store_for", return_value=other):
             listed = self.effective(t.parse_targets(GOAL))
         self.assertEqual((listed.find("MT.1.2").status, listed.find("MT.1.2").credit), ("open", None))
+
+    def test_a_section_reported_complete_stays_so_when_its_fingerprint_changes_and_its_text_does_not(self):
+        from tauceti_worker.config import NoEligibleTarget
+
+        goals = self.tmp / "refs" / "roadmap" / "goals"
+        pairs = {rule: cr.Pair(ZERO_ONE.area, ZERO_ONE.slug, rule, "2" * 12) for rule in (1, 2)}
+
+        def classified(kind):
+            fps = f'from_fp = "{ZERO_ONE.fp}"\nto_fp = "{pairs[1].fp}"'
+            return f'[[section]]\nkey = "{ZERO_ONE.slug}"\n{fps}\nfp_rule = 1\nkind = "{kind}"\n'
+
+        old = int(time.time()) - 40 * DAY
+        self.finding = self.evidence()
+        for name, pair, change, same in (
+            ("converted", pairs[2], conversion(ZERO_ONE, pairs[2]), True),
+            ("editorial", pairs[1], classified("editorial"), True),
+            ("strengthened", pairs[1], classified("strengthened"), False),
+            ("unconverted", pairs[2], "", False),
+        ):
+            for author in ("other-account", "worker-account"):
+                with self.subTest(change=name, author=author):
+                    self.empty_store()
+                    (goals / "LLN-items.md").write_text(
+                        GOAL.replace("rule: 1", f"rule: {pair.fp_rule}").replace(ZERO_ONE.fp, pair.fp)
+                    )
+                    write_change(goals, change)
+                    self.credit(ZERO_ONE, author=author, now=old)
+                    self.prompts.clear()
+                    if author == "other-account" or not same:
+                        result = self.run_round()
+                        self.assertEqual((result.recorded, result.holds), (True, not same), result.text)
+                        said = "holding the section until" if not same else f"window ended on {day(old + 30 * DAY)}"
+                        self.assertIn(said, result.text)
+                    why = "this worker's account already reported complete" if same else "held by a credit"
+                    for _ in range(2):
+                        with self.assertRaisesRegex(NoEligibleTarget, why):
+                            self.run_round()
+                    self.assertEqual(len(self.prompts), 0 if same and author == "worker-account" else 1)
+
+    def test_a_finding_says_what_the_credits_for_the_same_text_make_of_the_section(self):
+        two = cr.Pair(ZERO_ONE.area, ZERO_ONE.slug, 2, "2" * 12)
+        goals = self.tmp / "refs" / "roadmap" / "goals"
+        (goals / "LLN-items.md").write_text(GOAL.replace("rule: 1", "rule: 2").replace(ZERO_ONE.fp, two.fp))
+        write_change(goals, conversion(ZERO_ONE, two))
+        self.finding = self.evidence()
+        now = int(time.time())
+        # Written by another worker, under the earlier rule, while this round's agent ran.
+        cases = (
+            ("live", lambda: self.credit(ZERO_ONE, now=now - 10 * DAY), True, f"section until {day(now + 20 * DAY)}"),
+            (
+                "confirmed",
+                lambda: self.decide(ZERO_ONE, cr.confirmation_record(self.credit(ZERO_ONE), "bob")),
+                False,
+                "already done by a confirmed credit",
+            ),
+            ("malformed", lambda: self.break_chain(ZERO_ONE), False, "the section's credits are malformed"),
+        )
+        agent = self.work.run_agent_host.side_effect
+        for name, write, holds, said in cases:
+            with self.subTest(name):
+                self.empty_store()
+
+                def overtaken(*args, _write=write, **options):
+                    _write()
+                    return agent(*args, **options)
+
+                with patch.object(self.work, "run_agent_host", side_effect=overtaken):
+                    result = self.run_round()
+                self.assertEqual((result.recorded, result.holds), (True, holds), result.text)
+                self.assertIn(said, result.text)
 
     def test_the_round_outcome(self):
         from tauceti_worker import work_units as work
