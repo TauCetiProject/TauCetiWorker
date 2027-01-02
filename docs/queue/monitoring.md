@@ -130,7 +130,8 @@ worktree build log while the checkpoint is `artifacts_ready`; the completed copy
 the task logs is not required. The final Lake job summary supplies the last numeric
 count, without treating a successful local build as a staging verdict.
 
-Open task attempts. Each open task record on a published batch (at most 100 tasks) carries `claim_history`: the
+Task attempts. The open task records on published batches, then the newest finished ones, 100 in
+all, carry `claim_history`, so the time a finished task lost to earlier claims stays visible: the
 task's claim and submission counts (`null` on a ledger without those columns), the time of its
 newest submission, `releases_since_submission` (releases since that submission, or since the task
 opened, other than `submitted` and `repair-checkpoint`) and its five newest releases, each with its
@@ -143,7 +144,7 @@ public pages `https://ci-data.taucetiproject.org/queue/pr/<number>` and
 show each open task on the head (and on the PR's batches) as working, looping (three or more
 releases since the last submission) or waiting for a worker, from these fields and the batch's
 latest staging attempt. Building it costs the sidecar indexed read-only queries per snapshot over
-the open tasks of published batches: one for their newest submission (by `submissions_task`), then
+those tasks: one for their newest submission (by `submissions_task`), then
 for each task, on `claims_batch` (batch and release time), the count of releases since that
 submission and the five newest releases, read newest first with a limit, so no query sorts or
 returns a whole release history; a reason outside the published codes is replaced by `other` inside
