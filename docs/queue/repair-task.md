@@ -669,9 +669,11 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    their owning commits, each compiler error at its file, with its line when it has one; Lake's errors
    for a module it could not read keep Lake's message (`bad import 'TauCeti.B'`, `no such file or
    directory`), and a missing source names the member, or else the base's commit, that moved or
-   deleted it), the result the queue expects (a linear chain on `onto` with one commit per
-   PR in the same order, each keeping its `Source-PR:` and `Accepted-Head:` trailers and its ` (#N)`
-   subject suffix; the queue reads it from the worktree, validates it and runs CI itself, so there is
+   deleted it, and where to, as does staging's import-header finding for the module it misses; a
+   rename that is not exact is given as Git's record, with its similarity), the result the queue
+   expects (a linear chain on `onto` with one commit per PR in the same order, each keeping its
+   `Source-PR:` and `Accepted-Head:` trailers and its ` (#N)` subject suffix; the queue
+   reads it from the worktree, validates it and runs CI itself, so there is
    nothing to push or report and `gh` is not needed; no changes introduced to the build configuration,
    `scripts/` or `.github/`, though a constituent commit that modifies such files keeps its change;
    for a rebase conflict, the files in the worktree, which the worker commits itself), one editing
@@ -1038,7 +1040,10 @@ appends each compiler error (`file:line:col: error: ...` with its continuation l
 `column`, `message`, `member` (the PR whose squash commit last touched the file) and `commit`. Lake's
 errors for a module it could not read, which carry no line, are recorded at line 1, column 0: an
 importer's `error: TauCeti/A.lean: bad import 'TauCeti.B'`, and a missing source file (`no such file or
-directory` after the module's `Running` job line), attributed to the member that deleted it. The agent
+directory` after the module's `Running` job line), attributed to the member that deleted it. The
+missing file's entry may have `moved`, the same text as the prompt's on which commit moved or deleted
+it and where to; it is left out when no commit did, when the lookup fails, or once the build's lookups
+have taken 20 s in total (`git` is then killed). The agent
 is launched at the first error, or when the build ends, whichever comes first, with a "Build in
 progress" section before the verification advice: the build is running in the background, its log and
 error list are at those paths and grow, modules that have already failed may be edited now, no `lake
