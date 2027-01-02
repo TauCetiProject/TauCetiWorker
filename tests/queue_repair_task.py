@@ -6214,7 +6214,10 @@ exit 1
         self.assertIn("moved this file to `TauCeti/Old/Basic.lean`", old["moved"])
         self.assertIn("deleted this file", gone["moved"])
         self.assertNotIn("moved", never)
-        finding = {"path": "TauCeti/Imp1.lean", "message": "missing project import TauCeti.Never: expected it"}
+        finding = {
+            "path": "TauCeti/Imp1.lean",
+            "message": "missing project import TauCeti.Never: expected TauCeti/Never.lean in",
+        }
         line = repair.compiler_error_line(build.worktree, build.chain, finding)
         self.assertEqual(line, f"- `TauCeti/Imp1.lean` (PR #1's commit `{build.chain[0].sha[:12]}` modifies this file)")
 
@@ -6683,6 +6686,61 @@ class ErrorParsing(unittest.TestCase):
                 f"{importer}`TauCeti/Gone.lean` (PR #2's commit `{chain[1].sha[:12]}` deleted this file)",
             ],
         )
+        quoted = {
+            "path": "TauCeti/Imp.lean",
+            "message": "missing project import TauCeti.Gone.«B-C»: expected TauCeti/Gone/B-C.lean in",
+        }
+        self.assertNotIn("missing", repair.compiler_error_line(repo, chain, quoted), "not TauCeti/Gone.lean")
+
+    def test_a_removal_is_followed_until_a_path_the_batch_has(self):
+        """The new path may be gone as well: moved again by the base or by a member, or deleted. Every git
+        call has the caller's deadline."""
+        repo = scratch(self, "moves-")
+        sh(repo, "init", "--quiet", "-b", "main")
+        sh(repo, "config", "user.name", "Fixture")
+        sh(repo, "config", "user.email", "fixture@example.invalid")
+        names = ("Twice", "Poincaré", "Lost", "Back")
+        lean = {n: "".join(f"theorem {n.lower()}{i} : True := trivial\n" for i in range(9)) for n in names}
+        commit(repo, "add", {f"TauCeti/{n}.lean": text for n, text in lean.items()})
+
+        def move(message: str, old: str, new: str | None, files: dict[str, str] | None = None) -> str:
+            text = (repo / f"TauCeti/{old}.lean").read_text()
+            sh(repo, "rm", "--quiet", f"TauCeti/{old}.lean")
+            return commit(repo, message, {**({f"TauCeti/{new}.lean": text} if new else {}), **(files or {})})
+
+        def member(number: int) -> str:
+            return f"pr {number} (#{number})\n\nSource-PR: {PROJECT}#{number}\nAccepted-Head: {'a' * 40}"
+
+        shas = {n: move(f"move {n}", n, f"{n}/A") for n in names}
+        base = move("move Twice again", "Twice/A", "Twice/B")
+        move(member(1), "Poincaré/A", "Poincaré/B", {"TauCeti/Back.lean": lean["Back"]})
+        move(member(2), "Lost/A", None)
+        chain = repair.read_chain(repo, base, sh(repo, "rev-parse", "HEAD"))
+        none = "no commit of this batch modifies this file; "
+
+        def first(name: str) -> str:
+            at = f"the base's commit `{shas[name][:12]}` (move {name})"
+            new = f"`TauCeti/{name}/A.lean`"
+            return f"{at} moved this file to {new}, below this batch; {new} is missing too "
+
+        deadline = time.monotonic() + 600
+        with patch.object(repair, "git", side_effect=repair.git) as calls:
+            texts = [repair.removal_text(repo, chain, f"TauCeti/{n}.lean", deadline) for n in names]
+            one = repair.removal_text(repo, chain, "TauCeti/Twice.lean", deadline, moves=1)
+        self.assertEqual(
+            texts,
+            [
+                f"{none}{first('Twice')}({none}the base's commit `{base[:12]}` (move Twice again) moved this file to "
+                "`TauCeti/Twice/B.lean`, below this batch)",
+                f"{none}{first('Poincaré')}(PR #1's commit `{chain[0].sha[:12]}` moved this file to `TauCeti/Poincaré/B.lean`)",
+                f"{none}{first('Lost')}(PR #2's commit `{chain[1].sha[:12]}` deleted this file)",
+                None,
+            ],
+        )
+        self.assertEqual(one, f"{none}{first('Twice')}".rstrip())
+        # `-c` is diff-tree's, before the subcommand.
+        self.assertEqual({c.args[1] for c in calls.call_args_list}, {"ls-tree", "rev-list", "-c", "log"})
+        self.assertEqual({c.kwargs.get("deadline") for c in calls.call_args_list}, {deadline})
 
 
 class Records(unittest.TestCase):

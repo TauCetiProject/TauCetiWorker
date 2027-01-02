@@ -154,8 +154,9 @@ DIAGNOSTIC_KINDS = {
 LOCATION = re.compile(r"^(?P<path>\S+?\.lean):(?P<line>\d+):(?P<column>\d+):?\s*(?P<rest>.*)$", re.S)
 # Lake's errors for a module it could not read, which name no line (``diagnostics.parse_log``).
 UNLOCATED_REASONS = ("bad_import", "missing_source")
-# Staging's import-header preflight, on the importer: ``missing project import TauCeti.B: expected ...``.
-MISSING_IMPORT = re.compile(r"missing project import (TauCeti(?:\.[\w']+)+)")
+# Staging's import-header preflight, on the importer: ``missing project import TauCeti.B: expected
+# TauCeti/B.lean in ...``.
+MISSING_IMPORT = re.compile(r"missing project import \S+: expected (TauCeti/\S+\.lean)")
 
 
 def findings_from_diagnostics(entries: list | dict | None) -> dict:
@@ -1807,46 +1808,61 @@ def _owner_text(owners: list[int], chain: list[ChainCommit]) -> str:
     return " and ".join(named) + " modify this file"
 
 
-def _removal(clone: Path, parent: str, sha: str, path: str, deadline: float | None = None) -> str | None:
-    """How ``sha`` removed ``path`` against ``parent``: ``moved this file to `new` `` for an exact rename,
-    Git's guess with its similarity for an inexact one, or ``deleted this file``; None when it did not
-    remove it."""
+def _removal(clone: Path, parent: str, sha: str, path: str, deadline: float | None = None) -> tuple[str, str]:
+    """How ``sha`` removed ``path`` against ``parent``, and the new path if Git has one: ``moved this file to
+    `new` `` for an exact rename, Git's guess with its similarity for an inexact one, or ``deleted this
+    file``. Both are empty when it did not remove it."""
     args = ("diff-tree", "-r", "-M", "--name-status", "--no-commit-id", parent, sha)
-    out = git(clone, *args, check=False, deadline=deadline)
+    # Paths as they are, not quoted when they have a letter outside ASCII.
+    out = git(clone, "-c", "core.quotePath=false", *args, check=False, deadline=deadline)
     for row in out.splitlines():
         fields = row.split("\t")
         if len(fields) == 3 and fields[0].startswith("R") and fields[1] == path:
             if fields[0] == "R100":
-                return f"moved this file to `{fields[2]}`"
+                return f"moved this file to `{fields[2]}`", fields[2]
             similar = f"{int(fields[0][1:])}% similar, not an exact match"
-            return f"removed this file, which Git records as renamed to `{fields[2]}` ({similar})"
+            return f"removed this file, which Git records as renamed to `{fields[2]}` ({similar})", fields[2]
         if len(fields) == 2 and fields[0] == "D" and fields[1] == path:
-            return "deleted this file"
-    return None
+            return "deleted this file", ""
+    return "", ""
 
 
-def removal_text(clone: Path, chain: list[ChainCommit], path: str, deadline: float | None = None) -> str | None:
+def removal_text(
+    clone: Path, chain: list[ChainCommit], path: str, deadline: float | None = None, moves: int = 3
+) -> str | None:
     """Who removed a module that has no source: the last commit of the batch that moved or deleted it, or
     else the commit of the batch's base that did. None when neither is found, as for a module that never
-    existed. Git is killed at ``deadline``, which covers all its calls."""
-    if not chain:
+    existed, and when the batch's tip has the file. A new path that the tip lacks is said to be missing too,
+    with who removed it, for up to ``moves`` moves. Git is killed at ``deadline``, which covers all its
+    calls."""
+
+    def at_tip(file: str) -> bool:
+        return bool(git(clone, "ls-tree", "--name-only", chain[-1].sha, "--", file, deadline=deadline))
+
+    def onward(new: str) -> str:
+        if not new or at_tip(new):
+            return ""
+        later = removal_text(clone, chain, new, deadline, moves - 1) if moves > 1 else None
+        return f"; `{new}` is missing too" + (f" ({later})" if later else "")
+
+    if not chain or at_tip(path):
         return None
     owners = owners_of(clone, chain, path, deadline)
     for commit in reversed(chain):
         if commit.pr is None or commit.pr not in owners:
             continue
-        removal = _removal(clone, commit.parent, commit.sha, path, deadline)
+        removal, new = _removal(clone, commit.parent, commit.sha, path, deadline)
         if removal:
-            return f"PR #{commit.pr}'s commit `{commit.sha[:12]}` {removal}"
+            return f"PR #{commit.pr}'s commit `{commit.sha[:12]}` {removal}{onward(new)}"
     args = ("log", "-1", "--diff-filter=D", "--format=%H%x00%s", chain[0].parent, "--", path)
     found = git(clone, *args, check=False, deadline=deadline).strip()
     if "\x00" not in found:
         return None
     sha, subject = found.split("\x00", 1)
-    removal = _removal(clone, f"{sha}^", sha, path, deadline) if sha else None
+    removal, new = _removal(clone, f"{sha}^", sha, path, deadline)
     if removal:
-        text = _owner_text(owners, chain)
-        return f"{text}; the base's commit `{sha[:12]}` ({subject[:120]}) {removal}, below this batch"
+        text = f"{_owner_text(owners, chain)}; the base's commit `{sha[:12]}` ({subject[:120]})"
+        return f"{text} {removal}, below this batch{onward(new)}"
     return None
 
 
@@ -1862,9 +1878,8 @@ def compiler_error_line(clone: Path, chain: list[ChainCommit], error: dict) -> s
     else:
         owner = _owner_text(owners_of(clone, chain, file), chain)
         if absent := MISSING_IMPORT.search(str(error.get("message") or "")):
-            source = module_to_path(absent[1])
-            if removed := removal_text(clone, chain, source):
-                owner += f"); missing `{source}` ({removed}"
+            if removed := removal_text(clone, chain, absent[1]):
+                owner += f"); missing `{absent[1]}` ({removed}"
     return f"- `{where}` ({owner})"
 
 

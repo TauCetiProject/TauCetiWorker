@@ -670,7 +670,8 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    for a module it could not read keep Lake's message (`bad import 'TauCeti.B'`, `no such file or
    directory`), and a missing source names the member, or else the base's commit, that moved or
    deleted it, and where to, as does staging's import-header finding for the module it misses; a
-   rename that is not exact is given as Git's record, with its similarity), the result the queue
+   rename that is not exact is given as Git's record, with its similarity, and a new path that the
+   batch lacks too is followed in the same way), the result the queue
    expects (a linear chain on `onto` with one commit per PR in the same order, each keeping its
    `Source-PR:` and `Accepted-Head:` trailers and its ` (#N)` subject suffix; the queue
    reads it from the worktree, validates it and runs CI itself, so there is
