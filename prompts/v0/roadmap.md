@@ -50,6 +50,15 @@ Once you have settled on a target, derive a short stable id for it and claim it 
   existing Lean or Mathlib type, put declarations in that type's existing namespace (e.g. root
   `Set` or `RingEquiv`), as required by the naming rubric; do not nest it under `TauCeti`.
   Classic `import Mathlib...` syntax is simplest.
+- Import privately by default: write `import X`, not `public import X`, unless something from `X`
+  appears in this file's public part: a statement or signature (of a theorem, a `def`, a
+  `structure` or its fields), or the body of an `@[expose]` definition, an `abbrev` or an
+  `instance`. Proofs, other `def` bodies and `private` declarations can use a private import. When
+  a private import is not enough, Lean says so at that statement (`Unknown identifier`, or
+  `failed to synthesize` for an instance): make that one import public. A private import is not
+  passed on to the files that import yours, so when `X` changes only the files importing it
+  directly are rebuilt, not everything downstream. For the same reason, a file imports each
+  module it uses itself, even when another of its imports imports it privately.
 - **Never write to the roadmaps.** Do not open a PR or an issue in `TauCetiProject/TauCetiRoadmap`. Choose a target supported by an existing roadmap; if none is suitable, finish without opening a PR.
 - Aim for ~500–1200 lines of genuine, non-vacuous content. A shorter PR that closes a milestone beats a longer peripheral one, and smaller-but-green beats bigger-but-broken. No tautologies, no `True`-placeholder fields, no vacuous definitions. Follow Mathlib naming/docstring conventions, and never silence a linter or use `set_option`.
 - Must build green AND pass the axiom audit (allowlist: `propext`, `Classical.choice`, `Quot.sound`; no `sorry`/`native_decide`/new axioms/`maxHeartbeats`).
