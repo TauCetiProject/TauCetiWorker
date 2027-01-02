@@ -421,6 +421,7 @@ class SurveyBoards(unittest.TestCase):
             "TAUCETI_SCOREBOARD_SIGNERS": "reviewer",
             "TAUCETI_GITHUB_SHARED_DIR": str(self.root / "shared"),
             "GH_TOKEN": "fixture",
+            "TAUCETI_GITHUB_CACHE_BYPASS": "0",
         }
         patch = mock.patch.dict(os.environ, environment)
         patch.start()
@@ -533,6 +534,122 @@ class SurveyBoards(unittest.TestCase):
                 self.assertEqual(answers.count("fresh"), settled)
                 self.assertEqual(answers.count("deferred"), 5 - settled)
         self.assertEqual(sorted(self.reads), [1, 2, 3, 4, 5])
+
+    def test_a_host_logged_in_through_gh_alone_keeps_answers_and_is_bounded_too(self):
+        from tauceti_worker import github_transport
+
+        self.comments = {pr: [self.board(1, "outsider" if pr == 1 else "reviewer")] for pr in range(1, 6)}
+        with mock.patch.object(self.review_state, "SIGNED_BOARD_READS_PER_PASS", 2):
+            os.environ.pop("GH_TOKEN")  # setUp's patch restores the environment
+            os.environ.pop("GITHUB_TOKEN", None)
+            self.assertIsNone(github_transport.scope())
+            # Each pass is a new worker, as each round of a loop is: only the host's answers carry over.
+            for name, deferred in (("one", 3), ("two", 1), ("three", 0), ("four", 0)):
+                state = self.worker(name)
+                self.survey(state)
+                answers = [state.gh_meta(pr).provenance for pr in self.comments]
+                self.assertEqual(answers.count("deferred"), deferred)
+                self.assertEqual(answers[0], "missing")
+        self.assertEqual(sorted(self.reads), [1, 2, 3, 4, 5])
+        # A PR that changed is asked again, and only that one.
+        self.comments[1].append(self.board(2, "reviewer"))
+        self.changed[1] = "t1"
+        self.survey(state)
+        self.assertEqual(state.ledger_clean_head(1), self.HEAD)
+        self.assertEqual(state.gh_meta(2).provenance, "fresh")
+        self.assertEqual(self.reads[5:], [1])
+
+    def classify(self, prs, stages, count=0):
+        """One survey by a new worker of `prs` ({number: (author, label, build state, day changed)})."""
+        import importlib
+
+        from tauceti_worker.survey_facts import CONTRACT, summarize
+
+        survey = importlib.import_module("tauceti_worker.survey")
+        rows = []
+        for number, (author, label, build, day) in prs.items():
+            facts = {**summarize(self.comments[number], []), "issue_complete": True, "review_complete": True}
+            facts.pop("meta_author", None)
+            pr = {
+                "number": number,
+                "author": {"login": author},
+                "headRefOid": self.HEAD,
+                "headRepositoryOwner": {"login": author},
+                "labels": [{"name": label}],
+                "statusCheckRollup": [{"context": "build", "state": build}],
+                "updatedAt": f"2026-12-{day:02d}T00:00:00Z",
+            }
+            rows.append({"contract": CONTRACT, "pr": pr, "review": facts})
+        state = self.worker()
+        with (
+            mock.patch.object(survey, "me", return_value="worker"),
+            mock.patch.object(survey, "can_push", return_value=False),
+            mock.patch("tauceti_worker.github_state.read_survey", return_value=(True, rows)),
+        ):
+            return survey.survey(state.cfg, state.gh, state, SimpleNamespace(read=lambda _: count), stages=stages)
+
+    def test_the_cache_cleanup_reaches_the_answers_of_a_host_logged_in_through_gh_alone(self):
+        from tauceti_worker.read_cache import prune_read_cache
+
+        os.environ.pop("GH_TOKEN")  # setUp's patch restores the environment
+        os.environ.pop("GITHUB_TOKEN", None)
+        self.comments = {pr: [self.board(1, "reviewer")] for pr in range(1, 6)}
+        state = self.worker()
+        self.survey(state)
+        for pr in self.comments:
+            state.gh_meta(pr)
+        cache = self.root / "shared" / "cache"
+        self.assertEqual(len(list(cache.glob("*/*.json"))), 5)
+        prune_read_cache(cache, max_files=2)
+        self.assertEqual(len(list(cache.glob("*/*.json"))), 2)
+
+    def test_each_token_keeps_its_own_answers(self):
+        self.comments = {1: [self.board(1, "reviewer")]}
+        for token, reads in (("fixture", 1), ("another", 2), ("fixture", 2)):
+            with mock.patch.dict(os.environ, {"GH_TOKEN": token}):
+                state = self.worker()
+                self.survey(state)
+                self.assertEqual(state.gh_meta(1).provenance, "fresh")
+            self.assertEqual(len(self.reads), reads)
+
+    def test_a_survey_settles_the_prs_awaiting_review_first_then_new_changes_and_others_in_turn(self):
+        prs = {
+            1: ("author", "awaiting-author", "SUCCESS", 3),
+            2: ("author", "ready-to-merge", "SUCCESS", 2),
+            3: ("author", "awaiting-review", "SUCCESS", 4),
+            4: ("author", "awaiting-author", "SUCCESS", 1),
+            5: ("author", "awaiting-review", "SUCCESS", 5),
+        }
+        self.comments = {number: [self.board(1, "outsider")] for number in prs}
+        drawn = mock.patch("random.sample", lambda rest, count: rest[::-1])  # "random" draws the oldest
+        with drawn, mock.patch.object(self.review_state, "SIGNED_BOARD_READS_PER_PASS", 1):
+            for _ in prs:
+                found = self.classify(prs, ["review"])
+        self.assertEqual(self.reads, [3, 5, 1, 4, 2])
+        self.assertEqual([c.pr for c in found.reviewable.actionable], [1, 2, 3, 4, 5])
+        with drawn:  # every counter at 1,000: review errors are capped
+            found = self.classify(prs, ["review"], count=1000)
+        self.assertEqual(found.review_capped, [1, 2, 3, 4, 5])
+
+    def test_a_backlog_of_reviews_does_not_keep_the_workers_own_red_pr_from_fix(self):
+        prs = {number: ("author", "awaiting-review", "SUCCESS", number) for number in (1, 2, 3)}
+        prs[4] = ("worker", "awaiting-author", "FAILURE", 9)
+        self.comments = {number: [self.board(1, "reviewer")] for number in prs}
+        self.comments[4] = [self.board(1, "reviewer", "blocking_request")]
+        with mock.patch.object(self.review_state, "SIGNED_BOARD_READS_PER_PASS", 2):
+            found = self.classify(prs, ["review", "fix"])
+        self.assertEqual([c.pr for c in found.needs_fix.actionable], [4])
+        self.assertEqual(self.reads, [4, 1])
+
+    def test_a_host_that_bypasses_the_cache_is_not_bounded(self):
+        self.comments = {pr: [self.board(1, "reviewer")] for pr in (1, 2, 3)}
+        state = self.worker()
+        with (
+            mock.patch.object(self.review_state, "SIGNED_BOARD_READS_PER_PASS", 1),
+            mock.patch.dict(os.environ, {"TAUCETI_GITHUB_CACHE_BYPASS": "1"}),
+        ):
+            self.survey(state)
+            self.assertEqual([state.gh_meta(pr).provenance for pr in self.comments], ["fresh"] * 3)
 
     def test_an_unreadable_pr_is_a_failed_read_and_is_asked_again(self):
         self.comments = {1: None}

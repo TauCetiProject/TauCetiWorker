@@ -442,6 +442,11 @@ class ReviewState:
         key = ["signed-board", getattr(self.gh, "repo", ""), pr, board, self._signed_by(signers), clock]
         # Spread the rechecks: the answers of a host's first passes were all kept within minutes.
         recheck = SIGNED_BOARD_RECHECK_S * (1 + pr % 97 / 97) if clock else SBCACHE_TTL
+        # gh's credential store gives no cache identity, and a read without one is never kept: every
+        # survey would read every board again. The answer is about comments whose board the survey
+        # facts already gave this account, so those hosts keep it under one shared name, in the form
+        # of a credential's: the cache cleanup (read_cache.py) enters no other directory.
+        identity = cache_identity() or hashlib.sha256(b"gh-login").hexdigest()
 
         def settle():
             comments, _ = self._issue_comments(pr)
@@ -454,17 +459,17 @@ class ReviewState:
 
         try:
             with read_context(cache_only=True):
-                answer = shared_read(key, settle, ttl=recheck, immutable=True)
+                answer = shared_read(key, settle, ttl=recheck, identity=identity, immutable=True)
         except CacheOnlyMiss:
             if self._budget is not None:
                 self._budget.deferred.add(pr)
                 raise _Deferred from None
-            # A worker with no cache identity keeps nothing, so a cap would never let it catch up.
-            if cache_identity() is not None:
-                if self._signed_reads >= SIGNED_BOARD_READS_PER_PASS:
-                    raise _Deferred from None
-                self._signed_reads += 1
-            answer = shared_read(key, settle, ttl=recheck, immutable=True)
+            # A host told to bypass the cache keeps nothing, so a cap would never let it catch up.
+            bypass = os.environ.get("TAUCETI_GITHUB_CACHE_BYPASS") == "1"
+            if self._signed_reads >= SIGNED_BOARD_READS_PER_PASS and not bypass:
+                raise _Deferred from None
+            self._signed_reads += 1
+            answer = shared_read(key, settle, ttl=recheck, identity=identity, immutable=True)
         if answer.get("same"):
             return self._meta(meta, "fresh")
         if answer["meta"] is None:

@@ -1837,7 +1837,22 @@ def classify_survey(
     if deep and enabled & {"review", "fix"}:
         _report_progress(progress, "checking review state")
     scope = peer_claims.scope_of(gh)
-    for p in nondraft if "review" in enabled else []:
+    # A pass may read only so many boards to learn who posted them (SIGNED_BOARD_READS_PER_PASS). The
+    # PRs the fix step below asks about come first, whatever their build: an account with hundreds of
+    # them starts reviews a few passes later on a new host. Then those awaiting review. The rest
+    # alternate between the newest changed, where new work is, and a random one: when more PRs change
+    # than a pass can read, each of the others still gets its turn.
+    fixing = deep and "fix" in enabled
+    if fixing and "review" in enabled:
+        for p in tended:
+            if history_ready(p):
+                rs.gh_meta(p.number)
+    by_change = sorted(nondraft, key=lambda p: p.updated_at or "")
+    rest = [p for p in reversed(by_change) if "awaiting-review" not in p.labels]
+    by_need = [p for p in by_change if "awaiting-review" in p.labels]
+    by_need += [p for pair in zip(rest, random.sample(rest, len(rest)), strict=True) for p in pair]
+    by_need = {p.number: p for p in by_need}.values()  # each once, at its first place
+    for p in by_need if "review" in enabled else []:
         if {label.lower() for label in p.labels} & {"hold", "wip", "human", "on-hold"}:
             continue
         if not review_ready(p) or (p.number, p.head_oid) in pending:
@@ -1943,8 +1958,12 @@ def classify_survey(
         if age is not None and age < CONTEST_CLAIM_TTL:
             continue
         file_contest(p, reply, m)
+    listed = {p.number: place for place, p in enumerate(nondraft)}
+    for found in (sv.reviewable.actionable, sv.reviewable.suppressed):
+        found.sort(key=lambda c: listed[c.pr])  # as listed, whatever order the boards were read in
+    sv.review_capped.sort(key=listed.__getitem__)
 
-    if deep and "fix" in enabled:
+    if fixing:
         # 3) fix: tended (ours or bot-authored), reviewed-at-head, latest rubric blocking, under
         #    budgets. Bump PRs get reviewed like any other, so a blocking rubric on one is ours to fix
         #    (orthogonal to the bump stage, which only adapts a RED build). Every tended PR that is NOT

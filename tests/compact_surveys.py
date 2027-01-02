@@ -122,7 +122,11 @@ with tempfile.TemporaryDirectory() as tmp:
             issues[1][0]["user"] = {"login": author}
             calls.clear()
             with (
-                patch.dict(os.environ, {"TAUCETI_SCOREBOARD_SIGNERS": "reviewer"}),
+                # A host keeps who posted a board; each author is a host that has not asked yet.
+                patch.dict(
+                    os.environ,
+                    {"TAUCETI_SCOREBOARD_SIGNERS": "reviewer", "TAUCETI_GITHUB_SHARED_DIR": str(Path(tmp) / author)},
+                ),
                 patch("tauceti_worker.github_state.read_survey", return_value=(True, compact)),
             ):
                 state = ReviewState(cfg, gh)

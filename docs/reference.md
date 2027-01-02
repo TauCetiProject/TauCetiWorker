@@ -399,11 +399,13 @@ hourly reset, in the `gh` wrapper, the loop and stage pauses, add a random delay
 `TAUCETI_GH_RESET_JITTER` seconds so the fleet does not wake together.
 
 Complete open-PR inventories share a 15-second cache; comment histories and permission reads
-share a 30-second cache. Keys include credential fingerprints and PR revision hints. Per-key
-file locks coalesce concurrent misses. Failed or incomplete histories never enter the cache.
-Writes invalidate cached reads. Dispatch checks, progress checks, engine ownership/claim checks,
-and reaction leases remain live. Child rounds reuse verified identity for up to an hour under
-the same credential; fresh named selection still verifies the token.
+share a 30-second cache. Keys include credential fingerprints and PR revision hints, so without a
+token variable these reads are not kept. The exception is who posted each scoreboard, which a
+reviewer's worker needs: on such a host all `gh` logins share those answers. Per-key file locks
+coalesce concurrent misses. Failed or incomplete histories never enter the cache. Writes invalidate
+cached reads. Dispatch checks, progress checks, engine ownership/claim checks, and reaction leases
+remain live. Child rounds reuse verified identity for up to an hour under the same credential; fresh
+named selection still verifies the token.
 
 Issue comments, inline thread histories and reaction reads use paginated GraphQL, preserving
 REST comment IDs, bot logins and reply links. Host review-engine complete-history REST commands are
@@ -629,7 +631,7 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_GH_RESET_JITTER` | `120` | Maximum random delay (seconds) added to a wait for a GitHub quota reset. |
 | `TAUCETI_GITHUB_SHARED_DIR` | `state/github-shared` | Stable cross-worker cache, quota state, host gh wrapper and HTTP accounting directory. |
 | `TAUCETI_SHARED_ATTEMPTS_DIR` | _(unset)_ | Directory holding the repair attempt budgets for every worker that names it, in place of each worker's own state. See [shared attempt budgets](#shared-attempt-budgets). |
-| `TAUCETI_GITHUB_CACHE_BYPASS` | _(unset)_ | Set to `1` to bypass shared cached reads for diagnosis. |
+| `TAUCETI_GITHUB_CACHE_BYPASS` | _(unset)_ | Set to `1` to bypass shared cached reads for diagnosis. A reviewer's worker then reads the comments of every PR with a board whose author the survey does not name, thousands on Tau Ceti, again in every pass. |
 | `TAUCETI_META_TTL` | `120` | How long a cached scoreboard stays fresh (seconds). |
 | `TAUCETI_INCIDENTS_DIR` | _(unset)_ | Directory, shared by a fleet's workers, for [incident records](incidents.md): a `rebase`, `fix`, or `fix-ci` round that left nothing on GitHub writes the agent's final message there, and a spent attempt budget is noted once per head. Unset writes nothing. |
 | `TAUCETI_HOLD_DECLINED` | _(unset)_ | `1` keeps a stage off a pull request head that such a `declined` record names, until the head moves or the record is deleted. Needs `TAUCETI_INCIDENTS_DIR`. |
