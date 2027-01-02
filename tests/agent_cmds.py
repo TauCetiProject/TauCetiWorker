@@ -11,6 +11,7 @@ import sys
 import tempfile
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
@@ -47,6 +48,8 @@ check(
         'model_reasoning_summary="detailed"',
         "-c",
         "show_raw_agent_reasoning=false",
+        "-c",
+        "background_terminal_max_timeout=3600000",
         "--sandbox",
         "danger-full-access",
         "--skip-git-repo-check",
@@ -55,6 +58,63 @@ check(
 )
 assert "OPENAI_API_KEY" not in env, "codex env must drop OPENAI_API_KEY (bills the ChatGPT plan)"
 print("[OK ] codex env drops OPENAI_API_KEY")
+
+# A resumed turn (the queue's follow-ups) gets the same configuration, for a prompt in argv and on stdin.
+for name, prompt in (("argv", P), ("stdin", "x" * (tc.agents.PROMPT_ARGV_LIMIT + 1))):
+    with tempfile.TemporaryDirectory() as td, patch.object(tc.agents, "run_agent_proc", return_value=0) as run:
+        tc.agents.run_agent_host(
+            Path(td), prompt, "codex", Path(td) / "logs", resume="thread-1", cache_note=False, host_caches=False
+        )
+    check(
+        f"codex resume, prompt in {name}",
+        run.call_args.args[0],
+        [
+            "codex",
+            "exec",
+            "resume",
+            "--json",
+            "--model",
+            "gpt-6.2-sol",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "-c",
+            'model_reasoning_effort="high"',
+            "-c",
+            'model_reasoning_summary="detailed"',
+            "-c",
+            "show_raw_agent_reasoning=false",
+            "-c",
+            "background_terminal_max_timeout=3600000",
+            "thread-1",
+            P if name == "argv" else "-",
+        ],
+    )
+
+# The wait follows the smaller of the command limit and the remaining round time.
+for command_limit, remaining, expected in ((3600, 7200, 3600000), (3600, 1800, 1800000), (900, 7200, 900000)):
+    with (
+        patch.dict(
+            os.environ,
+            {"TAUCETI_ROUND_DEADLINE": str(1700000000 + remaining), "TAUCETI_SHELL_LIMIT_SECONDS": str(command_limit)},
+        ),
+        patch.object(tc.agents.time, "time", return_value=1700000000.0),
+    ):
+        a, budget_env = tc.host_agent_argv(P, "codex")
+        texts = []
+        for helper in ("0", "1"):
+            with patch.dict(os.environ, {"TAUCETI_VERIFY_HELPER": helper}):
+                texts.append(tc.agents.local_verification("ordinary"))
+        inner = tc.agent_inner_cmd("codex")
+    check(
+        f"codex wait with limit={command_limit}, remaining={remaining}",
+        next((arg for arg in a if arg.startswith("background_terminal_max_timeout=")), None),
+        f"background_terminal_max_timeout={expected}",
+    )
+    check("codex environment has the same budget", budget_env["BASH_MAX_TIMEOUT_MS"], str(expected))
+    assert f"background_terminal_max_timeout={expected}" in inner, inner
+    for text in texts:
+        assert f'`write_stdin` with `chars=""` and `yield_time_ms={expected}`' in text, text
+        assert f"call `wait` with that `cell_id` and `yield_time_ms={expected}`" in text, text
+
 
 a, env = tc.host_agent_argv(P, "claude")
 check(
@@ -500,7 +560,8 @@ check(
     tc.agent_inner_cmd("codex"),
     "env OPENAI_API_KEY= ANTHROPIC_API_KEY= codex exec --json --model gpt-6.2-sol "
     "-c 'model_reasoning_effort=\"high\"' -c 'model_reasoning_summary=\"detailed\"' "
-    "-c show_raw_agent_reasoning=false --sandbox danger-full-access --skip-git-repo-check "
+    "-c show_raw_agent_reasoning=false -c background_terminal_max_timeout=3600000 "
+    "--sandbox danger-full-access --skip-git-repo-check "
     '"$(cat /opt/round/prompt.txt)"',
 )
 check(

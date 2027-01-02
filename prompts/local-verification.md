@@ -39,8 +39,8 @@ shorter tool timeout. Compiler capacity waits count toward wall time; do not imp
 timeout or start a second verification while the first is running. If a build or verification is
 stopped at the limit, run it again: Lake keeps what it built and phase receipts keep what passed. The
 verification stops itself two minutes before the limit and ends with `local-checks: exit 124
-(incomplete; rerun to continue)`; run it again the same way. If Codex returns a session ID,
-wait on that session with write_stdin until it exits. If piping output, use `set -o pipefail`.
+(incomplete; rerun to continue)`; run it again the same way. __CODEX_WAIT__
+If piping output, use `set -o pipefail`.
 After a failure, repair it with targeted builds and rerun the failing phase (`sources`, `axioms`,
 `module-system`, `style`, `environment` or `shim-expiry`) as needed, then run the full
 verification once more before pushing. Repeat successful checks only if their inputs changed. Push work when it is ready: anything unpushed is

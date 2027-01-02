@@ -109,6 +109,7 @@ RUN_STDLIB=(
   repair_parallel_fold.py
   round_storage.py
   shared_mathlib.py
+  shared_mathlib_seed.py
   agent_cmds.py
   agent_transcript.py
   auto_stage_priority.py
@@ -283,6 +284,7 @@ RUN_STDLIB=(
   import_repair.py
   scoped_repair_route.py
   rebase_budget.py
+  shared_attempts.py
   review_sync_failure.py
   quota_claude_bootstrap.py
   quota_claude_windows.py

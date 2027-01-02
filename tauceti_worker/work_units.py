@@ -110,10 +110,15 @@ from .constants import (
     CONTEST_CLAIM_TTL,
     EX_CLAIM_COLLISION,
     EX_NOPROGRESS,
+    MAX_BUMP_ATTEMPTS,
+    MAX_BUMP_PR_ATTEMPTS,
+    MAX_CI_ATTEMPTS,
     MAX_CI_PR_ATTEMPTS,
     MAX_FIX_ATTEMPTS,
     MAX_FIX_ROUNDS_WITHOUT_APPROVAL,
     MAX_INFRA_REFUNDS,
+    MAX_LINT_REPAIR_ATTEMPTS,
+    MAX_LINT_REPAIR_PR_ATTEMPTS,
     MAX_REBASE_ATTEMPTS,
     MAX_REVIEW_ERRORS,
     OPENROUTER_MODELS,
@@ -166,15 +171,18 @@ from .round import RENEW_TIMEOUT_S, Claims, RoundContext
 from .runtime_status import atomic_json, report_failure, report_runtime, runtime_snapshot
 from .survey import (
     TARGET_MARKER_RE,
+    AttemptsUnavailable,
     Candidate,
     Counters,
     PRInfo,
-    RebaseBudgetUnavailable,
     Survey,
     age_spread,
     bump_prs,
     bust_progress_cache,
     cascade,
+    charge_attempts,
+    checkpoint_counters,
+    completed_attempts,
     fix_disposition,
     own_branch,
     owns_author,
@@ -184,8 +192,10 @@ from .survey import (
     progress_argv,
     progress_flags_reason,
     progress_poll_wait,
+    restore_counters,
     review_cap_close_key,
     review_error_key,
+    settle_counters,
     spread_candidates,
     survey,
 )
@@ -1476,8 +1486,9 @@ def log_round_file_changes(cfg: Config, pre_head: str | None) -> None:
 
 def note_spent_budgets(w: Worker, sv: Survey, opts: RoundOpts) -> None:
     """Leave a `budget-spent` record for each repair candidate the survey suppressed with its
-    attempts used up, within the round's `--pr` scope and not under `--dry-run`. A candidate held
-    back because its attempt count could not be read has not spent anything and is not recorded."""
+    attempts used up, within the round's `--pr` scope and not under `--dry-run`. A candidate whose
+    attempt count could not be read, by the survey or here, is not recorded, nor is one whose shared
+    budget is not spent in completed attempts."""
     if incidents.directory() is None or opts.dry_run:
         return
     targets = frozenset(getattr(opts, "prs", ()) or ())
@@ -1487,12 +1498,42 @@ def note_spent_budgets(w: Worker, sv: Survey, opts: RoundOpts) -> None:
                 continue
             repository, repository_id = _incident_source(w, c)
             if (not targets or c.pr in targets) and not incidents.declined(stage, c.pr, c.head, repository):
-                detail = f"{c.reason}; {c.attempts}/{c.budget} attempts used"
+                try:
+                    used = _spent_attempts(stage, w, c)
+                except AttemptsUnavailable as error:
+                    log(f"  {stage} #{c.pr}: {error}; not recording a spent budget")
+                    continue
+                if not used:
+                    continue
+                detail = f"{c.reason}; {used[0]}/{c.budget} attempts used"
                 if stage == "fix-ci":
-                    detail += f" at this head, {w.counters.read(f'ci-pr-{c.pr}')}/{MAX_CI_PR_ATTEMPTS} on the PR"
+                    detail += f" at this head, {used[1]}/{MAX_CI_PR_ATTEMPTS} on the PR"
                 incidents.note_budget_spent(
                     stage, c.pr, c.head, detail, repository=repository, repository_id=repository_id
                 )
+
+
+def _spent_attempts(stage: str, w: Worker, c: Candidate) -> tuple[int, ...]:
+    """The attempts used at `c`'s head and, for fix-ci, on its PR; empty when no budget of `c` is spent.
+
+    The survey's counts are enough for a worker's own budget. Shared counters may have moved since: a peer
+    refunded an attempt or recorded a checkpoint that renews the rebase budget, or an operator reset it. An
+    attempt still in progress may be refunded yet. So they are counted again, in completed attempts and all
+    at one moment."""
+    head = c.head[:12]
+    names = {
+        "rebase": (c.rebase_budget_key,),
+        "fix": (f"fix-{c.pr}-{head}",),
+        "fix-ci": (f"ci-{c.pr}-{head}", f"ci-pr-{c.pr}"),
+    }[stage]
+    shares = getattr(w.counters, "shares", None)
+    if not shares or not shares(names[0]):
+        return (c.attempts, *(w.counters.read(name) for name in names[1:]))
+    renewable = stage == "rebase" and not c.rebase_handoff
+    completed = w.counters.completions(names, rebase_pr=c.pr if renewable else None)
+    used = tuple(completed[name] for name in names)
+    limits = (c.budget, MAX_CI_PR_ATTEMPTS)
+    return used if any(count >= limit for count, limit in zip(used, limits, strict=False)) else ()
 
 
 def _incident_source(w, c) -> tuple:
@@ -1942,7 +1983,11 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
             through = meta.data.get("replies_through")
             through = through if isinstance(through, int) else 0
             pending_contest = bool(reply and reply["id"] > through)
-        attempts = w.counters.read(f"fix-{c.pr}-{c.head[:12]}")
+        try:
+            attempts = w.counters.read(f"fix-{c.pr}-{c.head[:12]}")
+        except AttemptsUnavailable as error:
+            log(f"  fix #{c.pr}: {error} — skipping")
+            return False
         disp, why = fix_disposition(
             meta,
             c.head,
@@ -1953,7 +1998,9 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
             unlimited=getattr(p, "automatic_bump", False),
         )
         c.final_resolution = (
-            attempts >= MAX_FIX_ATTEMPTS - 1 and owns_pr(sv, p) and not getattr(p, "automatic_bump", False)
+            completed_attempts(w.counters, f"fix-{c.pr}-{c.head[:12]}") >= MAX_FIX_ATTEMPTS - 1
+            and owns_pr(sv, p)
+            and not getattr(p, "automatic_bump", False)
         )
         if disp != "actionable" and not (disp == "exhausted" and c.final_resolution):
             log(f"  fix #{c.pr}: not actionable on a fresh read ({why or disp}) — skipping")
@@ -2010,10 +2057,14 @@ def _run_github_stage(stage, fn, w, sv, c, opts, bubble):
         "progress": (PROGRESS_ERROR_KEY,),
         "audit": (AUDIT_ERROR_KEY,),
     }.get(stage, ())
-    before = {key: w.counters.read(key) for key in keys}
     attempt = {"progress": "progress-attempt-ts", "audit": AUDIT_ATTEMPT_KEY}.get(stage)
     admission_keys = (*keys, attempt) if attempt else keys
-    admission_before = {key: w.counters.read(key) for key in admission_keys}
+    try:
+        before = checkpoint_counters(w.counters, keys)
+        admission_before = checkpoint_counters(w.counters, admission_keys)
+    except AttemptsUnavailable as error:
+        log(f"  {stage} #{pr}: {error}; skipping")
+        return None
     foreign_receipt = (
         w.cfg.state / f"rebase-foreign-launch-{pr}.json"
         if stage == "rebase" and getattr(c, "foreign_repair_base", "")
@@ -2029,8 +2080,7 @@ def _run_github_stage(stage, fn, w, sv, c, opts, bubble):
 
         if (CURRENT_CONTEXT is not None and CURRENT_CONTEXT.launched) or unit_admitted():
             return
-        for key, value in admission_before.items():
-            w.counters.write(key, min(value, w.counters.read(key)))
+        restore_counters(w.counters, admission_before)
         if (
             foreign_receipt is not None
             and not had_foreign_receipt
@@ -2039,9 +2089,8 @@ def _run_github_stage(stage, fn, w, sv, c, opts, bubble):
             foreign_receipt.unlink(missing_ok=True)
 
     def pause():
-        for key, value in before.items():
-            # Another infrastructure handler may already have refunded this attempt.
-            w.counters.write(key, min(value, w.counters.read(key)))
+        # Another infrastructure handler may already have refunded this attempt.
+        restore_counters(w.counters, before)
         event = blocking_event_since(started) or {}
         retry_at = event.get("reset")
         if isinstance(retry_at, (int, float)) and event.get("resource") not in ("secondary", "publication", "fallback"):
@@ -2057,49 +2106,57 @@ def _run_github_stage(stage, fn, w, sv, c, opts, bubble):
             f"{stage}: GitHub API exhausted — waiting for reset, not charged to the PR", retry_at=retry_at
         )
 
+    finished = True
     try:
-        rc = fn(w, sv, c, opts, bubble)
-        check_result(rc)
-    except AdmissionUnavailable as error:
-        from .build_resources import ResourceUnavailable
+        try:
+            rc = fn(w, sv, c, opts, bubble)
+            check_result(rc)
+        except AdmissionUnavailable as error:
+            from .build_resources import ResourceUnavailable
 
-        if isinstance(error, ResourceUnavailable):
-            for key, value in before.items():
-                w.counters.write(key, min(value, w.counters.read(key)))
-        else:
-            refund_admission()
-        raise
-    except GitHubUnavailable as error:
-        for key, value in before.items():
-            w.counters.write(key, min(value, w.counters.read(key)))
-        raise error
-    except NoProgress as error:
-        from .build_resources import QueueOwned
+            if isinstance(error, ResourceUnavailable):
+                restore_counters(w.counters, before)
+            else:
+                refund_admission()
+            raise
+        except GitHubUnavailable as error:
+            restore_counters(w.counters, before)
+            raise error
+        except NoProgress as error:
+            from .build_resources import QueueOwned
 
-        if isinstance(error, QueueOwned):
-            for key, value in before.items():
-                w.counters.write(key, min(value, w.counters.read(key)))
-        # Preserve verification, lease/cache, and other independently typed pauses.
-        if type(error) is NoProgress and blocked_since(started):
+            if isinstance(error, QueueOwned):
+                restore_counters(w.counters, before)
+            # Preserve verification, lease/cache, and other independently typed pauses.
+            if type(error) is NoProgress and blocked_since(started):
+                pause()
+            raise
+        except Exception:
+            # Only pre-inference parsing failures can stand in for a refused result.
+            from .claude_api import CURRENT_CONTEXT
+
+            if (
+                CURRENT_CONTEXT is not None
+                and not CURRENT_CONTEXT.launched
+                and isinstance(failure := blocked_failure(), AdmissionUnavailable)
+            ):
+                refund_admission()
+                raise failure from None
+            if blocked_since(started):
+                pause()
+            raise
+        if rc != 0 and blocked_since(started):
             pause()
+        return rc
+    except (SystemExit, KeyboardInterrupt):
+        # SIGTERM or SIGINT (RoundContext) abandoned the stage, perhaps before its agent started: its
+        # charge stays spent but is no completed attempt, as when the worker dies mid-stage.
+        finished = False
         raise
-    except Exception:
-        # Only pre-inference parsing failures can stand in for a refused result.
-        from .claude_api import CURRENT_CONTEXT
-
-        if (
-            CURRENT_CONTEXT is not None
-            and not CURRENT_CONTEXT.launched
-            and isinstance(failure := blocked_failure(), AdmissionUnavailable)
-        ):
-            refund_admission()
-            raise failure from None
-        if blocked_since(started):
-            pause()
-        raise
-    if rc != 0 and blocked_since(started):
-        pause()
-    return rc
+    finally:
+        # A peer may close a PR on its completed attempts, so an attempt counts there once its stage ends.
+        if finished:
+            settle_counters(w.counters, before)
 
 
 def _check_stage_read_quota(stage):
@@ -2218,7 +2275,11 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     os.environ["TAUCETI_GITHUB_REPOSITORY"] = activity_repository()
     _check_stage_read_quota(stage)
     os.environ["TAUCETI_GITHUB_PHASE"] = stage
-    if stage == "fix" and c.final_resolution and w.counters.read(f"fix-{c.pr}-{c.head[:12]}") >= MAX_FIX_ATTEMPTS:
+    if (
+        stage == "fix"
+        and c.final_resolution
+        and completed_attempts(w.counters, f"fix-{c.pr}-{c.head[:12]}") >= MAX_FIX_ATTEMPTS
+    ):
         return _close_spent_pr(w, sv, c, explicit=explicit)
     if stage == "rebase" and getattr(c, "final_resolution", False):
         return _close_spent_pr(w, sv, c, stage="rebase", explicit=explicit)
@@ -2846,6 +2907,16 @@ def _sync_review_outbox(w: Worker, pr: int) -> int:
     return p.returncode
 
 
+def _refund(w, charged: tuple[str, ...]) -> None:
+    """Hand back one attempt on each counter. One that cannot be read, or a shared one that cannot be
+    written, stays charged, and the caller goes on with the decline or pause it is refunding for."""
+    for key in charged:
+        try:
+            w.counters.write(key, max(0, w.counters.read(key) - 1))
+        except (AttemptsUnavailable, OSError) as error:
+            w.counters.refund_failed(key, error)
+
+
 def _refund_infra_failure(w, c, label: str, charged: tuple[str, ...]) -> None:
     """A provider outage must not spend a PR's attempt budget. Hand back every counter this round
     charged, then raise NoProgress so the loop's escalating back-off retries later.
@@ -2866,7 +2937,7 @@ def _refund_infra_failure(w, c, label: str, charged: tuple[str, ...]) -> None:
     lifetime or progress-scoped (`ci-pr-`, `bump-pr-`, rebase budgets), so a head-keyed allowance would reset on every
     push while still handing those back, and a persistent false positive could evade the lifetime
     backstop indefinitely by moving the head. The counters live in the worker's own state, so this is
-    per worker rather than fleet-wide; a fleet-wide bound would need shared state it does not have.
+    per worker rather than fleet-wide, unless TAUCETI_SHARED_ATTEMPTS_DIR gives the workers one store.
     """
     from .claude_api import blocked_failure
     from .config import AdmissionUnavailable
@@ -2874,14 +2945,17 @@ def _refund_infra_failure(w, c, label: str, charged: tuple[str, ...]) -> None:
     if failure := blocked_failure():
         # Typed waits are restored centrally, including secondary launch paths.
         if not isinstance(failure, AdmissionUnavailable):
-            for key in charged:
-                w.counters.write(key, max(0, w.counters.read(key) - 1))
+            _refund(w, charged)
         raise failure
     reason = take_last_agent_infra_failure()
     if not reason:
         return
     account_limit = reason in {"provider subscription limit reached", "provider credit balance exhausted"}
-    refunds = w.counters.read(f"infra-{label}-{c.pr}") if account_limit else w.counters.incr(f"infra-{label}-{c.pr}")
+    try:
+        refunds = 0 if account_limit else w.counters.incr(f"infra-{label}-{c.pr}")
+    except AttemptsUnavailable as error:
+        warn_red(f"  {label} #{c.pr}: {reason}, but {error}, so the refund cannot be counted — charging the attempt.")
+        return
     if refunds > MAX_INFRA_REFUNDS and not account_limit:
         warn_red(
             f"  {label} #{c.pr}: {reason}, but this head has already been refunded "
@@ -2889,8 +2963,7 @@ def _refund_infra_failure(w, c, label: str, charged: tuple[str, ...]) -> None:
             f"will resolve on its own; if not, the failure is being misread as transient."
         )
         return
-    for key in charged:
-        w.counters.write(key, max(0, w.counters.read(key) - 1))
+    _refund(w, charged)
     detail = "provider-limit refusal" if account_limit else f"refund {refunds}/{MAX_INFRA_REFUNDS}"
     log(
         f"  {label} #{c.pr}: {reason} — the agent never ran, so this attempt is not charged "
@@ -2953,8 +3026,7 @@ def _do_fixlike(
         return None
     explicit = pr in (getattr(opts, "prs", ()) or ())
     if not explicit and queue_owned(getattr(p, "labels", ())):
-        for key in charged:
-            w.counters.write(key, max(0, w.counters.read(key) - 1))
+        _refund(w, charged)
         log(f"{label} #{pr}: merge queue owns this PR; skipping ordinary maintenance")
         return None
     foreign = getattr(c, "foreign_repair_base", "")
@@ -2963,8 +3035,7 @@ def _do_fixlike(
 
         base = authorize(w.gh, pr, head, p.head_ref, f"{p.head_owner}/{p.head_repo}")
         if label != "rebase" or not base or (base != foreign and not reselect_before_launch()):
-            for key in charged:
-                w.counters.write(key, max(0, w.counters.read(key) - 1))
+            _refund(w, charged)
             log(f"  {label} #{pr}: explicit fork repair scope is no longer valid — skipping")
             return None
     from .config import GitHubUnavailable, SourceUnavailable
@@ -3011,8 +3082,7 @@ def _do_fixlike(
             or len(bases) != 1
             or claims_repo() != import_repair.CLAIMS
         ):
-            for key in charged:
-                w.counters.write(key, max(0, w.counters.read(key) - 1))
+            _refund(w, charged)
             log(f"  rebase #{pr}: no verifiable host import repair route — skipping")
             return None
         import_scope = (pr, head, p.head_ref, f"{p.head_owner}/{p.head_repo}", bases[0])
@@ -3022,22 +3092,29 @@ def _do_fixlike(
         strict = {"strict": True} if import_scope else {}
         acquired = w.claims.begin_branch_work(pr, head, p.head_ref, p.head_owner, p.head_repo, **strict)
     except (SourceUnavailable, GitHubUnavailable):
-        for key in charged:
-            w.counters.write(key, max(0, w.counters.read(key) - 1))
+        _refund(w, charged)
         raise
     if not acquired:
         # Losing a claim never launched an attempt. Concurrent workers can
         # still pick the same candidate after independently shuffling.
-        for key in charged:
-            w.counters.write(key, max(0, w.counters.read(key) - 1))
+        _refund(w, charged)
         return None  # claimed elsewhere → caller tries the next candidate
     held = getattr(w.claims, "held", None)
     if foreign and (not held or held[0] != f"branch/{pr}"):
         # The optional foreign canary requires a real claim; an API outage must
         # not launch duplicate paid tasks. Normal owned-PR claim behavior is unchanged.
-        for key in charged:
-            w.counters.write(key, max(0, w.counters.read(key) - 1))
+        _refund(w, charged)
         return None
+    if label == "fix" and (
+        getattr(c, "final_resolution", False)
+        or (owns_pr(sv, p, casefold_legacy=True) and not getattr(p, "automatic_bump", False))
+    ):
+        # Under the claim, recount the attempts finished before this one: a peer's reservation counted at
+        # the survey may since have been refunded, or a peer's attempt finished since may make this the last.
+        # Ownership is tested as for the prompt's close authority (may_close below).
+        fix_key = f"fix-{pr}-{head[:12]}"
+        prior = completed_attempts(w.counters, fix_key, charged=fix_key in charged)
+        c.final_resolution = prior >= MAX_FIX_ATTEMPTS - 1
 
     def decline_repair():
         # Dispatch can immediately try another candidate. Stop/release only the
@@ -3045,8 +3122,7 @@ def _do_fixlike(
         if held and w.claims.held == held:
             w.claims.stop_heartbeat()
             w.claims.release()
-        for key in charged:
-            w.counters.write(key, max(0, w.counters.read(key) - 1))
+        _refund(w, charged)
         return None
 
     # A peer may have recorded its decline between dispatch's check and this claim.
@@ -3101,8 +3177,7 @@ def _do_fixlike(
     if label == "bump" and getattr(c, "bump_integration_failure", False):
         batch = w.gh.bump_repair_requested(pr, head)
         if not batch:
-            for key in charged:
-                w.counters.write(key, max(0, w.counters.read(key) - 1))
+            _refund(w, charged)
             return None
     # Prefer the selected PR's live labels; incomplete optional reads retain survey policy.
     policy = scope_policy(current_labels, p.head_ref, bump=label == "bump" or getattr(p, "automatic_bump", False))
@@ -3376,8 +3451,7 @@ def _do_fixlike(
         except BuildCacheUnavailable:
             # Unlike a transcript-derived provider failure, we know the agent never started.
             # A persistent cache outage must not exhaust the bounded provider-refund allowance.
-            for key in charged:
-                w.counters.write(key, max(0, w.counters.read(key) - 1))
+            _refund(w, charged)
             raise
         finally:
             # git-safe-push records each push of this session under its scope; whatever it pushed
@@ -3441,15 +3515,15 @@ def _adopted_authors_note(sv) -> str:
 
 
 def _budget_spent(stage, w, c) -> bool:
+    """Whether `c`'s budget is spent in COMPLETED attempts: a peer's attempt still in progress under
+    shared counters may yet be refunded, so it never closes a PR."""
     if stage == "fix":
-        return w.counters.read(f"fix-{c.pr}-{c.head[:12]}") >= MAX_FIX_ATTEMPTS
-    key_for = getattr(w.counters, "rebase_budget_key", None)
-    try:
-        # A verified progress checkpoint since the survey starts a new budget under a new key.
-        key = key_for(c.pr) if key_for else f"rebase-pr-{c.pr}"
-        return bool(c.rebase_budget_key) and key == c.rebase_budget_key and w.counters.read(key) >= MAX_REBASE_ATTEMPTS
-    except RebaseBudgetUnavailable:
-        return False
+        return completed_attempts(w.counters, f"fix-{c.pr}-{c.head[:12]}") >= MAX_FIX_ATTEMPTS
+    # A verified progress checkpoint since the survey starts a new budget under a new key.
+    return (
+        bool(c.rebase_budget_key)
+        and completed_attempts(w.counters, c.rebase_budget_key, rebase_pr=c.pr) >= MAX_REBASE_ATTEMPTS
+    )
 
 
 def _claim_held(w, pr) -> bool:
@@ -3664,18 +3738,35 @@ def _close_owned_pr(w, sv, c, *, explicit, detail, comment, stage="fix", still_d
         w.claims.release()
 
 
+def _charge(w, c, stage: str, limits: dict[str, int | None]) -> bool:
+    try:
+        if charge_attempts(w.counters, limits):
+            return True
+        why = "another worker spent this attempt budget since the survey"
+    except AttemptsUnavailable as error:
+        why = str(error)
+    log(f"  {stage} #{c.pr}: {why}; skipping")
+    return False
+
+
+def _automatic_bump(sv, pr: int) -> bool:
+    return any(p.number == pr and getattr(p, "automatic_bump", False) for p in getattr(sv, "open_prs", ()))
+
+
 def do_fix(w, sv, c, opts, bubble) -> int | None:
     pr, head = c.pr, c.head
     key = f"fix-{pr}-{head[:12]}"
-    w.counters.incr(key)  # count up front (an un-checkout-able PR mustn't loop)
+    limit = None if _automatic_bump(sv, pr) else MAX_FIX_ATTEMPTS
+    if not _charge(w, c, "fix", {key: limit}):  # count up front (an un-checkout-able PR mustn't loop)
+        return None
     return _do_fixlike(w, sv, c, opts, bubble, prompt_file="fix.md", label="fix", charged=(key,))
 
 
 def do_fix_ci(w, sv, c, opts, bubble) -> int | None:
     pr, head = c.pr, c.head
     keys = (f"ci-{pr}-{head[:12]}", f"ci-pr-{pr}")
-    for key in keys:
-        w.counters.incr(key)
+    if not _charge(w, c, "fix-ci", {keys[0]: MAX_CI_ATTEMPTS, keys[1]: MAX_CI_PR_ATTEMPTS}):
+        return None
     return _do_fixlike(w, sv, c, opts, bubble, prompt_file="fix-ci.md", label="fix-ci", charged=keys)
 
 
@@ -3683,11 +3774,16 @@ def do_rebase(w, sv, c, opts, bubble) -> int | None:
     key = c.rebase_budget_key
     if not key:
         raise Die("rebase candidate has no selected retry budget; survey it again")
-    if getattr(c, "foreign_repair_base", "") and (
-        w.counters.read(key) >= 1 or w.counters.foreign_repair_launched(c.pr)
-    ):
+    foreign = bool(getattr(c, "foreign_repair_base", ""))
+    if foreign:
+        try:
+            if w.counters.read(key) >= 1 or w.counters.foreign_repair_launched(c.pr):
+                return None
+        except AttemptsUnavailable as error:
+            log(f"  rebase #{c.pr}: {error}; skipping")
+            return None
+    if not _charge(w, c, "rebase", {key: 1 if foreign else MAX_REBASE_ATTEMPTS}):
         return None
-    w.counters.incr(key)
     return _do_fixlike(w, sv, c, opts, bubble, prompt_file="rebase.md", label="rebase", charged=(key,))
 
 
@@ -3696,8 +3792,12 @@ def do_bump(w, sv, c, opts, bubble) -> int | None:
     shape as a fix: claim the branch, check the PR out, drive the agent on prompts/bump.md to green it."""
     pr, head = c.pr, c.head
     keys = (f"bump-{pr}-{head[:12]}", f"bump-pr-{pr}")  # count up front so an un-checkout-able PR can't loop
-    for key in keys:
-        w.counters.incr(key)
+    unlimited = _automatic_bump(sv, pr)
+    # One round per pending automatic-bump head, as the survey allows; a red build's retries are unlimited.
+    per_head = 1 if getattr(c, "bump_pending", False) else None if unlimited else MAX_BUMP_ATTEMPTS
+    limits = {keys[0]: per_head, keys[1]: None if unlimited else MAX_BUMP_PR_ATTEMPTS}
+    if not _charge(w, c, "bump", limits):
+        return None
     return _do_fixlike(w, sv, c, opts, bubble, prompt_file="bump.md", label="bump", charged=keys)
 
 
@@ -3707,8 +3807,8 @@ def do_lint_repair(w, sv, c, opts, bubble) -> int | None:
     prompts/lint-repair.md to fix TauCeti/ until the PR's full lint passes."""
     pr, head = c.pr, c.head
     keys = (f"lint-repair-{pr}-{head[:12]}", f"lint-repair-pr-{pr}")  # counted up front, as for bump
-    for key in keys:
-        w.counters.incr(key)
+    if not _charge(w, c, "lint-repair", {keys[0]: MAX_LINT_REPAIR_ATTEMPTS, keys[1]: MAX_LINT_REPAIR_PR_ATTEMPTS}):
+        return None
     return _do_fixlike(w, sv, c, opts, bubble, prompt_file="lint-repair.md", label="lint-repair", charged=keys)
 
 

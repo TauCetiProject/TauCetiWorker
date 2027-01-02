@@ -1211,11 +1211,18 @@ def local_verification(policy: str, bubble: bool = False) -> str:
     """The shared verification rules and scope recipe every authoring/repair prompt embeds."""
     if policy not in {"ordinary", "full-lint", "lint-repair", "bump"}:
         raise Die(f"unknown local verification scope policy {policy!r}")
+    wait_ms = _codex_terminal_wait_ms()
+    codex_wait = (
+        "If Codex returns an execution session ID, wait on that session using "
+        f'`write_stdin` with `chars=""` and `yield_time_ms={wait_ms}` until it exits. '
+        f"If `exec` returns a cell ID, call `wait` with that `cell_id` and `yield_time_ms={wait_ms}`."
+    )
     if os.environ.get("TAUCETI_VERIFY_HELPER", "0") != "1":
         python = "/usr/bin/python3" if bubble else sys.executable
         return self_tested_guidance(policy) + fill_prompt(
             HERE / "prompts" / "local-verification.md",
             SCOPE_POLICY=policy,
+            CODEX_WAIT=codex_wait,
             LOCAL_CHECKS=f'"{python}" "{wrapper_bin(bubble)}/tauceti-local-checks"',
         )
     python = "/usr/bin/python3" if bubble else sys.executable
@@ -1231,7 +1238,7 @@ def local_verification(policy: str, bubble: bool = False) -> str:
         "Each foreground command may run up to the worker's command limit (an hour by default, never past "
         "the round); do not impose a ten-minute timeout. If one is stopped at the limit, rerun it: Lake keeps "
         "what it built and phase receipts keep what passed. "
-        "If Codex returns an execution session ID, keep waiting on that same session with write_stdin until it exits. "
+        f"{codex_wait} "
         "Write diagnostic logs and module lists outside the checkout (the helper already keeps logs in worker state). "
         "A failed/incomplete receipt is never green; do not spin on unchanged checks. "
         "Push work when it is ready: anything unpushed is discarded when the round ends. "
@@ -1547,6 +1554,12 @@ def _foreground_shell_env(deadline: float, limit_seconds: float | None = None) -
     }
 
 
+def _codex_terminal_wait_ms() -> str:
+    """Codex waits at most the smaller of the command limit and the time left in the round."""
+    deadline = float(os.environ.get("TAUCETI_ROUND_DEADLINE") or time.time() + 7200)
+    return _foreground_shell_env(deadline)["BASH_MAX_TIMEOUT_MS"]
+
+
 # Claude Code's Bash startup file (``CLAUDE_ENV_FILE``) for unattended agents: it keeps every command's
 # stdin at EOF, so a command that reads stdin by mistake (``grep pattern $(cat empty-list)``,
 # ``cat > file`` with no heredoc) ends at once instead of waiting out the shell limit. Claude's own
@@ -1646,6 +1659,14 @@ def pi_executable() -> str:
     return os.environ.get("TAUCETI_PI_EXECUTABLE") or "pi"
 
 
+def _codex_config_args(profile: AuthoringProfile) -> list[str]:
+    """The ``-c`` options of every host Codex launch. ``codex exec resume`` reads them from its own
+    command line and does not restore them from the session, so a resumed turn gets the same ones."""
+    args = ["-c", f'model_reasoning_effort="{profile.effort}"'] if profile.effort else []
+    args += ["-c", 'model_reasoning_summary="detailed"', "-c", "show_raw_agent_reasoning=false"]
+    return [*args, "-c", f"background_terminal_max_timeout={_codex_terminal_wait_ms()}"]
+
+
 def host_agent_argv(
     prompt: str, profile: AuthoringProfile | str, *, prompt_on_stdin: bool = False
 ) -> tuple[list[str], dict]:
@@ -1669,10 +1690,7 @@ def host_agent_argv(
         # Explicit model/effort flags are authoritative while preserving unrelated operator config
         # such as enterprise model providers, MCP servers, and notification hooks.
         env.pop("OPENAI_API_KEY", None)  # Codex rounds are paced against ChatGPT subscription usage
-        argv = ["codex", "exec", "--json", "--model", profile.model]
-        if profile.effort:
-            argv += ["-c", f'model_reasoning_effort="{profile.effort}"']
-        argv += ["-c", 'model_reasoning_summary="detailed"', "-c", "show_raw_agent_reasoning=false"]
+        argv = ["codex", "exec", "--json", "--model", profile.model, *_codex_config_args(profile)]
         argv += ["--sandbox", "danger-full-access", "--skip-git-repo-check", "-" if prompt_on_stdin else prompt]
     elif profile.provider == "kiro":
         # --model is mandatory: Kiro's Auto router is never allowed to choose on
@@ -1886,10 +1904,10 @@ def run_agent_host(
                 "--model",
                 profile.model,
                 "--dangerously-bypass-approvals-and-sandbox",
+                *_codex_config_args(profile),
+                resume,
+                "-" if stdin_text is not None else prompt,
             ]
-            if profile.effort:
-                argv += ["-c", f'model_reasoning_effort="{profile.effort}"']
-            argv += [resume, "-" if stdin_text is not None else prompt]
         elif profile.provider == "claude":
             argv += ["--resume", resume]
         elif profile.provider == "agy":
@@ -2798,7 +2816,11 @@ def prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None
 
 
 def _prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None, runner=None) -> None:
-    from . import expanded_cache
+    from . import expanded_cache, shared_mathlib
+
+    # Map the shared Mathlib build in this worker's Lake store, so Lake restores Mathlib
+    # outputs it already has instead of saving (and copying) them. Never stops the round.
+    shared_mathlib.seed_lake_store(cwd, env)
 
     prefix = json.loads(env.get("TAUCETI_SHARED_MATHLIB_VIEW", "[]")) if runner is None else runner
     wait = None
@@ -3829,6 +3851,7 @@ def agent_inner_cmd(profile: AuthoringProfile | str) -> str:
         return (
             f"env OPENAI_API_KEY= ANTHROPIC_API_KEY= codex exec --json --model "
             f"{shlex.quote(profile.model)}{effort} -c {summary} -c {raw_reasoning} "
+            f"-c background_terminal_max_timeout={_codex_terminal_wait_ms()} "
             '--sandbox danger-full-access --skip-git-repo-check "$(cat /opt/round/prompt.txt)"'
         )
     if profile.provider == "agy":
