@@ -6699,7 +6699,7 @@ class ErrorParsing(unittest.TestCase):
         sh(repo, "init", "--quiet", "-b", "main")
         sh(repo, "config", "user.name", "Fixture")
         sh(repo, "config", "user.email", "fixture@example.invalid")
-        names = ("Twice", "Poincaré", "Lost", "Back")
+        names = ("Twice", "Poincaré", "Lost", "Back", "Far")
         lean = {n: "".join(f"theorem {n.lower()}{i} : True := trivial\n" for i in range(9)) for n in names}
         commit(repo, "add", {f"TauCeti/{n}.lean": text for n, text in lean.items()})
 
@@ -6712,6 +6712,8 @@ class ErrorParsing(unittest.TestCase):
             return f"pr {number} (#{number})\n\nSource-PR: {PROJECT}#{number}\nAccepted-Head: {'a' * 40}"
 
         shas = {n: move(f"move {n}", n, f"{n}/A") for n in names}
+        for old, new in ("AB", "BC", "CD"):
+            move(f"move to {new}", f"Far/{old}", f"Far/{new}")
         base = move("move Twice again", "Twice/A", "Twice/B")
         move(member(1), "Poincaré/A", "Poincaré/B", {"TauCeti/Back.lean": lean["Back"]})
         move(member(2), "Lost/A", None)
@@ -6726,6 +6728,7 @@ class ErrorParsing(unittest.TestCase):
         deadline = time.monotonic() + 600
         with patch.object(repair, "git", side_effect=repair.git) as calls:
             texts = [repair.removal_text(repo, chain, f"TauCeti/{n}.lean", deadline) for n in names]
+            self.assertTrue(texts.pop().endswith("; `TauCeti/Far/C.lean` is missing too))"), "three moves, then stop")
             one = repair.removal_text(repo, chain, "TauCeti/Twice.lean", deadline, moves=1)
         self.assertEqual(
             texts,
@@ -6741,6 +6744,28 @@ class ErrorParsing(unittest.TestCase):
         # `-c` is diff-tree's, before the subcommand.
         self.assertEqual({c.args[1] for c in calls.call_args_list}, {"ls-tree", "rev-list", "-c", "log"})
         self.assertEqual({c.kwargs.get("deadline") for c in calls.call_args_list}, {deadline})
+
+    def test_a_lookup_git_cannot_answer_leaves_the_hint_out(self):
+        """The moving commit also has a file name that is not UTF-8, or the path leaves the repository."""
+        repo = scratch(self, "unreadable-")
+        sh(repo, "init", "--quiet", "-b", "main")
+        sh(repo, "config", "user.name", "Fixture")
+        sh(repo, "config", "user.email", "fixture@example.invalid")
+        commit(repo, "add", {"TauCeti/Old.lean": "theorem old : True := trivial\n"})
+        blob = sh(repo, "rev-parse", "HEAD:TauCeti/Old.lean")
+        sh(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob}," + os.fsdecode(b"caf\xe9"))
+        sh(repo, "rm", "--quiet", "TauCeti/Old.lean")
+        base = commit(repo, "move Old", {"TauCeti/New.lean": "theorem old : True := trivial\n"})
+        tip = commit(repo, f"pr 1 (#1)\n\nSource-PR: {PROJECT}#1\nAccepted-Head: {'a' * 40}", {})
+        chain = repair.read_chain(repo, base, tip)
+        none = "(no commit of this batch modifies this file)"
+        for path, error in (("TauCeti/Old.lean", UnicodeDecodeError), ("TauCeti/../../Old.lean", RuntimeError)):
+            with self.subTest(path), self.assertRaises(error):
+                repair.removal_text(repo, chain, path)
+            finding = {"path": "TauCeti/Imp.lean", "message": f"missing project import TauCeti.X: expected {path} in"}
+            self.assertEqual(repair.compiler_error_line(repo, chain, finding), f"- `TauCeti/Imp.lean` {none}")
+        finding = {"path": "TauCeti/Old.lean", "message": "no such file", "reason": "missing_source"}
+        self.assertEqual(repair.compiler_error_line(repo, chain, finding), f"- `TauCeti/Old.lean` {none}")
 
 
 class Records(unittest.TestCase):

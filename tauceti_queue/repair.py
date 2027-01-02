@@ -1869,17 +1869,24 @@ def removal_text(
 def compiler_error_line(clone: Path, chain: list[ChainCommit], error: dict) -> str:
     """The prompt's line for a compiler error: its file, with the line and column when it has one, and
     who modifies the file, or for a missing source who moved or deleted it."""
+
+    def removed(source: str) -> str | None:
+        try:
+            return removal_text(clone, chain, source)
+        except Exception:  # an optional hint: without it the repair goes on
+            return None
+
     path = str(error.get("path") or "")
     file = path if path.endswith(".lean") else module_to_path(path)
     line = int(error.get("line") or 0)
     where = f"{path}:{line}:{error.get('column', 0)}" if line else path
     if error.get("reason") == "missing_source":
-        owner = removal_text(clone, chain, file) or _owner_text(owners_of(clone, chain, file), chain)
+        owner = removed(file) or _owner_text(owners_of(clone, chain, file), chain)
     else:
         owner = _owner_text(owners_of(clone, chain, file), chain)
         if absent := MISSING_IMPORT.search(str(error.get("message") or "")):
-            if removed := removal_text(clone, chain, absent[1]):
-                owner += f"); missing `{absent[1]}` ({removed}"
+            if text := removed(absent[1]):
+                owner += f"); missing `{absent[1]}` ({text}"
     return f"- `{where}` ({owner})"
 
 
