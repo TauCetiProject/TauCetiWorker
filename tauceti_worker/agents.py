@@ -2069,6 +2069,10 @@ _TRANSIENT_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 529})
 # Grok Build 1.0.116 writes `API error (status 503 Service Unavailable): <text>`.
 _API_ERROR_RE = re.compile(r"API Error(?::\s*| \(status )(\d{3})\b", re.I)
 
+# Pi passes through each SDK's final error: a leading status (with or without a colon),
+# a named API error, or Google's JSON error code. Prefer the outer status to any in the body.
+_PI_STATUS_RE = re.compile(r'(?:^\s*|\bAPI error(?: \(|:\s*)|"code"\s*:\s*)([45]\d{2})\b', re.I)
+
 # Antigravity (agy) runs on Google's Cloud Code backend, whose quota refusals use Google's API error
 # model: gRPC status RESOURCE_EXHAUSTED (HTTP 429), written `RESOURCE_EXHAUSTED` in JSON errors and
 # `code = ResourceExhausted` by Go gRPC clients, with messages such as "Resource has been exhausted
@@ -2454,18 +2458,28 @@ def run_agent_proc(
         if provider in {"codex", "claude", "agy", "grok", "pi"} and renderer.saw_work:
             return None
         classification_text = "\n".join(tail)
+        pi_status = None
         if provider == "pi":
             if not renderer.saw_assistant and not renderer.terminal_failure_text:
                 return "Pi failed before inference started"
-            # Keep the status fallback for Pi runs with automatic retries disabled.
-            classification_text = re.sub(r"^\s*(\d{3}):", r"API Error: \1", pi_summary)
+            if match := _PI_STATUS_RE.search(pi_summary):
+                pi_status = int(match.group(1))
+                classification_text = f"API Error: {pi_status}"
+            else:
+                classification_text = pi_summary
         elif renderer.terminal_failure_final and renderer.terminal_failure_text:
             classification_text = renderer.terminal_failure_text
         reason = classify_agent_failure(classification_text)
-        # Pi's APIs format the same outage differently. Pi itself tells us when it exhausted
-        # retries on a transient failure, subject to the same work check and bounded refund budget.
-        if reason is None and provider == "pi" and renderer.pi_retries_exhausted and renderer.terminal_failure_final:
-            return "Pi exhausted provider retries"
+        # Pi can retry a 503 and finish on a 401. The final client status takes precedence.
+        # The shared classifier already refunds 408 and 429, even when Pi skipped retries.
+        if (
+            reason is None
+            and provider == "pi"
+            and renderer.pi_retry_failed
+            and renderer.terminal_failure_final
+            and (pi_status is None or pi_status >= 500)
+        ):
+            return "Pi provider retry failed"
         if reason == "provider credit balance exhausted" and not all(
             type(renderer.usage.get(key)) is int and renderer.usage[key] == 0
             for key in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")

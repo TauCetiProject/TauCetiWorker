@@ -257,14 +257,24 @@ retry_errors = {
 if mode == "after-work":
     emit("tool_execution_start", toolName="bash")
     mode = "responses"
-if mode in retry_errors:
-    error = retry_errors[mode]
-    message = {"role": "assistant", "stopReason": "error", "errorMessage": error}
-    emit("message_end", message=message)
+final_errors = {
+    "retry-400": '400 {"error":"bad request"}',
+    "retry-401": 'Mock API error (401): {"error":"unauthorized"}',
+    "retry-403": '{"error":{"code":403,"message":"forbidden"}}',
+}
+if mode in retry_errors or mode in final_errors:
+    first = retry_errors.get(mode, retry_errors["anthropic"])
+    emit("message_end", message={"role": "assistant", "stopReason": "error", "errorMessage": first})
     emit("agent_end", willRetry=True)
     emit("auto_retry_start", attempt=1, maxAttempts=1)
-    emit("message_end", message=message)
+    error = final_errors.get(mode, first)
+    emit("message_end", message={"role": "assistant", "stopReason": "error", "errorMessage": error})
     emit("auto_retry_end", success=False, finalError=error)
+    emit("agent_settled")
+    sys.exit(0)
+if mode == "no-retry":
+    error = os.environ["PI_FINAL_ERROR"]
+    emit("message_end", message={"role": "assistant", "stopReason": "error", "errorMessage": error})
     emit("agent_settled")
     sys.exit(0)
 if mode in {"503", "429", "connection"}:
@@ -420,6 +430,23 @@ def supervised_pi(root):
         assert agents.take_last_agent_infra_failure() is None
         assert run("retry") == 0
         assert agents.take_last_agent_run()["terminal_failure"] is None
+        # Pi skips automatic retries for some quota and bodyless errors. Exercise all six
+        # provider formats and older Pi without depending on a retry event.
+        (root / "no-retry").mkdir()
+        for error, status in (
+            ('429: {"error":"insufficient_quota"}', 429),
+            ('429 {"error":"insufficient_quota"}', 429),
+            ('Mock API error (429): {"error":"insufficient_quota"}', 429),
+            ("Azure OpenAI API error (529):", 529),
+            ("Mistral API error (529):", 529),
+            ('{"error":{"code":429,"message":"insufficient_quota"}}', 429),
+            ("529", 529),
+            ("503 Service Unavailable", 503),
+            ("408 Request Timeout", 408),
+        ):
+            with patch.dict(os.environ, {"PI_FINAL_ERROR": error}):
+                assert run("no-retry") == 1
+                assert agents.take_last_agent_infra_failure() == f"provider returned {status}", error
         repair_attempts(root, profile)
 
 
@@ -476,7 +503,8 @@ def repair_attempts(root, profile):
                 raise AssertionError(f"{mode} should back off")
             assert worker.counters.read(key) == 0, mode
             assert worker.counters.read("infra-fix-1434") == count, mode
-        charged = ("after-work", "400", "401", "402", "404")
+        # A failed retry can end in a permanent refusal even when the first error was a 503.
+        charged = ("after-work", "400", "401", "402", "404", "retry-400", "retry-401", "retry-403")
         for charge, mode in enumerate(charged, 1):
             os.environ["PI_FIXTURE_MODE"] = mode
             assert work_units.do_fix(worker, survey, candidate, opts, False) == 1, mode
