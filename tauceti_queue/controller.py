@@ -308,6 +308,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # seals its batch's membership (`_replay_pre_rebase`), so insertions while it runs cannot force a
     # second resolution. Off: the batch behind waits for that work and takes insertions, as before.
     "pre_rebase_handoff_enabled": True,
+    # With pre-rebase enabled, keep the batch behind a sealed next batch open until that batch
+    # becomes the head and the batch behind can start preparation. Late PRs must be based on
+    # main already in the batch's base, pass the path check, and replay cleanly onto the batch
+    # ahead. Off: seal at the threshold as usual.
+    "late_successor_insertion_enabled": False,
     # A claimed `rebase_conflict` task onto `main` of the next batch younger than this is superseded
     # when its pre-rebase onto the head's tip can start (`_take_over_rebase`); an unclaimed one always
     # is. An older claim runs to the end. 0: only an unclaimed one is taken over.
@@ -5483,6 +5488,9 @@ class Controller:
         is still reserved (no event withdrew it meanwhile) and the batch has neither moved nor been
         claimed by a `prepare` task, else the input goes back to waiting.
 
+        A batch only `_successor_held_open` keeps open applies extra checks on the PR's base, changed
+        paths and replay onto the batch ahead. A refused PR goes on to the next open batch.
+
         A worker's claim on the batch's `pre_rebase` task does not stop insertion: the task covers the
         members it was created with, and members appended since are replayed onto its result.
         """
@@ -5510,6 +5518,9 @@ class Controller:
         scan_unavailable: str | None = None
         scope_supported = True
         held: str | None = None
+        held_open = self._successor_held_open(batch)
+        ahead_paths: list[str] = []
+        late_refusal: str | None = None
         grants = self._batch_grants(batch, row)
         canonical = self._canonical
         inherited: set[tuple[str, str]] = set()
@@ -5517,16 +5528,31 @@ class Controller:
             with self._lock.unlocked():
                 if not self._fetch_head(row["number"], row["head_sha"]):
                     raise chain.ChainError(f"accepted head {row['head_sha']} is not available")
-                result = chain.build(self.clone, batch["tip"], [member], chain_id=chain_id)
-                gaps, scan_unavailable, scope_supported = self._replay_preflight(
-                    batch["base"], batch["tip"], result, grants
-                )
-                if gaps:
-                    inherited = self._inherited_gaps(canonical, row["head_sha"], gaps, tip=result.tip) or set()
-                check = getattr(self.admission, "insertion_check", None)
-                if result.status == chain.CLEAN and callable(check):
-                    held = check(row["number"], row["head_sha"])
-                    held = held if isinstance(held, str) else None  # a reason, or nothing to hold
+                if held_open is not None and canonical:
+                    fork_point = chain.git(self.clone, "merge-base", member.head_sha, canonical).strip()
+                    if not chain.is_ancestor(self.clone, fork_point, batch["base"]):
+                        late_refusal = "late-newer-base"
+                if late_refusal is None:
+                    result = chain.build(self.clone, batch["tip"], [member], chain_id=chain_id)
+                    gaps, scan_unavailable, scope_supported = self._replay_preflight(
+                        batch["base"], batch["tip"], result, grants
+                    )
+                    if gaps:
+                        inherited = self._inherited_gaps(canonical, row["head_sha"], gaps, tip=result.tip) or set()
+                    check = getattr(self.admission, "insertion_check", None)
+                    if result.status == chain.CLEAN and callable(check):
+                        held = check(row["number"], row["head_sha"])
+                        held = held if isinstance(held, str) else None  # a reason, or nothing to hold
+                    if result.status == chain.CLEAN and held_open is not None:
+                        commit = result.commits[0].sha
+                        ahead_paths = self._paths_shared_with_ahead(batch, held_open, commit, canonical)
+                        if ahead_paths:
+                            late_refusal = "late-overlap"
+                        else:
+                            replayed = chain.merge_trees(self.clone, held_open[1], commit, merge_base=batch["tip"])
+                            if not replayed.clean:
+                                ahead_paths = list(replayed.conflict_paths)
+                                late_refusal = "late-replay-conflict"
         except chain.ChainError as error:
             failure = error
         finally:
@@ -5569,7 +5595,6 @@ class Controller:
                 self._release_claim(claim, "probe-error", now)
                 self.store.journal(now, "probe-error", batch["id"], number=row["number"], error=str(failure))
             return False
-        assert result is not None
         row = fresh
         if isinstance(row["number"], SourceNumber) and not self.setting("forgejo_placement_enabled"):
             # Forgejo placement was paused while the probe ran: the input waits with the others.
@@ -5587,15 +5612,40 @@ class Controller:
             or current["state"] != BATCH_OPEN
             or current["sealed"]
             or prepared
+            or self._successor_held_open(current) != held_open
+            or (held_open is not None and self._canonical != canonical)
         ):
-            # The batch moved while the probe ran without the lock (an adoption, a removal), or a
-            # `prepare` task claimed it: the input waits for the next pass.
+            # The batch moved while the probe ran without the lock (an adoption, a removal), a
+            # `prepare` task claimed it, or the batch ahead that `ahead_paths` was read from moved: the
+            # input waits for the next pass.
             with self.store.transaction():
                 self.store.update(
                     "inputs", {"id": row["id"]}, state=INPUT_WAITING, batch_id=None, last_probe="batch-moved"
                 )
                 self._release_claim(claim, "batch-moved", now)
             return False
+        if late_refusal is not None:
+            with self.store.transaction():
+                open_ids = {str(b["id"]) for b in self._open_batches()}
+                conflicts = {k: v for k, v in loads(row["probe_conflicts"], {}).items() if k in open_ids}
+                conflicts[str(batch["id"])] = batch["base"]
+                self.store.update(
+                    "inputs",
+                    {"id": row["id"]},
+                    state=INPUT_WAITING,
+                    batch_id=None,
+                    last_probe=late_refusal,
+                    last_probe_tip=batch["tip"],
+                    last_probe_base=batch["base"],
+                    probe_conflicts=dumps(conflicts),
+                )
+                self._release_claim(claim, late_refusal, now)
+                self._count("late_insertions_refused")
+                self.store.journal(
+                    now, f"probe-{late_refusal}", batch["id"], number=row["number"], paths=ahead_paths[:8]
+                )
+            return False
+        assert result is not None
         if result.status != chain.CLEAN:
             conflict = result.conflict
             paths = list(conflict.conflict_paths) if conflict else []
@@ -5824,6 +5874,8 @@ class Controller:
                 self._release_claim(claim, "admission-pending", now)
                 return False
             position = len(self._members(batch["id"]))
+            if held_open is not None:
+                self._count("late_insertions")
             self.store.insert(
                 "members",
                 batch_id=batch["id"],
@@ -7800,6 +7852,8 @@ class Controller:
         The existing sealed flag fixes membership independently of `state`: a successor remains
         `open` for the background task protocol until promotion to `head`. An active background
         owner keeps its task and can adopt normally; insertions may never enter the sealed batch.
+        With `late_successor_insertion_enabled` the batch behind a sealed next batch waits, unsealed,
+        until that batch is the head (`_successor_held_open`).
         """
         minimum = int(self.setting("sealed_successor_min_members"))
         if minimum == 0 or self._state("inference_hold") or self._external_head_blocks_sealing():
@@ -7819,6 +7873,9 @@ class Controller:
                 for c in self._active_claims(batch["id"])
             ):
                 return
+            if self._successor_held_open(batch) is not None:
+                self._note_reason(f"open batch {batch['id']} takes late PRs until the batch ahead is the head")
+                return
             with self.store.transaction():
                 self.store.update("batches", {"id": batch["id"]}, sealed=1, sealed_at=now)
                 self._count("successors_sealed")
@@ -7832,6 +7889,47 @@ class Controller:
                     sealed_after=sealed + 1,
                 )
             sealed += 1
+
+    def _successor_held_open(self, batch: dict[str, Any]) -> tuple[int, str] | None:
+        """`(id, tip)` of the sealed batch ahead when only `late_successor_insertion_enabled` keeps
+        `batch` unsealed, else None. The tip is that of its pre-rebased chain when it has a usable one.
+
+        With pre-rebase enabled, the batch behind cannot start preparation until the next ordinary
+        batch is the head. An emergency or control-lane head can run during the hold."""
+        minimum = int(self.setting("sealed_successor_min_members"))
+        if (
+            not minimum
+            or not self.setting("late_successor_insertion_enabled")
+            or not self.setting("pre_rebase_enabled")
+        ):
+            return None
+        head = self._head()
+        if head is not None and head["urgent"] != URGENT_EMERGENCY and head["lane"] != LANE_CONTROL:
+            return None
+        staging = self._staging_batches()
+        if len(staging) < 2 or staging[1]["id"] != batch["id"]:
+            return None
+        ahead = staging[0]
+        if not ahead["sealed"] or staging[1]["sealed"] or len(self._members(batch["id"])) < minimum:
+            return None
+        usable = ahead["pre_rebase_state"] in PRE_REBASE_USABLE and ahead["pre_rebase_tip"]
+        return ahead["id"], ahead["pre_rebase_tip"] if usable else ahead["tip"]
+
+    def _paths_shared_with_ahead(
+        self, batch: dict[str, Any], ahead: tuple[int, str], commit: str, canonical: str | None
+    ) -> list[str]:
+        """Files `commit` and either target changed since the batch's base, to different content."""
+
+        def differing(old: str, new: str) -> set[str]:
+            names = chain.git(self.clone, "diff", "--name-only", "--no-renames", "-z", old, new)
+            return {name for name in names.split("\0") if name}
+
+        changed = chain.commit_paths(self.clone, [commit])[commit]
+        shared: set[str] = set()
+        for target in dict.fromkeys((ahead[1], canonical)):
+            if target and (both := changed & differing(batch["base"], target)):
+                shared |= both & differing(commit, target)
+        return sorted(shared)
 
     # --- head reconciliation -----------------------------------------------------------------------
 

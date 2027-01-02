@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from queue_controller import PROJECT, ControllerCase
 
 from tauceti_queue import chain, feeds
-from tauceti_queue.controller import DEFAULT_SETTINGS, VERDICT_CONTEXTS, TaskError
+from tauceti_queue.controller import DEFAULT_SETTINGS, LANE_CONTROL, VERDICT_CONTEXTS, TaskError
 from tauceti_queue.fakes import Resolution, ScriptedAgent, make_controller, reopen_controller, run_git
 
 
@@ -23,23 +23,24 @@ class SealedSuccessor(ControllerCase):
         # A small configurable boundary exercises the same comparisons as the production 100.
         self.controller.set_setting("sealed_successor_min_members", 3, "test")
         self.controller.set_setting("repair_concurrency", 2, "test")
+        self.repo.advance_main({"Old/Seed.lean": "-- seed\n"})
         self.failing_head()
 
-    def add(self, batch, numbers):
+    def add(self, batch, numbers, changes=None):
         for number in numbers:
-            self.approve(number, {f"P{number}.lean": f"{number}\n"})
+            self.approve(number, (changes or {}).get(number, {f"P{number}.lean": f"{number}\n"}))
             row = self.controller.input_for(PROJECT, number)
             with self.controller._lock:
                 self.assertTrue(self.controller._probe(row, batch, self.clock()))
             batch = self.controller.store.row("batches", {"id": batch["id"]})
         return batch
 
-    def first(self, numbers=(201, 202, 203)):
-        return self.add(self.controller._open_batch(), numbers)
+    def first(self, numbers=(201, 202, 203), changes=None):
+        return self.add(self.controller._open_batch(), numbers, changes)
 
-    def later(self, numbers=(301, 302, 303, 304)):
+    def later(self, numbers=(301, 302, 303, 304), changes=None):
         batch = self.controller._create_open_batch(self.repo.main_sha(), self.clock())
-        return self.add(batch, numbers)
+        return self.add(batch, numbers, changes)
 
     def row(self, batch):
         return self.controller.store.row("batches", {"id": batch["id"]})
@@ -211,6 +212,212 @@ class SealedSuccessor(ControllerCase):
         self.assertIsNone(self.controller._head())
         self.assertEqual((self.row(first)["sealed"], self.row(later)["sealed"]), (1, 1))
         self.controller.renew_task(task.task_id, task.claim_token)
+
+    def headless(self, late=True, ahead_changes=None):
+        """The head landed while the next batch is being prepared; returns it, the one behind, the task."""
+        self.controller.set_setting("late_successor_insertion_enabled", late, "test")
+        first, later = self.first(changes=ahead_changes), self.later()
+        self.controller.tick()
+        task = self.claim_prepare()
+        run_git(
+            self.repo.clone, "push", "-q", str(self.repo.origin), f"{self.controller._head()['tip']}:refs/heads/main"
+        )
+        self.controller.tick()
+        self.assertIsNone(self.controller._head())
+        self.controller.renew_task(task.task_id, task.claim_token)
+        return first, later, task
+
+    def batch_of(self, number):
+        return self.controller.input_for(PROJECT, number)["batch_id"]
+
+    def test_late_insertion_is_off_by_default(self):
+        self.assertIs(DEFAULT_SETTINGS["late_successor_insertion_enabled"], False)
+        first, later, _ = self.headless(late=False)
+        self.assertEqual((self.row(first)["sealed"], self.row(later)["sealed"]), (1, 1))
+
+    def test_late_pr_joins_the_batch_behind_until_the_next_batch_is_the_head(self):
+        first, later, task = self.headless()
+        self.assertEqual((self.row(first)["sealed"], self.row(later)["sealed"]), (1, 0))
+        self.approve(501, {"P501.lean": "501\n"}, start=later["base"])
+        self.controller.tick()
+        self.assertEqual(self.batch_of(501), later["id"])
+        self.assertEqual(self.controller.status()["counters"]["late_insertions"], 1)
+        self.controller.release_task(task.task_id, task.claim_token, "prepared_clean")
+        self.controller.tick()
+        self.assertEqual(self.controller._head()["id"], first["id"])
+        self.assertEqual(self.row(later)["sealed"], 1, "sealed once its preparation can start")
+        self.approve(502, {"P502.lean": "502\n"}, start=later["base"])
+        self.controller.tick()
+        self.assertNotIn(self.batch_of(502), (first["id"], later["id"]))
+
+    def test_late_pr_sharing_a_file_with_the_batch_ahead_goes_to_the_following_batch(self):
+        first, later, _ = self.headless()
+        self.approve(501, {"P201.lean": "other\n"}, start=later["base"])
+        self.controller.tick()
+        self.assertNotIn(self.batch_of(501), (first["id"], later["id"]))
+        entries = self.controller.store.rows("journal", {"kind": "probe-late-overlap"})
+        self.assertEqual([entry["batch_id"] for entry in entries], [later["id"]])
+        self.assertIn('"paths":["P201.lean"]', entries[0]["detail"])
+        self.assertEqual(self.controller.status()["counters"]["late_insertions_refused"], 1)
+        self.approve(502, {"P502.lean": "502\n"}, start=later["base"])
+        self.controller.tick()
+        self.assertEqual(self.batch_of(502), later["id"], "a refusal does not close the batch")
+
+    def test_emergency_head_keeps_the_overlap_check_active(self):
+        first, later, _ = self.headless()
+        self.controller.set_setting("emergency_enabled", True, "test")
+        self.approve(600, {"Emergency.lean": "600\n"})
+        request = self.controller.request_emergency(PROJECT, 600, "admin-worker", surface="test")
+        self.assertTrue(request["accepted"])
+        self.controller.tick()
+        self.assertEqual(self.controller._head()["id"], self.batch_of(600))
+        self.assert_late_overlap_refused(first, later)
+
+    def test_control_lane_head_keeps_the_overlap_check_active(self):
+        first, later, _ = self.headless()
+        lane = self.controller._create_open_batch(self.repo.main_sha(), self.clock())
+        lane = self.add(lane, (600,))
+        self.controller.store.update("batches", {"id": lane["id"]}, lane=LANE_CONTROL)
+        self.controller._make_head(self.row(lane), self.clock())
+        self.assert_late_overlap_refused(first, later)
+
+    def assert_late_overlap_refused(self, first, later):
+        self.assertFalse(self.row(later)["sealed"])
+        self.approve(501, {"P201.lean": "overlap\n"}, start=later["base"])
+        self.controller.tick()
+        self.assertNotIn(self.batch_of(501), (None, first["id"], later["id"]))
+        entries = self.controller.store.journal_entries("probe-late-overlap")
+        self.assertEqual([entry["batch_id"] for entry in entries], [later["id"]])
+
+    def assert_directory_rename_refused(self, ahead_changes, late_changes):
+        first, later, _ = self.headless(ahead_changes={201: ahead_changes})
+        self.assertTrue(set(ahead_changes).isdisjoint(late_changes))
+        self.approve(501, late_changes, start=later["base"])
+        self.controller.tick()
+        self.assertNotIn(self.batch_of(501), (None, first["id"], later["id"]))
+        entries = self.controller.store.journal_entries("probe-late-replay-conflict")
+        self.assertEqual([entry["batch_id"] for entry in entries], [later["id"]])
+
+    def test_late_addition_to_a_directory_renamed_by_the_batch_ahead_is_refused(self):
+        self.assert_directory_rename_refused(
+            {"Old/Seed.lean": None, "New/Seed.lean": "-- seed\n"}, {"Old/Late.lean": "-- late\n"}
+        )
+
+    def test_late_rename_of_a_directory_with_an_addition_in_the_batch_ahead_is_refused(self):
+        self.assert_directory_rename_refused(
+            {"Old/Extra.lean": "-- extra\n"}, {"Old/Seed.lean": None, "New/Seed.lean": "-- seed\n"}
+        )
+
+    def test_no_hold_without_pre_rebase(self):
+        self.controller.set_setting("pre_rebase_enabled", False, "test")
+        first, later, _ = self.headless()
+        self.assertEqual((self.row(first)["sealed"], self.row(later)["sealed"]), (1, 1))
+
+    def pre_rebased_handoff(self):
+        self.controller, self.github, self.repo, self.clock = make_controller(self.root / "verified")
+        self.addCleanup(self.controller.store.close)
+        self.github.admins.add("admin-worker")
+        for key, value in {
+            "sealed_successor_min_members": 3,
+            "late_successor_insertion_enabled": True,
+            "repair_concurrency": 3,
+            "background_start_limit": 3,
+        }.items():
+            self.controller.set_setting(key, value, "test")
+        self.approve(101, {"A.lean": "a\n"})
+        self.controller.tick()
+        head = self.controller._head()
+        self.controller.store.update("batches", {"id": head["id"]}, verified_tip=head["tip"])
+        first = self.first()
+        later = self.later(changes={301: {"P201.lean": "301's version\n"}})
+        self.controller.tick()
+        first = self.row(first)
+        self.assertTrue(first["pre_rebase_tip"])
+        return head, first, later
+
+    def land_during_preparation(self, head, first, later):
+        run_git(self.repo.clone, "push", "-q", str(self.repo.origin), f"{head['tip']}:refs/heads/main")
+        self.controller.tick()
+        self.assertIsNone(self.controller._head())
+        self.assertEqual(self.controller._successor_held_open(self.row(later)), (first["id"], first["pre_rebase_tip"]))
+
+    def test_late_prs_are_carried_onto_the_claimed_pre_rebase_resolution(self):
+        head, first, later = self.pre_rebased_handoff()
+        preparing = self.controller.claim_task("preparer", "admin-worker")
+        self.assertEqual((preparing.kind, preparing.batch_id), ("prepare", first["id"]))
+        resolver = ScriptedAgent(
+            "resolver",
+            "admin-worker",
+            self.repo,
+            self.root / "resolver",
+            lambda _: {f"{PROJECT}#301": Resolution({"P201.lean": "both versions\n"}, explanation="Kept both.")},
+        )
+        resolving = resolver.claim(self.controller)
+        self.assertEqual(
+            (resolving.kind, resolving.batch_id, resolving.onto), ("pre_rebase", later["id"], first["pre_rebase_tip"])
+        )
+        self.land_during_preparation(head, first, later)
+        for number in (501, 502):
+            self.approve(number, {f"P{number}.lean": f"{number}\n"}, start=later["base"])
+            self.controller.tick()
+            self.assertEqual(self.batch_of(number), later["id"])
+        tip = resolver.produce(resolving)
+        self.assertTrue(self.controller.submit_task(resolving.task_id, resolving.claim_token, tip).accepted)
+        self.controller.release_task(preparing.task_id, preparing.claim_token, "prepared_clean")
+        self.controller.tick()
+        self.assertEqual(self.controller._head()["id"], first["id"])
+        later = self.row(later)
+        self.assertTrue(later["sealed"])
+        for path, content in {"P201.lean": "both versions\n", "P501.lean": "501\n", "P502.lean": "502\n"}.items():
+            self.assertEqual(chain.git(self.controller.clone, "show", f"{later['pre_rebase_tip']}:{path}"), content)
+        tasks = self.controller.store.rows("tasks", {"batch_id": later["id"], "kind": "pre_rebase"})
+        self.assertEqual([task["id"] for task in tasks], [resolving.task_id])
+
+    def test_late_probe_is_retried_when_the_batch_ahead_moves_meanwhile(self):
+        head, first, later = self.pre_rebased_handoff()
+        preparer = ScriptedAgent(
+            "preparer",
+            "admin-worker",
+            self.repo,
+            self.root / "preparer",
+            lambda _: {f"{PROJECT}#201": Resolution({"P501.lean": "ahead\n"}, explanation="Added a file.")},
+            verified=True,
+        )
+        preparing = preparer.claim(self.controller)
+        self.assertEqual((preparing.kind, preparing.batch_id), ("prepare", first["id"]))
+        self.land_during_preparation(head, first, later)
+        tip = preparer.produce(preparing)
+        self.approve(501, {"P501.lean": "501\n"}, start=later["base"])
+        row = self.controller.input_for(PROJECT, 501)
+        original = self.controller._paths_shared_with_ahead
+
+        def overlap_then_adopt(*args):
+            paths = original(*args)
+            self.assertFalse(paths)
+            adoption = self.controller.submit_task(
+                preparing.task_id, preparing.claim_token, tip, worker_notes=preparer.notes(tip)
+            )
+            self.assertTrue(adoption.accepted)
+            return paths
+
+        with self.controller._lock, patch.object(self.controller, "_paths_shared_with_ahead", overlap_then_adopt):
+            self.assertFalse(self.controller._probe(row, self.row(later), self.clock()))
+        self.assertNotEqual(first["pre_rebase_tip"], self.row(first)["pre_rebase_tip"])
+        row = self.controller.input_for(PROJECT, 501)
+        self.assertEqual(row["last_probe"], "batch-moved")
+        with self.controller._lock:
+            self.assertFalse(self.controller._probe(row, self.row(later), self.clock()))
+        self.assertEqual(self.controller.input_for(PROJECT, 501)["last_probe"], "late-overlap")
+
+    def test_late_pr_on_newer_main_goes_to_the_following_batch(self):
+        first, later, _ = self.headless()
+        self.assertNotEqual(later["base"], self.repo.main_sha())
+        self.approve(501, {"P501.lean": "501\n"}, start=self.repo.main_sha())
+        self.controller.tick()
+        self.assertNotIn(self.batch_of(501), (None, first["id"], later["id"]))
+        entries = self.controller.store.rows("journal", {"kind": "probe-late-newer-base"})
+        self.assertEqual([entry["batch_id"] for entry in entries], [later["id"]])
+        self.assertEqual(self.controller.status()["counters"]["late_insertions_refused"], 1)
 
     def test_handoff_does_not_skip_a_small_oldest_unsealed_batch(self):
         first = self.first()
