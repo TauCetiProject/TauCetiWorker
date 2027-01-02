@@ -2224,23 +2224,28 @@ def run_agent_proc(
                 authoring_account = (
                     quota.claude_account_fingerprint() if provider == "claude" else quota.codex_account_fingerprint()
                 )
+        from .lean_pressure_monitor import LeanPressureMonitor
+
+        proc_env, pressure_monitor = LeanPressureMonitor.start(env)
         stack = contextlib.ExitStack()
         try:
             proc = stack.enter_context(
                 owned_process(
                     argv,
                     cwd=cwds,
-                    env=env,
+                    env=proc_env,
                     stdin=subprocess.DEVNULL if stdin_text is None else subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
                     errors="replace",
                     bufsize=1,
-                    pass_fds=lease_fds(env),
+                    pass_fds=lease_fds(proc_env),
                 )
             )
         except OSError as error:
+            if pressure_monitor is not None:
+                pressure_monitor.close()
             raise AgentLaunchUnavailable(f"Agent process could not start: {error}") from error
         assert proc.stdout is not None
         finished = threading.Event()
@@ -2269,6 +2274,8 @@ def run_agent_proc(
                 monitor = thread
             if storage is not None:
                 storage.watch(proc, finished)
+            if pressure_monitor is not None:
+                pressure_monitor.watch(finished)
             for line in proc.stdout:
                 if session_path:
                     try:
@@ -2314,6 +2321,8 @@ def run_agent_proc(
                     monitor.join(3)
                 if feeder is not None:
                     feeder.join(3)
+                if pressure_monitor is not None:
+                    pressure_monitor.close()
                 if storage is not None:
                     # The group is reaped. Also on an exceptional exit, so a killed round is
                     # still abandoned; past the cap this raises RoundAbandoned.

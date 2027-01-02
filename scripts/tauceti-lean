@@ -40,6 +40,11 @@ PROCESS_THREADS_VARIABLE = "TAUCETI_LEAN_PROCESS_THREADS"
 # Set in a slot holder's environment: a Lean it starts runs under its slot, never waits for another
 # (all slots held by Leans waiting for their own children would never free one).
 SLOT_HELD_VARIABLE = "TAUCETI_LEAN_SLOT_HELD"
+# Optional out-of-band JSONL file watched by tauceti_worker so prolonged pressure waits are surfaced
+# in worker logs without writing to Lean's stdout/stderr (which fails `lake build --iofail`).
+WAIT_LOG_VARIABLE = "TAUCETI_LEAN_PRESSURE_WAIT_LOG"
+WAIT_REPORT_GRACE_SECONDS = 15.0
+WAIT_REPORT_INTERVAL_SECONDS = 60.0
 
 _TRACE = None
 
@@ -247,10 +252,36 @@ def cpu_usage():
         return percent
 
 
-def wait_for_capacity():
+def _target_file(args):
+    """Short display label for the Lean source file being compiled, or None."""
+    for arg in args:
+        if arg.endswith(".lean"):
+            parts = Path(arg).parts
+            return "/".join(parts[-2:]) if len(parts) >= 2 else parts[-1]
+    return None
+
+
+def _write_wait_event(path, payload):
+    """Append one out-of-band JSONL wait event; telemetry errors never delay or fail compilation."""
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            stream.write(json.dumps(payload, separators=(",", ":")) + "\n")
+            stream.flush()
+    except OSError:
+        pass
+
+
+def wait_for_capacity(target=None):
     waiting = False
     # Successful compiler output is a build failure under `lake build --iofail`.
     debug = os.environ.get("TAUCETI_LEAN_PRESSURE_DEBUG") == "1"
+    wait_log = os.environ.get(WAIT_LOG_VARIABLE)
+    wait_started = None
+    last_reported = None
+    reported = False
     while True:
         cpu = cpu_usage()
         total, available = memory()
@@ -261,7 +292,19 @@ def wait_for_capacity():
         if cpu <= CPU_LIMIT_PERCENT and used <= limit and not near:
             if waiting and debug:
                 print("tauceti-lean: capacity available; starting Lean", file=sys.stderr, flush=True)
+            if reported and wait_log:
+                _write_wait_event(
+                    wait_log,
+                    dict(
+                        event="resumed",
+                        pid=os.getpid(),
+                        waited_seconds=round(max(0.0, time.monotonic() - wait_started), 1),
+                        target=target,
+                    ),
+                )
             return
+        ram = used > limit or near
+        reason = "cpu+ram" if cpu > CPU_LIMIT_PERCENT and ram else "cpu" if cpu > CPU_LIMIT_PERCENT else "ram"
         if not waiting and debug:
             print(
                 f"tauceti-lean: waiting (CPU {cpu:.1f}% / {CPU_LIMIT_PERCENT}%, "
@@ -271,12 +314,35 @@ def wait_for_capacity():
                 file=sys.stderr,
                 flush=True,
             )
+        if wait_log:
+            now = time.monotonic()
+            if wait_started is None:
+                wait_started = now
+            waited = now - wait_started
+            if (not reported and waited >= WAIT_REPORT_GRACE_SECONDS) or (
+                reported and now - last_reported >= WAIT_REPORT_INTERVAL_SECONDS
+            ):
+                _write_wait_event(
+                    wait_log,
+                    dict(
+                        event="waiting",
+                        pid=os.getpid(),
+                        reason=reason,
+                        cpu=round(cpu, 1),
+                        cpu_limit=CPU_LIMIT_PERCENT,
+                        mem_used=round(used, 1),
+                        mem_limit=limit,
+                        mem_available_bytes=available,
+                        mem_total_bytes=total,
+                        headroom_bytes=headroom,
+                        waited_seconds=round(waited, 1),
+                        target=target,
+                    ),
+                )
+                reported = True
+                last_reported = now
         waiting = True
-        ram = used > limit or near
-        pause(
-            random.uniform(1, 5),
-            "cpu+ram" if cpu > CPU_LIMIT_PERCENT and ram else "cpu" if cpu > CPU_LIMIT_PERCENT else "ram",
-        )
+        pause(random.uniform(1, 5), reason)
 
 
 def take_slot():
@@ -488,7 +554,7 @@ def main(args=None):
             _TRACE = None if "--server" in args else Trace()
             take_slot()
             process_threads()
-            wait_for_capacity()
+            wait_for_capacity(target=_target_file(args))
             if _TRACE:
                 _TRACE.event("run")
         exec_lean(lean, args)
