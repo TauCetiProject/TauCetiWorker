@@ -161,7 +161,7 @@ class ImportGaps(unittest.TestCase):
             },
             start=base_sha,
         )
-        self.assertEqual(self.gaps(big), (frozenset(), None))
+        self.assertEqual(self.gaps(big), (frozenset(), "unavailable import header: TauCeti/Big.lean"))
 
     def test_commented_and_unicode_imports_are_confirmed_against_the_header(self):
         path = "TauCeti/Uses.lean"

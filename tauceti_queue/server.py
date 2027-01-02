@@ -125,6 +125,7 @@ ERROR_STATUS = {
     "claim-expired": 409,
     "claim-superseded": 409,
     "version-mismatch": 409,
+    "insertion-labels-unavailable": 503,
     "not-authorized": 403,
     "stale-head": 409,
     "push-refused": 422,

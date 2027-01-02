@@ -494,6 +494,14 @@ class Adapter(unittest.TestCase):
         self.assertEqual(dn.parse_log("nothing", HEAD)["reason"], "record_missing")
         self.assertEqual(dn.parse_log("DECLARATION-NAMES " + json.dumps(dict(raw, added={})), HEAD)["state"], "empty")
 
+    def test_pull_labels_distinguish_empty_from_unavailable(self):
+        data = pr_json()
+        data.pop("labels")
+        self.assertFalse(ga.PullRequest.from_json(data).labels_available)
+        for value in (None, [{}], [{"name": None}]):
+            self.assertFalse(ga.PullRequest.from_json(dict(data, labels=value)).labels_available)
+        self.assertTrue(ga.PullRequest.from_json(dict(data, labels=[])).labels_available)
+
     def test_fetch_pr(self):
         transport = FakeTransport()
         transport.add("GET", f"https://api.github.com/repos/{TAUCETI}/pulls/42", 200, pr_json())

@@ -1,5 +1,6 @@
 {
   "insertion_age_window": 16,
+  "repair_insertion_conflicts": false,
   "repair_concurrency": 3,
   "stall_interval_seconds": 900,
   "approval_poll_interval_seconds": 900,

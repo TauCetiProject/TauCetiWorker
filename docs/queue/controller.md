@@ -205,6 +205,33 @@ them. The urgent lane still inserts into the first unsealed batch; it cannot ext
 A sealed successor does not consume unsealed capacity. Its membership remains closed after its
 preparation finishes, including after a controller restart or disabling new successor sealing.
 
+With `repair_insertion_conflicts` enabled, a direct conflict on a fresh ordinary batch
+(version zero, never populated) can go to a repair worker. A formerly populated batch
+that emptied through withdrawal keeps the ordinary refusal behavior.
+The trial accepts only changes confined to `TauCeti.lean`
+and `.lean` files under `TauCeti/`. This applies to the approved changes, conflict paths
+and the worker's resolution of the initial chain, including checkpoints. Only ordinary
+non-executable files qualify. Discovery of an opt-out during that repair protects the member.
+Before accepting a resolution or checkpoint, the controller rechecks the PR's live labels
+to catch missed or out-of-order opt-out events. A missing or raced label read returns
+HTTP 503 so the worker can retry delivery of the same verified result.
+The controller squashes the approved GitHub head on its unique
+merge base with current main and checks that replaying that one commit reproduces the conflict.
+An opt-out, control input, emergency, disabled publication, zero repair concurrency, unsupported scope, unavailable
+import scan or new import gap on the source chain keeps the ordinary refusal path.
+If the existing scan cannot read a candidate header on either side, ordinary
+admission still uses known gaps, but the trial does not start a repair.
+The controller rechecks the live PR and admission, then records the member and a
+`rebase_conflict` task atomically. The batch accepts no further inputs on that initial
+tree. The task waits for publication of both the batch and input refs before a worker
+can claim it. A later worker waits for publication of a valid checkpoint and resumes
+from it. Re-enabling publication also enqueues any missing checkpoint ref.
+Rebuilding the head or moving the pending member into an emergency singleton is refused. Its repair
+stays on the checked target even when main advances. The adopted chain
+then follows the usual rebase and staging rules. The usual worker limits, stall recovery, adoption
+checks and staging CI apply. Disabling the setting stops new offers and leaves accepted work
+with the queue. The `insertion-repair` journal entry links the PR, batch, target and task.
+
 Missing-source insertion probes wait only for sources absent from the probed batch's base and tip
 that another active batch introduces or the current canonical tree supplies. An older open batch
 can therefore wait to refresh its base after a module lands. A head merely inheriting a module is
@@ -1091,6 +1118,7 @@ and reported in status:
 | setting | initial | meaning |
 | --- | --- | --- |
 | `insertion_age_window` | 16 | size of the age window the draw is taken from |
+| `repair_insertion_conflicts` | false | offer direct conflicts on a fresh version-zero ordinary batch to a rebase worker |
 | `open_batch_limit` | 2 | unsealed batches at most; the sealed successor does not consume this capacity |
 | `sealed_successor_min_members` | 100 | seal oldest unsealed batches at this size until two active batches are sealed in total, including the head; 0 disables new successor sealing |
 | `repair_concurrency` | 1 | maximum live task claims in total; background tasks hold at most one fewer, so 1 allows no background claims |
