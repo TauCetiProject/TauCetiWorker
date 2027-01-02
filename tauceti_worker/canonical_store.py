@@ -89,6 +89,17 @@ def sidecar(directory, name):
     return directory / "meta" / name[:2] / (name + ".json")
 
 
+def drop_sidecar(directory, name):
+    """Remove an evicted object's sidecar; returns the bytes that freed, for the collector's cap."""
+    path = sidecar(directory, name)
+    try:
+        info = path.lstat()
+        path.unlink()
+    except FileNotFoundError:
+        return 0
+    return info.st_blocks * 512 if info.st_nlink == 1 else 0
+
+
 @contextlib.contextmanager
 def object_lock(directory, name, *, exclusive=False, blocking=True, deadline=None):
     """The object's shard lock. With a monotonic `deadline`, poll until then, then raise TimeoutError."""
@@ -1334,7 +1345,7 @@ def release(pool, name, guard, *, dry=False):
                 for alias in aliases:
                     guard.unlink(alias, info, recent_ok=True)
                 if directory / "objects" / name in aliases:
-                    sidecar(directory, name).unlink(missing_ok=True)  # Our metadata for the evicted name.
+                    freed += drop_sidecar(directory, name)  # Our metadata for the evicted name.
             freed += info.st_blocks * 512
     return freed
 
@@ -1515,6 +1526,9 @@ def _logged(phase, run):
     return report
 
 
+PRESSURE_CHECK_SECONDS = 5  # a sweep skipping leased objects still sees free space fall meanwhile
+
+
 def sweep(
     pool,
     report,
@@ -1529,11 +1543,14 @@ def sweep(
     deadline=None,
     stop=None,
     housekeeping=True,
+    pressure=None,
 ):
     """Evict canonical objects only their own pool names link to, under the exclusive object lock.
 
     Link counts are evidence, not a refcount: a checkout or private store that links an object
-    keeps it alive. Names a checkout recorded at a recent relink are kept unless under pressure.
+    keeps it alive. Names a checkout recorded at a recent relink are kept unless under pressure:
+    ``urgent`` at the start, then ``pressure(freed)`` (bytes freed so far, expired leases
+    included) at the first candidate, after each eviction and every ``PRESSURE_CHECK_SECONDS``.
     ``stop()`` turning true ends the sweep like its deadline; ``report["evicted_objects"]`` counts
     the objects it evicted. ``housekeeping=False`` leaves expired leases and orphaned sidecars to
     the collector: their unlocked deletion can race a relink renewing them.
@@ -1550,7 +1567,7 @@ def sweep(
     if not objects.is_dir():
         return 0
     leased = None
-    freed = 0
+    freed, judged, judged_at = 0, None, 0.0
     # Open descriptors add no link: protect every inode the collector saw open.
     guard = Guard(opened=opened)
     refused = rejected(pool)
@@ -1560,7 +1577,10 @@ def sweep(
             break
         with contextlib.suppress(FileNotFoundError):
             if now - lease.stat().st_mtime > lifetime:
+                size = lease.stat().st_blocks * 512
                 remove(lease, pool, report, dry=dry, check_users=False, mounts=[])
+                if not dry and not lease.exists():
+                    freed += size  # counted before pressure is judged: the pool shrank by it
     for entry in os.scandir(objects):  # Lazily: the store can hold millions of objects.
         path = Path(entry.path)
         if past(deadline):
@@ -1587,6 +1607,11 @@ def sweep(
                     aliases.append(old)
             if info.st_nlink > len(aliases):
                 continue
+            if pressure is not None and (freed != judged or time.monotonic() - judged_at >= PRESSURE_CHECK_SECONDS):
+                judged, judged_at = freed, time.monotonic()
+                was_urgent, urgent = urgent, pressure(freed)
+                if was_urgent and not urgent:
+                    leased = None  # read the leases again: relinks may have recorded more meanwhile
             if not urgent:
                 if leased is None:
                     leased = set()
@@ -1610,7 +1635,7 @@ def sweep(
                     freed += info.st_blocks * 512
                     continue
                 unlinked = [guard.unlink(alias, info, recent_ok=True) for alias in aliases]
-                sidecar(directory, name).unlink(missing_ok=True)  # Our metadata for the evicted name.
+                freed += drop_sidecar(directory, name)  # Our metadata for the evicted name.
                 freed += info.st_blocks * 512
                 if all(unlinked):
                     report["evicted_objects"] = report.get("evicted_objects", 0) + 1

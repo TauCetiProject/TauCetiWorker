@@ -156,6 +156,119 @@ def atomic_json(path, value):
             temporary.unlink(missing_ok=True)  # A failed write (ENOSPC) leaves no partial file.
 
 
+HYDRATIONS = "hydrations"  # in the pool: one locked record per hydration under way
+HYDRATED = "hydrated.json"  # in the pool: when the last hydration that completed began
+
+
+@contextlib.contextmanager
+def _hydration_metadata(pool):
+    """The short pool lock over hydration records: taking a record's prior completion and making
+    the record visible, publishing a completion and removing the record, and the collector's
+    snapshot of both. Never held while a hydration runs. Best effort: without it, records still
+    work, and a race only makes the collector keep more."""
+    stream = None
+    try:
+        directory = pool / HYDRATIONS
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        stream = (directory / ".lock").open("a+")
+        fcntl.flock(stream, fcntl.LOCK_EX)
+    except OSError as error:
+        log(f"expanded cache: hydration records unlocked: {error}")
+    try:
+        yield
+    finally:
+        if stream is not None:
+            stream.close()
+
+
+@contextlib.contextmanager
+def hydrating(pool):
+    """Record a hydration under way and, once it completes, when it began.
+
+    The pool collector keeps the build last hydrated in full and whatever a hydration under way
+    may reuse (`cache_storage.collect`): a slow hydration's first batches must not make the
+    collector take the previous complete build for an old one, nor may a later completion (another
+    round's build), so the record carries the completion before it began (``after``). The record
+    is held under an exclusive flock and is visible only once locked, so one whose lock is free is
+    a dead hydration's. Recording is best effort: a hydration never fails for want of its record."""
+    directory = pool / HYDRATIONS
+    started = time.time()
+    stream = temporary = path = None
+    with _hydration_metadata(pool):
+        before = read_json(pool / HYDRATED).get("started_at")
+        try:
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd, temporary = tempfile.mkstemp(dir=directory, prefix=".pending-", suffix=".json")
+            stream = os.fdopen(fd, "w")
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            json.dump(dict(started_at=started, after=before if _number(before) else None, pid=os.getpid()), stream)
+            stream.flush()
+            path = directory / Path(temporary).name.removeprefix(".pending-")
+            os.replace(temporary, path)
+        except OSError as error:
+            log(f"expanded cache: hydration under way not recorded: {error}")
+    completed = False
+    try:
+        yield
+        completed = True
+    finally:
+        with _hydration_metadata(pool):
+            if completed:
+                last = read_json(pool / HYDRATED).get("started_at")
+                if not _number(last) or last <= started:
+                    try:
+                        atomic_json(pool / HYDRATED, dict(started_at=started, finished_at=time.time()))
+                    except OSError as error:
+                        log(f"expanded cache: completed hydration not recorded: {error}")
+            with contextlib.suppress(OSError):
+                for name in (temporary, path):
+                    if name is not None:
+                        Path(name).unlink(missing_ok=True)
+        if stream is not None:
+            with contextlib.suppress(OSError):  # a buffered write that failed (ENOSPC) fails again
+                stream.close()
+
+
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def hydrations(pool, *, prune=True):
+    """(when the last completed hydration began or None, when each hydration under way began and
+    when the completion before it began, whether one under way has no such completion), read in
+    one snapshot under the records' lock.
+
+    A record whose lock is free is a dead hydration's: ``prune`` deletes it, and a temporary
+    record never renamed into place once it is a day old."""
+    active, unpinned = [], False
+    directory = pool / HYDRATIONS
+    with _hydration_metadata(pool) if directory.is_dir() else contextlib.nullcontext():
+        last = read_json(pool / HYDRATED).get("started_at")
+        for path in directory.glob("*.json") if directory.is_dir() and not directory.is_symlink() else ():
+            try:
+                if path.name.startswith("."):
+                    if prune and time.time() - path.lstat().st_mtime > 86400:
+                        path.unlink(missing_ok=True)
+                    continue
+                with path.open() as stream:
+                    try:
+                        fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        record = json.loads(stream.read() or "{}")
+                        if _number(record.get("started_at")):
+                            active.append(record["started_at"])
+                            if _number(record.get("after")):
+                                active.append(record["after"])
+                            else:
+                                unpinned = True
+                        continue
+                    if prune:
+                        path.unlink(missing_ok=True)
+            except (OSError, ValueError, AttributeError):
+                continue
+    return (last if _number(last) else None), active, unpinned
+
+
 class LinkDeferred(Unavailable):
     """A payload's source may still be written: spreading it now could spread later writes."""
 
@@ -713,173 +826,22 @@ def _expand(
     pending = [(inputs, archive) for archive, inputs in grouped.items()]
     if not pending:
         return
-    deadline = math.inf if deadline is None else deadline
-    program = None
-    prefix = None
-    completed = 0
-    from .canonical_store import Guard, fingerprint, reconcile, rejected
+    # Recorded for the pool collector, which keeps what a hydration under way may reuse.
+    with hydrating(pool):
+        deadline = math.inf if deadline is None else deadline
+        program = None
+        prefix = None
+        completed = 0
+        from .canonical_store import Guard, fingerprint, reconcile, rejected
 
-    guard = Guard()  # One lazy /proc scan for every alias this expansion may replace.
-    refused = rejected(pool)  # read once per expansion, not once per entry
-    for offset in range(0, len(pending), 128):
-        with contextlib.ExitStack() as stack:
-            missing = []
-            batch = pending[offset : offset + 128]
+        guard = Guard()  # One lazy /proc scan for every alias this expansion may replace.
+        refused = rejected(pool)  # read once per expansion, not once per entry
+        for offset in range(0, len(pending), 128):
+            with contextlib.ExitStack() as stack:
+                missing = []
+                batch = pending[offset : offset + 128]
 
-            def hydrated(input_hash, entry):
-                hydrate(
-                    entry,
-                    private,
-                    input_hash,
-                    private_mappings=private_mappings,
-                    report=report,
-                    guard=guard,
-                    refused=refused,
-                    ci_outputs=ci_outputs,
-                    remembered=remembered,
-                )
-                report["hits"] += 1
-
-            # Hydrating a published entry only reads it, so it takes SHARED locks: rounds that
-            # hydrate the same entries never wait on each other. Exclusive locks are taken only
-            # below, for the entries this batch must publish or replace.
-            unusable = []
-            try:
-                with locked_all(pool, [archive[:-5] for _, archive in batch], deadline=deadline, shared=True):
-                    for input_hash, archive in batch:
-                        entry = pool / "entries" / archive[:-5]
-                        try:
-                            if (entry / "entry.json").is_file():
-                                hydrated(input_hash, entry)
-                                completed += 1
-                            else:
-                                missing.append((input_hash, archive, entry))
-                        except (ValueError, KeyError) as error:
-                            unusable.append((input_hash, archive, entry, error))
-            except BlockingIOError:
-                raise Unavailable("expansion entries still locked at the preparation deadline") from None
-            if not missing and not unusable:
-                continue
-            if program is None:
-                # Before the exclusive entry locks, which every other round needing these entries
-                # waits on with no deadline: a slow or failing helper build then holds up only
-                # this round. After the first build it is a cached file lookup. Another round
-                # building the same helper is waited for, but not for ever.
-                try:
-                    program = native(cwd, env, pool, deadline=min(deadline, time.monotonic() + HELPER_WAIT_SECONDS))
-                except BlockingIOError:
-                    raise Unavailable("hash helper still being built by another round") from None
-            try:
-                # Another publisher is useful work: wait for it, then hydrate its entry.
-                keys = [archive[:-5] for _, archive, *_ in missing + unusable]
-                stack.enter_context(locked_all(pool, keys, deadline=deadline))
-            except BlockingIOError:
-                raise Unavailable("expansion entries still locked at the preparation deadline") from None
-            pending_here, missing = missing, []
-            for input_hash, archive, entry, error in unusable:
-                try:
-                    hydrated(input_hash, entry)  # replaced by another publisher meanwhile
-                    completed += 1
-                    continue
-                except (ValueError, KeyError, FileNotFoundError):
-                    pass
-                log(f"expanded cache: replacing unusable entry {archive[:-5]}: {error}")
-                if entry.is_dir() and not entry.is_symlink():
-                    # Only this invalid entry's alias names go, under its exclusive entry
-                    # lock; every linked inode survives in its other names.
-                    shutil.rmtree(entry)
-                missing.append((input_hash, archive, entry))
-            for input_hash, archive, entry in pending_here:
-                try:
-                    if (entry / "entry.json").is_file():
-                        hydrated(input_hash, entry)  # another round published it meanwhile
-                        completed += 1
-                        continue
-                except (ValueError, KeyError) as error:
-                    log(f"expanded cache: replacing unusable entry {archive[:-5]}: {error}")
-                    if entry.is_dir() and not entry.is_symlink():
-                        shutil.rmtree(entry)
-                missing.append((input_hash, archive, entry))
-            if not missing:
-                continue
-            staging = pool / "staging"
-            staging.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=staging, prefix="expand-") as tmp:
-                work = Path(tmp)
-                stack.enter_context(locked(pool, "stage-" + work.name))
-                verified = hashes(program, [download / "artifacts" / a for _, a, _ in missing], work)
-                jobs = []
-                for input_hash, archive, _ in missing:
-                    if verified[str(download / "artifacts" / archive)] != archive[:-5]:
-                        raise CorruptArchive(archive)
-                    base = work / archive[:-5]
-                    (base / "lib").mkdir(parents=True)
-                    (base / "ir").mkdir()
-                    jobs.append(
-                        dict(
-                            file=str(download / "artifacts" / archive),
-                            hash=input_hash[0],
-                            base=[str(base / "lib"), str(base / "ir")],
-                        )
-                    )
-                if prefix is None:
-                    prefix = lean_prefix(cwd, env)  # once per expansion, not once per batch
-
-                def clear_partial_output(jobs=jobs):
-                    for job in jobs:
-                        for directory in job["base"]:
-                            shutil.rmtree(directory)
-                            os.mkdir(directory)
-
-                run_tool(
-                    subprocess.run,
-                    [str(prefix / "bin/leantar"), "--jobs", "4", "-x", "-j", "-"],
-                    timeout=60,
-                    reset=clear_partial_output,
-                    input=json.dumps(jobs),
-                    text=True,
-                    check=True,
-                    capture_output=True,
-                )
-                files = [p for p in work.rglob("*") if p.is_file() and p.suffix not in (".trace", ".hash", ".json")]
-                computed = hashes(program, files, work)
-                for input_hash, archive, entry in missing:
-                    base = work / archive[:-5]
-                    traces = list(base.rglob("*.trace"))
-                    if len(traces) != 1:
-                        raise ValueError("archive must contain one module trace")
-                    data = read_json(traces[0]).get("outputs")
-                    names = descriptions(data)
-                    artifacts = {
-                        computed[str(p)] + "." + p.name.split(".", 1)[1]: p
-                        for p in base.rglob("*")
-                        if str(p) in computed
-                    }
-                    data["l"] = archive
-                    names = descriptions(data)
-                    publication = base / "publish"
-                    publication.mkdir()
-                    artifacts[archive] = download / "artifacts" / archive
-                    for name in names:
-                        # Deduplicate identical outputs across archive bundles as well as workers.
-                        shared = pool / ("archives" if name.endswith(".ltar") else "artifacts") / name
-                        # An identical canonical object (a local build published first) wins.
-                        reconcile(pool, name, artifacts[name], guard=guard, refused=refused)
-                        # Create a publication link FIRST, so a newly published canonical
-                        # artifact never appears to GC as an unreferenced single link.
-                        artifacts[name].chmod(0o444)  # Read-only even if `shared` keeps other bytes.
-                        link(artifacts[name], publication / name, guard)
-                        link(publication / name, shared, guard)
-                        shared.chmod(0o444)  # Only ever removes write permission.
-                        reconcile(pool, name, shared, guard=guard, refused=refused)
-                        if shared.stat().st_ino != (publication / name).stat().st_ino and (
-                            fingerprint(shared.lstat()) not in refused  # Never adopt rejected bytes.
-                        ):
-                            (publication / name).unlink()  # Our staging name.
-                            link(shared, publication / name, guard)
-                    atomic_json(publication / "entry.json", dict(data=data))
-                    entry.parent.mkdir(parents=True, exist_ok=True)
-                    os.replace(publication, entry)  # A new entry name from our staging directory.
+                def hydrated(input_hash, entry):
                     hydrate(
                         entry,
                         private,
@@ -891,10 +853,163 @@ def _expand(
                         ci_outputs=ci_outputs,
                         remembered=remembered,
                     )
-                    report["expanded"] += 1
-                    completed += 1
-    if completed != len(pending):
-        raise Unavailable(f"expanded {completed} of {len(pending)} selected archives")
+                    report["hits"] += 1
+
+                # Hydrating a published entry only reads it, so it takes SHARED locks: rounds that
+                # hydrate the same entries never wait on each other. Exclusive locks are taken only
+                # below, for the entries this batch must publish or replace.
+                unusable = []
+                try:
+                    with locked_all(pool, [archive[:-5] for _, archive in batch], deadline=deadline, shared=True):
+                        for input_hash, archive in batch:
+                            entry = pool / "entries" / archive[:-5]
+                            try:
+                                if (entry / "entry.json").is_file():
+                                    hydrated(input_hash, entry)
+                                    completed += 1
+                                else:
+                                    missing.append((input_hash, archive, entry))
+                            except (ValueError, KeyError) as error:
+                                unusable.append((input_hash, archive, entry, error))
+                except BlockingIOError:
+                    raise Unavailable("expansion entries still locked at the preparation deadline") from None
+                if not missing and not unusable:
+                    continue
+                if program is None:
+                    # Before the exclusive entry locks, which every other round needing these entries
+                    # waits on with no deadline: a slow or failing helper build then holds up only
+                    # this round. After the first build it is a cached file lookup. Another round
+                    # building the same helper is waited for, but not for ever.
+                    try:
+                        program = native(cwd, env, pool, deadline=min(deadline, time.monotonic() + HELPER_WAIT_SECONDS))
+                    except BlockingIOError:
+                        raise Unavailable("hash helper still being built by another round") from None
+                try:
+                    # Another publisher is useful work: wait for it, then hydrate its entry.
+                    keys = [archive[:-5] for _, archive, *_ in missing + unusable]
+                    stack.enter_context(locked_all(pool, keys, deadline=deadline))
+                except BlockingIOError:
+                    raise Unavailable("expansion entries still locked at the preparation deadline") from None
+                pending_here, missing = missing, []
+                for input_hash, archive, entry, error in unusable:
+                    try:
+                        hydrated(input_hash, entry)  # replaced by another publisher meanwhile
+                        completed += 1
+                        continue
+                    except (ValueError, KeyError, FileNotFoundError):
+                        pass
+                    log(f"expanded cache: replacing unusable entry {archive[:-5]}: {error}")
+                    if entry.is_dir() and not entry.is_symlink():
+                        # Only this invalid entry's alias names go, under its exclusive entry
+                        # lock; every linked inode survives in its other names.
+                        shutil.rmtree(entry)
+                    missing.append((input_hash, archive, entry))
+                for input_hash, archive, entry in pending_here:
+                    try:
+                        if (entry / "entry.json").is_file():
+                            hydrated(input_hash, entry)  # another round published it meanwhile
+                            completed += 1
+                            continue
+                    except (ValueError, KeyError) as error:
+                        log(f"expanded cache: replacing unusable entry {archive[:-5]}: {error}")
+                        if entry.is_dir() and not entry.is_symlink():
+                            shutil.rmtree(entry)
+                    missing.append((input_hash, archive, entry))
+                if not missing:
+                    continue
+                staging = pool / "staging"
+                staging.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=staging, prefix="expand-") as tmp:
+                    work = Path(tmp)
+                    stack.enter_context(locked(pool, "stage-" + work.name))
+                    verified = hashes(program, [download / "artifacts" / a for _, a, _ in missing], work)
+                    jobs = []
+                    for input_hash, archive, _ in missing:
+                        if verified[str(download / "artifacts" / archive)] != archive[:-5]:
+                            raise CorruptArchive(archive)
+                        base = work / archive[:-5]
+                        (base / "lib").mkdir(parents=True)
+                        (base / "ir").mkdir()
+                        jobs.append(
+                            dict(
+                                file=str(download / "artifacts" / archive),
+                                hash=input_hash[0],
+                                base=[str(base / "lib"), str(base / "ir")],
+                            )
+                        )
+                    if prefix is None:
+                        prefix = lean_prefix(cwd, env)  # once per expansion, not once per batch
+
+                    def clear_partial_output(jobs=jobs):
+                        for job in jobs:
+                            for directory in job["base"]:
+                                shutil.rmtree(directory)
+                                os.mkdir(directory)
+
+                    run_tool(
+                        subprocess.run,
+                        [str(prefix / "bin/leantar"), "--jobs", "4", "-x", "-j", "-"],
+                        timeout=60,
+                        reset=clear_partial_output,
+                        input=json.dumps(jobs),
+                        text=True,
+                        check=True,
+                        capture_output=True,
+                    )
+                    files = [p for p in work.rglob("*") if p.is_file() and p.suffix not in (".trace", ".hash", ".json")]
+                    computed = hashes(program, files, work)
+                    for input_hash, archive, entry in missing:
+                        base = work / archive[:-5]
+                        traces = list(base.rglob("*.trace"))
+                        if len(traces) != 1:
+                            raise ValueError("archive must contain one module trace")
+                        data = read_json(traces[0]).get("outputs")
+                        names = descriptions(data)
+                        artifacts = {
+                            computed[str(p)] + "." + p.name.split(".", 1)[1]: p
+                            for p in base.rglob("*")
+                            if str(p) in computed
+                        }
+                        data["l"] = archive
+                        names = descriptions(data)
+                        publication = base / "publish"
+                        publication.mkdir()
+                        artifacts[archive] = download / "artifacts" / archive
+                        for name in names:
+                            # Deduplicate identical outputs across archive bundles as well as workers.
+                            shared = pool / ("archives" if name.endswith(".ltar") else "artifacts") / name
+                            # An identical canonical object (a local build published first) wins.
+                            reconcile(pool, name, artifacts[name], guard=guard, refused=refused)
+                            # Create a publication link FIRST, so a newly published canonical
+                            # artifact never appears to GC as an unreferenced single link.
+                            artifacts[name].chmod(0o444)  # Read-only even if `shared` keeps other bytes.
+                            link(artifacts[name], publication / name, guard)
+                            link(publication / name, shared, guard)
+                            shared.chmod(0o444)  # Only ever removes write permission.
+                            reconcile(pool, name, shared, guard=guard, refused=refused)
+                            if shared.stat().st_ino != (publication / name).stat().st_ino and (
+                                fingerprint(shared.lstat()) not in refused  # Never adopt rejected bytes.
+                            ):
+                                (publication / name).unlink()  # Our staging name.
+                                link(shared, publication / name, guard)
+                        atomic_json(publication / "entry.json", dict(data=data))
+                        entry.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(publication, entry)  # A new entry name from our staging directory.
+                        hydrate(
+                            entry,
+                            private,
+                            input_hash,
+                            private_mappings=private_mappings,
+                            report=report,
+                            guard=guard,
+                            refused=refused,
+                            ci_outputs=ci_outputs,
+                            remembered=remembered,
+                        )
+                        report["expanded"] += 1
+                        completed += 1
+        if completed != len(pending):
+            raise Unavailable(f"expanded {completed} of {len(pending)} selected archives")
 
 
 def transfer(
