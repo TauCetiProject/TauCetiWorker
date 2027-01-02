@@ -310,7 +310,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "pre_rebase_handoff_enabled": True,
     # A claimed `rebase_conflict` task onto `main` of the next batch younger than this is superseded
     # when its pre-rebase onto the head's tip can start (`_take_over_rebase`); an unclaimed one always
-    # is. An older claim runs to the end. 0: only an unclaimed one is taken over.
+    # is, and so is one whose target `main` has moved past. An older claim onto the current `main` runs
+    # to the end. 0: only an unclaimed or outdated one is taken over.
     "pre_rebase_takeover_seconds": 1200,
     # Build, repair and publish an open batch's usable pre-rebase on the head's tip (a `prepare` task
     # of the pre-rebased chain, `_prepare_pre_rebased`), only while that tip has passed its own
@@ -8098,6 +8099,19 @@ class Controller:
                     f"open batch {batch['id']}: no rebase onto main until the head is dispatched (handoff window)"
                 )
                 continue
+            if (
+                index == 1
+                and behind
+                and self.setting("pre_rebase_overlap_enabled")
+                and self._successor_rebase_held(head)
+            ):
+                # R1 for this batch too (decision 294): it is pre-rebased onto the next batch once that is
+                # sealed with a usable pre-rebase (`_pre_rebase_overlap`). A rebase onto `main` started before
+                # then would block that, and go stale when the head lands (1929's task 3094).
+                self._note_reason(
+                    f"open batch {batch['id']}: no rebase onto main; it waits to stack on batch {staging[0]['id']}"
+                )
+                continue
             if self._retained_tasks(batch):
                 continue  # its retained work as the evicted head owns the chain
             if (
@@ -9326,11 +9340,13 @@ class Controller:
         is (resolution `pre-rebase-first`); a claimed one only while its oldest live claim is younger
         than `pre_rebase_takeover_seconds`, and the claim is released. Its conflict phase has barely
         started, and its resolutions rarely carry to the new target (465's 1410 reused none of 1401's
-        212). An older claim runs to the end: the batch is then on `main`, and its pre-rebase carries
+        212). Once `main` has moved past the task's target its result would be out of date, so a claim
+        of any age is released. Otherwise an older one runs to the end, and the pre-rebase then carries
         only the head's own conflicts."""
         claims = self._active_claims(batch["id"], task_id=task["id"])
         age = now - min(claim["created_at"] for claim in claims) if claims else None
-        if age is not None and age >= int(self.setting("pre_rebase_takeover_seconds")):
+        current = task["onto"] == self._canonical
+        if current and age is not None and age >= int(self.setting("pre_rebase_takeover_seconds")):
             return False
         with self.store.transaction():
             self.store.update(

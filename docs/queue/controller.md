@@ -286,7 +286,7 @@ it (a new version) and it is prepared there; a conflicting one is recorded per v
 commit and the batch gets no own-base preparation until it is pre-rebased. Two batches are not
 rebased onto `main` this way while `pre_rebase_enabled` is on (decision 153, "Rebase ordering"
 below): the next batch, unless the head has failed CI, and the batch behind it in the handoff
-window. An unclaimed own-base
+window or while it waits to stack on the next batch. An unclaimed own-base
 preparation on a base other than the canonical commit is neither offered nor kept (`base-behind`). A sealed successor
 bypasses both size and quiet gates; its preparation is preferred over other own-base preparations. This happens whether
 or not the head has a task of its own, since the long head repairs are when the batch would
@@ -420,7 +420,18 @@ tip, rather than onto `main` first and again as the head. While `pre_rebase_enab
   `rebases_taken_over`) if it is unclaimed or its oldest live claim is younger than
   `pre_rebase_takeover_seconds` (1200), whose claim is then released; the pre-rebase starts in the
   same pass. An older claim runs to the end, as before: the batch is then on `main`, and its
-  pre-rebase carries only the head's own conflicts.
+  pre-rebase carries only the head's own conflicts. Once `main` has moved past the task's `onto` that
+  is no longer so, and the task is superseded whatever the age of its claim. This can drop a long
+  rebase: its accepted conflict resolutions are kept for the batch's next task, repairs made after
+  them are lost. The same rule applies to the batch behind the next one when its pre-rebase (below) may
+  start.
+- R1 for the batch behind the next one (`_prepare_open_batches`): with `pre_rebase_overlap_enabled` on,
+  that batch, when behind `main`, gets no rebase onto `main` and so no own-base preparation either,
+  unless the head has failed CI on the source (`_successor_rebase_held`); the pass's reasons say `open
+  batch N: no rebase onto main; it waits to stack on batch M`. It is pre-rebased onto batch M as soon as
+  M is sealed with a usable pre-rebase (below). Started before that, while 1928's pre-rebase was being
+  redone, 1929's rebase onto `main` (task 3094) blocked it for 9 h 23 min. When M stays unsealed (a
+  small batch), the batch behind may sit idle until the head lands or fails CI.
 
 Pre-rebase behind the next batch (decision 294, setting `pre_rebase_overlap_enabled`, default true):
 each landing cycle runs, in order, the next batch's preparation of its pre-rebased chain (the longest

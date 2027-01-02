@@ -2564,10 +2564,11 @@ class RebaseOrdering(ControllerCase):
         self.assertEqual(pre_rebase["onto"], head["tip"], "one rebase per handoff, onto the head's tip")
         self.assertEqual(self.tasks(behind, "rebase_conflict"), [])
 
-    def rebase_onto_main(self, *, claim_age=None):
+    def rebase_onto_main(self, *, claim_age=None, main_moves=False):
         """A dispatched head held back by `publication_enabled`, and an open batch with an open
         `rebase_conflict` task onto `main` (made before R1 and R2), claimed `claim_age` seconds before
-        the head is dispatched when given."""
+        the head is dispatched when given. With `main_moves`, `main` moves past the task's target
+        meanwhile."""
         self.controller.set_setting("publication_enabled", False, "kim")
         self.approve(101, {"A.lean": "a\n"})
         self.controller.tick()
@@ -2583,6 +2584,9 @@ class RebaseOrdering(ControllerCase):
                 self.clock.advance(600)
                 self.controller.renew_task(claimed.task_id, claimed.claim_token)
             self.clock.advance(claim_age % 600)
+        if main_moves:
+            self.repo.advance_main({"Elsewhere.lean": "x\n"})
+            self.controller.tick()  # the head is rebased onto it
         self.controller.set_setting("publication_enabled", True, "kim")
         reasons = self.controller.tick()
         return batch, self.controller.store.row("tasks", {"id": task_id}), claimed, reasons
@@ -2616,6 +2620,22 @@ class RebaseOrdering(ControllerCase):
         self.assertEqual(self.controller.store.journal_entries("rebase-taken-over"), [])
         self.assertEqual(self.controller.store.journal_entries("pre-rebased", batch["id"]), [])
         self.controller.renew_task(claimed.task_id, claimed.claim_token)  # still its owner's
+
+    def test_r3_an_old_claim_on_a_rebase_onto_a_main_that_has_moved_is_taken_over(self):
+        batch, task, claimed, _ = self.rebase_onto_main(claim_age=1260, main_moves=True)
+        self.assertNotEqual(task["onto"], self.controller._canonical)
+        self.assert_taken_over(batch, task, True)
+        late = self.controller.submit_task(claimed.task_id, claimed.claim_token, claimed.tip)
+        self.assertEqual((late.accepted, late.reason), (False, "claim-superseded"))
+        self.assertEqual(self.repo_ref(late.retained_ref), claimed.tip, "a submission under way is kept, not adopted")
+
+    def test_r3_with_takeover_seconds_0_an_outdated_claimed_rebase_is_still_taken_over(self):
+        self.controller.set_setting("pre_rebase_takeover_seconds", 0, "kim")
+        batch, task, _, _ = self.rebase_onto_main(claim_age=300, main_moves=True)
+        self.assert_taken_over(batch, task, True)
+
+    def repo_ref(self, ref):
+        return chain.git(self.controller.clone, "rev-parse", ref).strip()
 
 
 class Tasks(ControllerCase):
@@ -5458,6 +5478,202 @@ class PreRebaseBehindNext(PreRebasedCase):
             [e for e in self.controller.store.journal_entries("pre-rebase-discarded") if e["batch_id"] == behind["id"]],
             [],
         )
+
+
+class RebaseInTheStackingGap(PreRebasedCase):
+    """Batch 1929: stacked on the next batch (1928), whose pre-rebase was redone when the head's (1927's)
+    repair changed its tip. In that gap 1929 got a rebase onto `main` (task 3094), which then blocked
+    its pre-rebase onto 1928 for 9 h 23 min, while 1927 and 1928 landed."""
+
+    def setUp(self):
+        super().setUp()
+        self.controller.set_setting("repair_concurrency", 3, "t")
+        self.controller.set_setting("background_start_limit", 3, "t")
+        self.controller.set_setting("open_batch_limit", 4, "t")
+        self.controller.set_setting("prepare_min_members", 1, "t")
+        self.controller.set_setting("sealed_successor_min_members", 1, "t")
+        # Conflicts only, so that no preparation of a pre-rebased chain runs beside them.
+        self.controller.set_setting("prepare_pre_rebased", False, "t")
+        for name in ("_head_tip_verified", "_head_tip_preparable"):
+            patcher = mock.patch.object(self.controller, name, return_value=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def tasks(self, batch, kind, state="open"):
+        return self.controller.store.rows("tasks", {"batch_id": batch["id"], "kind": kind, "state": state}, order="id")
+
+    def resolve(self, batch, text):
+        """A worker resolves the task on offer, `batch`'s, leaving `text` on the line every batch edits."""
+        [member] = self.controller._members(batch["id"])
+        agent = ScriptedAgent(
+            "resolver",
+            "admin-worker",
+            self.repo,
+            self.root / "resolver",
+            lambda _: {member["source_pr"]: Resolution({"Shared.lean": text}, explanation="Kept both.")},
+        )
+        task = agent.claim(self.controller)
+        self.assertEqual(task.batch_id, batch["id"])
+        adoption = self.controller.submit_task(task.task_id, task.claim_token, agent.produce(task))
+        self.assertTrue(adoption.accepted, adoption)
+        return task
+
+    def stacked(self):
+        """`(head, ahead, behind)`, one member each and conflicting with one another: the head on CI, the
+        next batch pre-rebased onto it, and the batch behind, on a base `main` has moved past, stacked on
+        the next batch."""
+        self.controller.set_setting("prepare_open_batches", False, "t")  # off until the stack stands
+        for number in (101, 1927, 1928, 1929):
+            self.approve(number, {"Shared.lean": f"{number}\n"})
+            self.controller.tick()
+        batches = self.controller.store.rows("batches", {"state": "open"}, order="id")
+        self.assertEqual(len(batches), 3)
+        self.resolve(batches[0], "101 1927\n")
+        self.land_head()
+        head, ahead, behind = map(self.row, batches)
+        self.assertEqual((head["state"], ahead["state"], behind["state"]), ("head", "open", "open"))
+        self.controller.tick()
+        self.resolve(ahead, "101 1927 1928\n")
+        self.controller.tick()
+        self.resolve(behind, "101 1927 1928 1929\n")
+        self.assertEqual(self.row(behind)["pre_rebase_onto"], self.row(ahead)["pre_rebase_tip"])
+        self.assertNotEqual(behind["base"], self.controller._canonical)
+        self.controller.set_setting("prepare_open_batches", True, "t")
+        return head, ahead, behind
+
+    def fail_head(self):
+        boom = [{"kind": "compiler", "module": "M.lean", "message": "boom"}]
+        self.github.runs[-1].verdict, self.github.runs[-1].diagnostics = "fail", boom
+        self.github.complete_runs()
+        self.controller.handle_event("status", {"sha": self.github.runs[-1].head_sha, "context": "build"})
+        return self.controller.tick()
+
+    def gap(self):
+        """`(ahead, behind)` once the head failed CI and its repair changed its tip: the next
+        batch's pre-rebase is being redone, so the batch behind lost its place in the stack."""
+        head, ahead, behind = self.stacked()
+        self.fail_head()
+        self.assertEqual(self.resolve(head, "101 1927 repaired\n").kind, "repair")
+        reasons = self.controller.tick() + self.controller.tick()
+        [redone] = self.tasks(ahead, "pre_rebase")
+        self.assertEqual(redone["onto"], self.head()["tip"])
+        self.assertEqual((self.row(behind)["pre_rebase_state"], self.tasks(behind, "pre_rebase")), ("", []))
+        self.assertIsNone(self.controller._pre_rebase_blocked(self.head()), "the repaired head is on CI")
+        self.assertIn(self.hold(ahead, behind), reasons)
+        return ahead, behind
+
+    def hold(self, ahead, behind):
+        return f"open batch {behind['id']}: no rebase onto main; it waits to stack on batch {ahead['id']}"
+
+    def test_replay_of_1929(self):
+        ahead, behind = self.gap()
+        self.assertEqual(self.tasks(behind, "rebase_conflict"), [], "task 3094 is not created")
+        self.resolve(ahead, "101 1927 repaired 1928\n")
+        self.controller.tick()
+        [stacked] = self.tasks(behind, "pre_rebase")
+        self.assertEqual(stacked["onto"], self.row(ahead)["pre_rebase_tip"], "stacked again at once")
+
+    def test_the_hold_ends_when_the_head_fails_ci(self):
+        """Decision 153: the head's repair may take hours, and a rebase onto `main` is useful meanwhile."""
+        _, behind = self.gap()
+        self.assertEqual(self.tasks(behind, "rebase_conflict"), [])
+        self.fail_head()
+        [task] = self.tasks(behind, "rebase_conflict")
+        self.assertEqual(task["onto"], self.controller._canonical)
+
+    def test_the_hold_covers_a_repaired_head_that_is_not_dispatched_yet(self):
+        """Its new tip has no CI attempt, so the next batch cannot be pre-rebased yet, and it was dispatched
+        before its repair, so this is no handoff window either."""
+        head, ahead, behind = self.stacked()
+        self.fail_head()
+        self.controller.set_setting("publication_enabled", False, "t")  # holds the dispatch
+        self.resolve(head, "101 1927 repaired\n")
+        reasons = self.controller.tick() + self.controller.tick()
+        self.assertIn("is not dispatched", self.controller._pre_rebase_blocked(self.head()))
+        self.assertFalse(self.controller._handoff_window(self.head()))
+        self.assertEqual(self.row(behind)["pre_rebase_state"], "")
+        self.assertEqual(self.tasks(behind, "rebase_conflict"), [])
+        self.assertIn(self.hold(ahead, behind), reasons)
+
+    def small_next_batch(self):
+        """The next batch stays unsealed, so nothing stacks on it however long the head's CI runs."""
+        self.controller.set_setting("sealed_successor_min_members", 100, "t")
+        self.controller.set_setting("pre_rebase_handoff_enabled", False, "t")
+        self.controller.set_setting("prepare_open_batches", False, "t")
+        for number in (101, 1927, 1928, 1929):
+            self.approve(number, {"Shared.lean": f"{number}\n"})
+            self.controller.tick()
+        first, ahead, behind = self.controller.store.rows("batches", {"state": "open"}, order="id")
+        self.resolve(first, "101 1927\n")
+        self.land_head()
+        self.controller.tick()
+        self.resolve(ahead, "101 1927 1928\n")
+        self.controller.set_setting("prepare_open_batches", True, "t")
+        self.assertIn(self.hold(ahead, behind), self.controller.tick())
+        self.assertEqual((self.row(ahead)["sealed"], self.row(ahead)["pre_rebase_state"]), (0, "adopted"))
+        self.assertEqual(self.controller.store.rows("tasks", {"batch_id": behind["id"], "state": "open"}), [])
+        return ahead, behind
+
+    def test_behind_a_small_unsealed_batch_the_hold_ends_when_the_head_fails(self):
+        _, behind = self.small_next_batch()
+        self.fail_head()
+        self.assertEqual(len(self.tasks(behind, "rebase_conflict")), 1)
+
+    def test_behind_a_small_unsealed_batch_the_hold_ends_when_the_head_lands(self):
+        ahead, behind = self.small_next_batch()
+        self.land_head()
+        self.controller.tick()
+        self.assertEqual(self.head()["id"], ahead["id"])
+        [task] = self.tasks(behind, "pre_rebase")
+        self.assertEqual(task["onto"], self.head()["tip"], "now the next batch, rebased onto the head")
+
+    def test_a_batch_already_on_main_is_not_held(self):
+        _, behind = self.gap()
+        self.controller.store.update("batches", {"id": behind["id"]}, base=self.controller._canonical)
+        self.controller.tick()
+        self.assertEqual(len(self.tasks(behind, "prepare")), 1, "prepared on its own base as before")
+
+    def test_with_no_head_the_handoff_window_holds_it_instead(self):
+        ahead, behind = self.gap()
+        with mock.patch.object(self.controller, "_head", return_value=None):
+            self.controller._reasons = []
+            self.controller._prepare_open_batches(self.clock())
+        self.assertNotIn(self.hold(ahead, behind), self.controller._reasons)
+        self.assertTrue(any("(handoff window)" in reason for reason in self.controller._reasons))
+        self.assertEqual(self.tasks(behind, "rebase_conflict"), [])
+
+    def test_there_is_no_hold_with_the_overlap_off(self):
+        """Nothing stacks the batch behind then, so it is not kept waiting for that."""
+        _, behind = self.gap()
+        self.assertEqual(self.tasks(behind, "rebase_conflict"), [])
+        self.controller.set_setting("pre_rebase_overlap_enabled", False, "t")
+        self.controller.tick()
+        self.assertEqual(len(self.tasks(behind, "rebase_conflict")), 1)
+
+    def test_an_old_rebase_onto_main_gives_way_once_the_head_lands(self):
+        """Task 3094 itself, had it been created: too old to be taken over when 1928's pre-rebase was
+        ready, and superseded when 1927 landed rather than after 1928 had landed too."""
+        ahead, behind = self.gap()
+        main = self.controller._canonical
+        task_id = self.controller._create_task(self.row(behind), "rebase_conflict", main, [], self.clock())
+        self.controller.set_setting("prepare_pre_rebased", True, "t")
+        claimed = self.controller.claim_task("worker-1", "admin-worker")
+        self.assertEqual(claimed.task_id, task_id)
+        for _ in range(3):
+            self.clock.advance(600)
+            self.controller.renew_task(claimed.task_id, claimed.claim_token)
+        self.resolve(ahead, "101 1927 repaired 1928\n")
+        self.controller.tick()
+        self.assertEqual(self.tasks(behind, "pre_rebase"), [], "`main` has not moved: the old claim runs on")
+        preparing = self.controller.claim_task("worker-2", "admin-worker")
+        self.assertEqual((preparing.kind, preparing.batch_id), ("prepare", ahead["id"]))
+        self.land_head()
+        self.assertIsNone(self.head(), "the next batch is still being prepared")
+        self.assertNotEqual(self.controller._canonical, main)
+        task = self.controller.store.row("tasks", {"id": task_id})
+        self.assertEqual((task["state"], task["resolution"]), ("superseded", "pre-rebase-first"))
+        [stacked] = self.tasks(behind, "pre_rebase")
+        self.assertEqual(stacked["onto"], self.row(ahead)["pre_rebase_tip"])
 
 
 class PrepareOnUncheckedLaneTip(PreRebasedCase):
