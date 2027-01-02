@@ -668,6 +668,9 @@ class SurveyRows(list):
 def read_survey(repo, roadmap="any", skip=(), *, numbers=(), stages=None, allow_cached=False):
     from .survey_facts import CONTRACT
 
+    # Ask for the union in the compact service so a focused worker never
+    # needs a second inventory read to discover consumer prerequisites.
+    scope_args = {"consumers": "1"} if roadmap not in ("", "any", "auto") and not numbers else {}
     available, result = read(
         repo,
         "survey",
@@ -677,6 +680,7 @@ def read_survey(repo, roadmap="any", skip=(), *, numbers=(), stages=None, allow_
         stages=",".join(stages if stages is not None else ("review", "fix", "rebase")),
         _optional=True,
         _with_metadata=True,
+        **scope_args,
     )
     cached = False
     if not available:
@@ -717,10 +721,12 @@ def read_survey(repo, roadmap="any", skip=(), *, numbers=(), stages=None, allow_
                     not isinstance(value, dict) for value in pr.get(field, [])
                 ):
                     raise ValueError("invalid survey PR collection")
-            if not isinstance(pr.get("target_focuses", []), list) or any(
-                not isinstance(value, str) for value in pr.get("target_focuses", [])
-            ):
-                raise ValueError("invalid survey targets")
+            for field in ("target_focuses", "consumer_roadmaps"):
+                values = pr.get(field, [])
+                if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+                    raise ValueError(f"invalid survey {field}")
+            if scope_args and "consumer_roadmaps" not in pr:
+                raise ValueError("missing survey consumer roadmaps")
         counts = result.get("author_counts")
         if counts is not None and (
             not isinstance(counts, dict) or any(type(count) is not int or count < 0 for count in counts.values())

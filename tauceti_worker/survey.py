@@ -693,6 +693,25 @@ def _unchanged_review_recent(counters, pr: int, head: str, scope: str = "") -> b
     return _unchanged_review_at(counters, pr, head, scope) is not None
 
 
+def consumer_roadmaps(body: str) -> tuple[str, ...]:
+    """Read standalone consumer declarations, using the compact survey service's Markdown rules."""
+    areas = set()
+    fence = None
+    for line in (body or "").splitlines():
+        marker = re.match(r"^(`{3,}|~{3,})(.*)$", line.lstrip())
+        if fence is not None:
+            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
+                fence = None
+            continue
+        if marker:
+            fence = marker[1]
+            continue
+        match = re.fullmatch(r"Consumer roadmap:\s*(\S+)\s*", line)
+        if match:
+            areas.add(match[1])
+    return tuple(sorted(areas))
+
+
 def target_marker_focuses(body: str) -> tuple[str, ...]:
     """Concrete roadmap focuses in target markers; all/auto are scopes, not roadmap area names."""
     return tuple(target_focuses(body))
@@ -730,6 +749,7 @@ class PRInfo:
     author_is_bot: bool = False  # a GitHub App / bot author (e.g. the review bot's bump PRs)
     title: str = ""
     target_focuses: tuple[str, ...] = ()  # synchronous fallback while the derived roadmap label is pending
+    consumer_roadmaps: tuple[str, ...] = ()
     labels: tuple[str, ...] = ()  # label names carried by the PR (the status pipeline + roadmap area)
     # When the authoritative `build` status was posted for THIS head (epoch seconds), i.e. the instant
     # the PR became reviewable — so "awaiting review since" is exactly this, and a new push resets it
@@ -800,6 +820,9 @@ class PRInfo:
         return PRInfo(
             number=d["number"],
             title=d.get("title", ""),
+            consumer_roadmaps=tuple(d["consumer_roadmaps"])
+            if "consumer_roadmaps" in d
+            else consumer_roadmaps(d.get("body", "")),
             target_focuses=tuple(d["target_focuses"])
             if "target_focuses" in d
             else target_marker_focuses(d.get("body", "")),
@@ -969,6 +992,22 @@ class Survey:
         areas = roadmap_focuses(pr.labels, pr.target_focuses, pr.head_ref)
         return not areas or bool(areas & {label_key(area) for area in umbrella.scope})
 
+    @property
+    def consumer_scope(self) -> set[str]:
+        """The canonical area names this focused survey can match as consumers."""
+        if self.umbrella is not None:
+            return set(self.umbrella.scope)
+        return {self.roadmap_only} - {"", "any", "auto"}
+
+    def covers_consumer(self, pr: PRInfo) -> bool:
+        primary = roadmap_focuses(pr.labels, pr.target_focuses, pr.head_ref)
+        return bool(primary and self.consumer_scope.intersection(pr.consumer_roadmaps))
+
+    def covers_inventory(self, pr: PRInfo) -> bool:
+        # Inventory also feeds authoring pressure. Stage selection below keeps
+        # consumer-only matches out of review and unrelated maintenance.
+        return self.covers(pr) or self.covers_consumer(pr)
+
     def owns(self, pr: PRInfo) -> bool:
         # Qualified source records cannot fall back to a GitHub display login.
         return not hasattr(pr, "source_repository") and pr.author == self.me_login
@@ -1099,29 +1138,33 @@ def roadmap_open_count(prs: list[PRInfo], only: str, skip: list[str], within=Non
 
     ``only`` is the survey's normalized value: a concrete area, ``auto`` (a random eligible area
     will be selected later), or ``any`` (all eligible areas). For a concrete area, only its exact
-    ``roadmap/<area>`` focus counts and --roadmap-only wins over an overlapping skip. Derived area
+    primary focus or consumer match counts, and --roadmap-only wins over an overlapping skip. Derived area
     labels are authoritative when present; a concrete synchronous target-marker focus
     is the fallback during label lag. ``roadmap/none`` is not roadmap work, while an Unknown label
     or an unresolved ``roadmap/`` branch counts in every scope so the safety limit cannot fail open.
     A PR is counted once. ``within``, for an umbrella (docs/umbrellas.md), is its member areas
     outside the skip list: a PR in any of them counts, and ``only`` (the umbrella's name) does not.
-    Focuses are label keys, which shorten a name too long for a GitHub label, so every area name
-    here is compared through ``label_key``.
+    Primary focuses use GitHub label keys, which may shorten long roadmap names.
+    Consumer declarations use canonical roadmap names.
     """
 
     def focuses(p: PRInfo):
         return roadmap_focuses(p.labels, p.target_focuses, p.head_ref)
 
     if within is not None:
-        within = {label_key(area) for area in set(within) - set(skip)}
-        return sum((areas := focuses(p)) is None or bool(areas & within) for p in prs)
+        scope = set(within) - set(skip)
+    elif only not in ("", "any", "auto"):
+        scope = {only}
+    else:
+        skipped = {label_key(area) for area in skip}
+        return sum((areas := focuses(p)) is None or bool(areas - skipped) for p in prs)
 
-    if only not in ("", "any", "auto"):
-        key = label_key(only)
-        return sum((areas := focuses(p)) is None or key in areas for p in prs)
-
-    skipped = {label_key(area) for area in skip}
-    return sum((areas := focuses(p)) is None or bool(areas - skipped) for p in prs)
+    primary_keys = {label_key(area) for area in scope}
+    return sum(
+        (areas := focuses(p)) is None
+        or bool(areas and (areas & primary_keys or scope.intersection(p.consumer_roadmaps)))
+        for p in prs
+    )
 
 
 def spread_candidates(candidates: list, rng=random) -> list:
@@ -1567,7 +1610,7 @@ def survey(
             )
         )
     if deep:
-        prs = [p for p in prs if (p.number in numbers if numbers else sv.covers(p))]
+        prs = [p for p in prs if (p.number in numbers if numbers else sv.covers_inventory(p))]
     sv.open_prs = prs
     # Hand ReviewState this pass's clocks BEFORE any per-PR read below: they are what let it skip the
     # comment fetch for a PR that has not moved since the last round looked at it. A shallow survey
@@ -1585,6 +1628,7 @@ def survey(
         compact=compact,
         cached_only=cached_only,
         allow_queue_owned=bool(numbers),
+        explicit_targets=bool(numbers),
         progress=progress,
     )
     if deep:
@@ -1626,6 +1670,7 @@ def classify_survey(
     supports_external_repair=True,
     pending=None,
     allow_queue_owned=False,
+    explicit_targets=False,
     progress=None,
 ):
     """One scheduling policy over normalized inventory and source capabilities.
@@ -1688,8 +1733,11 @@ def classify_survey(
             gaps.add(p.number)
         return ready
 
+    primary = [p for p in nondraft if not deep or explicit_targets or sv.covers(p)]
+    primary_numbers = {p.number for p in primary}
+    primary_tended = [p for p in tended if p.number in primary_numbers]
     sv.n_open_nondraft = len(nondraft)
-    sv.n_reviewable = sum(1 for p in nondraft if review_ready(p))
+    sv.n_reviewable = sum(1 for p in primary if review_ready(p))
     sv._mine_open_prs = mine
     sv.rescope_roadmap()
     # Bucket open non-draft PRs by the STATUS_LABELS pipeline (fixed order), pairing each label's
@@ -1837,7 +1885,7 @@ def classify_survey(
     if deep and enabled & {"review", "fix"}:
         _report_progress(progress, "checking review state")
     scope = peer_claims.scope_of(gh)
-    for p in nondraft if "review" in enabled else []:
+    for p in primary if "review" in enabled else []:
         if {label.lower() for label in p.labels} & {"hold", "wip", "human", "on-hold"}:
             continue
         if not review_ready(p) or (p.number, p.head_oid) in pending:
@@ -2054,7 +2102,7 @@ def classify_survey(
     #    the bump stage's job (its adaptation prompt knows mathlib moved), and a red lint-repair PR is
     #    the lint-repair stage's, so fix-ci defers those; it picks up only other red PRs (ours, or
     #    any other bot-authored one).
-    for p in tended if "fix-ci" in enabled else []:
+    for p in primary_tended if "fix-ci" in enabled else []:
         if not p.needs_ci_repair or p.head_ref.startswith((BUMP_HEAD_PREFIX, LINT_REPAIR_HEAD_PREFIX)):
             continue
         c = Candidate(p.number, p.head_oid, "build failed at head")
@@ -2080,7 +2128,7 @@ def classify_survey(
     #    still PENDING: a full rebuild against a new Mathlib takes hours of CI, and a worker with a
     #    warm cache finds the breakage in minutes. It stays actionable until CI is green or a round
     #    has verified the head locally (`self-tested`).
-    for p in tended if "bump" in enabled else []:
+    for p in primary_tended if "bump" in enabled else []:
         integration = p.build_success and p.bump_integration_failed
         branch = p.head_ref.startswith(BUMP_HEAD_PREFIX) or (integration and p.head_ref == "hopscotch/lkg-bump")
         pending = p.automatic_bump and not (p.build_success or p.build_failed or p.self_tested)
@@ -2127,7 +2175,7 @@ def classify_survey(
     #    by the review bot) whose build is RED — main carries environment-lint violations that PR
     #    builds, which lint only changed modules, could not see, and TauCeti/ needs fixing. Like bump:
     #    we repair it and never author one (the daily lint owns opening them, CI owns merging).
-    for p in tended if "lint-repair" in enabled else []:
+    for p in primary_tended if "lint-repair" in enabled else []:
         if not (p.head_ref.startswith(LINT_REPAIR_HEAD_PREFIX) and p.build_failed):
             continue
         c = Candidate(p.number, p.head_oid, "lint-repair, build red")

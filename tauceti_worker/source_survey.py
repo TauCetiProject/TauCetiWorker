@@ -264,7 +264,7 @@ def inventory_survey(cfg, source, *, roadmap, skip, deep, stages, numbers, count
             [p for p in prs if not p.is_draft and result.authored(p) and own_branch(p)], "auto", skip
         )
     if deep:
-        prs = [p for p in prs if (p.number in numbers if numbers else result.covers(p))]
+        prs = [p for p in prs if (p.number in numbers if numbers else result.covers_inventory(p))]
     result.open_prs = prs
     nondraft = [
         p
@@ -312,7 +312,7 @@ def _tended(result):
     return [p for p in _nondraft(result) if result.owns(p) and not _labels(p) & (_PAUSED | {"bors-staging"})]
 
 
-def index_order(result, counters, stages, pending, scope=""):
+def index_order(result, counters, stages, pending, scope="", *, explicit_targets=False):
     """The PRs whose review state could make them fix or review work, with the stages they could be.
 
     The filters are classify_survey's own (draft, pause labels, ownership, pending publication), so
@@ -327,7 +327,9 @@ def index_order(result, counters, stages, pending, scope=""):
         [
             p
             for p in _nondraft(result)
-            if not _labels(p) & {"hold", "wip", "human", "on-hold"} and (p.number, p.head_oid) not in pending
+            if (explicit_targets or result.covers(p))
+            and not _labels(p) & {"hold", "wip", "human", "on-hold"}
+            and (p.number, p.head_oid) not in pending
         ]
         if "review" in stages
         else []
@@ -453,7 +455,7 @@ def worker_survey(
         result.open_prs = (
             [pr for pr in result.open_prs if pr.number in numbers]
             if numbers
-            else [pr for pr in result.open_prs if result.covers(pr)]
+            else [pr for pr in result.open_prs if result.covers_inventory(pr)]
         )
     from . import forgejo_builds
 
@@ -490,7 +492,10 @@ def worker_survey(
         if deep and callable(getattr(type(rs), "cache_only", None)):
             _report_progress(progress, "checking review state")
             result.detail_reads, result.detail_deferred = refresh_index(
-                rs, index_order(result, counters, stages, pending, peer_claims.scope_of(source))
+                rs,
+                index_order(
+                    result, counters, stages, pending, peer_claims.scope_of(source), explicit_targets=bool(numbers)
+                ),
             )
             classify_context = rs.cache_only()
         else:
@@ -508,6 +513,7 @@ def worker_survey(
                 review_without_ci=not with_ci,
                 supports_external_repair=False,
                 pending=pending,
+                explicit_targets=bool(numbers),
                 progress=progress,
             )
         result.omit_stale_totals()  # classification recounts the totals from every listed row

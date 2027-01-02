@@ -68,6 +68,20 @@ def main():
         tc.roadmap_open_count(prs, "Topology", ["Topology"]),
         3,
     )
+    supplier = pr(9, "roadmap/Topology", body="Roadmap: Topology\nConsumer roadmap: PDE\n")
+    check("consumer scope counts its prerequisite", tc.roadmap_open_count([supplier], "PDE", []), 1)
+    check("primary scope still counts the prerequisite", tc.roadmap_open_count([supplier], "Topology", []), 1)
+    check(
+        "an umbrella matching primary and consumer counts the prerequisite once",
+        tc.roadmap_open_count([supplier], "umbrella", [], within={"PDE", "Topology"}),
+        1,
+    )
+    check("an unrelated area excludes the prerequisite", tc.roadmap_open_count([supplier], "Algebra", []), 0)
+    check(
+        "a consumer line alone cannot turn non-roadmap work into roadmap work",
+        tc.roadmap_open_count([pr(10, "roadmap/none", body="Consumer roadmap: PDE")], "PDE", []),
+        0,
+    )
     marker = '<!--tauceti-target:v1 {"focus":"Topology","id":"target"}-->'
     check("target marker covers asynchronous label lag", tc.roadmap_open_count([pr(8, body=marker)], "Topology", []), 1)
     check("target marker remains scoped", tc.roadmap_open_count([pr(8, body=marker)], "PDE", []), 0)
@@ -107,6 +121,21 @@ def main():
     check("a shortened label counts for its pinned roadmap", tc.roadmap_open_count(long_prs, long, []), 1)
     check("a shortened label is skipped by its name", tc.roadmap_open_count(long_prs, "any", [long]), 1)
     check("a shortened label counts inside its umbrella", tc.roadmap_open_count(long_prs, "U", [], within={long}), 1)
+    long_consumer = pr(33, "roadmap/PDE", body=f"Consumer roadmap: {long}")
+    long_both = pr(34, "roadmap/PadicHodgeParametersInLocallyAnal-bfc80791", body=f"Consumer roadmap: {long}")
+    check(
+        "a pinned long roadmap matches shortened primary labels and canonical consumer names",
+        tc.roadmap_open_count([long_prs[0], long_consumer, long_both], long, []),
+        3,
+    )
+    check(
+        "an umbrella deduplicates a long roadmap and honors skips on consumer matches",
+        (
+            tc.roadmap_open_count([long_consumer, long_both], "U", [], within={long, "PDE"}),
+            tc.roadmap_open_count([long_consumer, long_both], "U", [long], within={long}),
+        ),
+        (2, 0),
+    )
     long_marker = '<!--tauceti-target:v1 {"focus":"' + long + '"}-->'
     check(
         "a long target focus and its shortened label agree",
