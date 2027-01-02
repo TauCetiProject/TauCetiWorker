@@ -1398,6 +1398,34 @@ class ForgejoRound(unittest.TestCase):
                 work.dispatch("roadmap", self.w, tc.Survey(worker_id="w"), tc.Candidate(0, "", "auto"), opts)
         self.assertIn("Your target is assigned: `first` in `Algebra`", self.prompts[-1])
 
+    def test_no_progress_temporarily_skips_the_assigned_target(self):
+        self.forgejo.validate_binding = Mock()
+        self.forgejo.pr_list = Mock(return_value=[])
+        opts = work.RoundOpts(only=["roadmap"], agent="claude", work_model="claude", sandbox_host=True, dry_run=False)
+        clock = Mock(return_value=1000)
+
+        def author():
+            with self.assertRaisesRegex(tc.NoProgress, "nothing landed"):
+                work.dispatch("roadmap", self.w, tc.Survey(worker_id="w"), tc.Candidate(0, "", "auto"), opts)
+
+        with (
+            patch.object(work.shutil, "which", return_value="/usr/bin/claude"),
+            patch.object(work, "_check_stage_read_quota"),
+            patch.object(work.time, "time", clock),
+            patch("tauceti_worker.activity.select"),
+        ):
+            author()
+            self.assertIn("Your target is assigned: `first` in `Algebra`", self.prompts[-1])
+            clock.return_value += 1
+            author()
+            self.assertIn("Your target is assigned: `third` in `Algebra`", self.prompts[-1])
+            with self.assertRaisesRegex(tc.TargetsPassedOver, "cooling down"):
+                work.dispatch("roadmap", self.w, tc.Survey(worker_id="w"), tc.Candidate(0, "", "auto"), opts)
+            self.assertEqual(len(self.prompts), 2)
+            clock.return_value = 1000 + work.TARGET_COOLDOWN_S
+            author()
+            self.assertIn("Your target is assigned: `first` in `Algebra`", self.prompts[-1])
+
     def test_an_unavailable_forgejo_listing_authors_nothing(self):
         self.forgejo.open_prs.return_value = None
         with self.assertRaisesRegex(tc.NoProgress, "cannot read pull requests for the target list"):
