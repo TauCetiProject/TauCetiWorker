@@ -45,6 +45,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 DISABLE_VARIABLE = "TAUCETI_QUEUE_SANDBOX"
@@ -662,6 +663,27 @@ def _network_binds(env: dict) -> list[str]:
 TOOLCHAIN = re.compile(r"leanprover/lean4(?:-nightly)?:(?:v\d+\.\d+\.\d+(?:-rc\d+)?|nightly-\d{4}-\d{2}-\d{2})")
 
 
+def _toolchain_directory(name: str, env: dict) -> Path:
+    return _elan_home(env) / "toolchains" / name.replace("/", "--").replace(":", "---")
+
+
+def toolchain_lean(worktree: Path, env: dict) -> Path:
+    """The installed compiler of the toolchain ``worktree`` names: the file a sandboxed build runs."""
+    name = (Path(worktree) / "lean-toolchain").read_text().strip()
+    if not TOOLCHAIN.fullmatch(name):
+        raise ValueError(f"not an official toolchain: {name}")
+    return _toolchain_directory(name, env) / "bin" / "lean"
+
+
+def pressure_gate() -> types.ModuleType:
+    """The compiler pressure wrapper as a module, for callers that follow its rules from outside."""
+    source = _pressure_source()
+    gate = types.ModuleType("tauceti_lean")
+    gate.__file__ = str(source)
+    exec(compile(source.read_bytes(), str(source), "exec"), gate.__dict__)
+    return gate
+
+
 def ensure_toolchain(worktree: Path, env: dict, timeout: float = 1800) -> None:
     """Install the toolchain ``worktree`` names, from outside the sandbox (whose elan home is
     read-only), when it is an official release that is not installed yet. Any other name is left to
@@ -672,7 +694,7 @@ def ensure_toolchain(worktree: Path, env: dict, timeout: float = 1800) -> None:
         return
     if not TOOLCHAIN.fullmatch(name):
         return
-    directory = _elan_home(env) / "toolchains" / name.replace("/", "--").replace(":", "---")
+    directory = _toolchain_directory(name, env)
     elan = shutil.which("elan", path=env.get("PATH"))
     if directory.is_dir() or not elan:
         return

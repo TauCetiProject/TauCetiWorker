@@ -12,20 +12,25 @@ from __future__ import annotations
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import fcntl
 import io
+import os
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from tauceti_queue import chain as chain_tool  # noqa: E402
 from tauceti_queue import module_times as mt  # noqa: E402
+from tauceti_queue import repair_sandbox  # noqa: E402
 
 PROJECT = "TauCetiProject/TauCeti"
 LAKEFILE = (
@@ -810,6 +815,143 @@ class Tracking(Fixture):
         self.assertIn("tasks/9/logs/stream-build.log: skipped", out.getvalue())
         key = self.tree(self.base).key("TauCeti.Old1")
         self.assertEqual(self.history.baselines([("TauCeti.Old1", key)]), {("TauCeti.Old1", key): (25.0, 2)})
+
+
+class MeasuringAlone(Fixture):
+    """`time_alone` with real processes and the real lock of the compiler wrapper's huge files."""
+
+    HUGE = "TauCeti.GroupTheory.SpecificGroups.Sporadic.Rudvalis.Order"
+    # Stands for `lake lean <file>`: the wrapper's own turn on a 16 GiB host, then a compiler that ends at once.
+    LAKE = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from tauceti_queue import repair_sandbox
+gate = repair_sandbox.pressure_gate()
+gate.memory = lambda: (16 * 1024**3, 15 * 1024**3)
+gate.huge_turn(Path(sys.argv[2]), [sys.argv[4]])
+"""
+
+    def setUp(self):
+        super().setUp()
+        toolchain = "leanprover/lean4:v4.38.0-rc2"
+        (self.repo / "lean-toolchain").write_text(toolchain + "\n")
+        self.lean = self.tmp / "elan/toolchains/leanprover--lean4---v4.38.0-rc2/bin/lean"
+        self.lean.parent.mkdir(parents=True)
+        self.lean.write_bytes(b"compiler")
+        script = self.tmp / "lake.py"
+        script.write_text(self.LAKE)
+        self.lake = (sys.executable, str(script), str(REPO), str(self.lean))
+        self.env = {**os.environ, "ELAN_HOME": str(self.tmp / "elan")}
+        self.extra: list[dict | None] = []
+        sandbox = patch.object(repair_sandbox, "sandboxed_lake", self.sandboxed_lake)
+        sandbox.start()
+        self.addCleanup(sandbox.stop)
+        original_gate = repair_sandbox.pressure_gate
+        test = self
+        self.floor_host = True
+
+        def pressure_gate():
+            gate = original_gate()
+            size = 16 if test.floor_host else 64
+            gate.memory = lambda: (size * 1024**3, size * 1024**3)
+            return gate
+
+        gate_patch = patch.object(repair_sandbox, "pressure_gate", pressure_gate)
+        gate_patch.start()
+        self.addCleanup(gate_patch.stop)
+
+    def sandboxed_lake(self, argv, worktree, env, *, extra_env=None):
+        self.extra.append(extra_env)
+        return argv
+
+    def hold(self) -> int:
+        holder = os.open(self.lean, os.O_RDONLY)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        return holder
+
+    def time_alone(self, module: str, timeout: float, cancel=None) -> float | None:
+        return mt.time_alone(self.repo, self.env, self.lake, module, timeout, self.tmp / "alone.log", cancel)
+
+    def test_waiting_for_the_turn_is_not_part_of_the_time(self):
+        holder = self.hold()
+        timer = threading.Timer(2.0, os.close, (holder,))
+        started = time.monotonic()
+        timer.start()
+        seconds = self.time_alone(self.HUGE, 60)
+        elapsed = time.monotonic() - started
+        timer.join()
+        self.assertIsNotNone(seconds, (self.tmp / "alone.log").read_text())
+        self.assertGreater(elapsed - seconds, 1.9, "the other build's two seconds are not this module's")
+        self.assertEqual(self.extra, [{"TAUCETI_LEAN_HUGE_TURN_HELD": "1"}])
+        # The turn ends with the measurement.
+        os.close(self.hold())
+
+    def test_a_module_that_gets_no_turn_is_not_measured(self):
+        holder = self.hold()
+        try:
+            self.assertIsNone(self.time_alone(self.HUGE, 1))
+            cancelled = threading.Event()
+            cancelled.set()
+            self.assertIsNone(self.time_alone(self.HUGE, 60, cancelled))
+        finally:
+            os.close(holder)
+        self.lean.unlink()
+        self.assertIsNotNone(
+            self.time_alone(self.HUGE, 60), "a compiler that cannot be locked is measured without a turn"
+        )
+        self.assertEqual(self.extra, [None])
+
+    def test_a_host_above_the_floor_measures_without_a_turn(self):
+        holder = self.hold()
+        try:
+            self.floor_host = False
+            with patch.object(mt, "take_turn", side_effect=AssertionError("took a turn above the floor")):
+                self.assertIsNotNone(self.time_alone(self.HUGE, 60))
+            self.assertEqual(self.extra, [None])
+        finally:
+            os.close(holder)
+
+    def test_a_lock_error_measures_without_a_turn(self):
+        with patch.object(mt.fcntl, "flock", side_effect=OSError("locks are not supported here")):
+            self.assertIsNotNone(self.time_alone(self.HUGE, 60))
+            cancelled = threading.Event()
+            cancelled.set()
+            self.assertIsNone(self.time_alone(self.HUGE, 60, cancelled))
+        self.assertEqual(self.extra, [None])
+
+    def test_floor_builds_do_not_record_serialized_modules(self):
+        path = mt.path_of(self.HUGE)
+        revision = commit(self.repo, "add huge file", {path: "theorem huge : True := trivial" + chr(10)})
+        times = {f"TauCeti.Old{i}": 20.0 for i in range(30)}
+        times[self.HUGE] = 300.0
+        tree = self.tree(revision)
+        keys = [(module, tree.key(module)) for module in (self.HUGE, "TauCeti.Old1")]
+        with patch.object(mt, "HISTORY_MIN_BUILT", 10):
+            tracker = mt.Tracker(self.repo, self.base, None, judging=False)
+            self.observe(tracker, times, revision)
+            self.assertEqual(tracker.record["builds"][-1]["recorded"], 30)
+            root = self.tmp / "repair"
+            logs = root / "tasks" / "7" / "logs"
+            logs.mkdir(parents=True)
+            (logs / "stream-build.log").write_text(log_of(times, done=True))
+            sh(self.repo, "update-ref", "refs/tauceti-queue/task/7/input", revision)
+            self.assertEqual(mt.backfill(self.repo, [root], out=io.StringIO()), 1)
+            found = self.history.baselines(keys)
+            self.assertNotIn(keys[0], found)
+            self.assertEqual(found[keys[1]], (20.0, 2))
+            self.floor_host = False
+            self.assertEqual(mt.history_times(times), times)
+            self.observe(tracker, times, revision)
+            self.assertEqual(self.history.baselines(keys)[keys[0]], (300.0, 1))
+
+    def test_other_modules_are_measured_without_a_turn(self):
+        holder = self.hold()
+        try:
+            self.assertIsNotNone(self.time_alone("TauCeti.Slow", 60))
+        finally:
+            os.close(holder)
+        self.assertEqual(self.extra, [None])
 
 
 if __name__ == "__main__":

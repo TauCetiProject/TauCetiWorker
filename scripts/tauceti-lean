@@ -30,6 +30,25 @@ CPU_LIMIT_PERCENT = 90
 # keeps the worst file's margin. Only a slice near its limit waits: a memory.high far above use never
 # delays a compiler.
 LIMIT_HEADROOM_BYTES = 2 * 1024**3
+# Files whose compiler needs so much memory that two of them do not fit side by side on a host at the
+# memory floor (16 and 32 GiB), where both pass the start-time check while they are still small. Each
+# peaked above 6 GiB when compiled alone on 2026-12-30: docs/evidence/lean-huge-files-2026-12-30.json.
+# Path suffixes; a file that is not listed here is compiled as before.
+HUGE_FILES = (
+    "/TauCeti/GroupTheory/SpecificGroups/CFSG/BasicProperties/Tits/Order.lean",
+    "/TauCeti/GroupTheory/SpecificGroups/Sporadic/Conway/Two/Order.lean",
+    "/TauCeti/GroupTheory/SpecificGroups/Sporadic/Janko/Three/Sylow.lean",
+    "/TauCeti/GroupTheory/SpecificGroups/Sporadic/Fischer/TwentyTwo/Sylow.lean",
+    "/TauCeti/GroupTheory/SpecificGroups/Sporadic/Held/Order.lean",
+    "/TauCeti/GroupTheory/SpecificGroups/Sporadic/Rudvalis/Order.lean",
+)
+# A huge file that has waited this long for its turn starts anyway: a stopped holder, or a process that
+# inherited its lock, delays the others but never blocks them. About three times the listed files'
+# compile times added up (some 400 s on a 4-CPU runner).
+HUGE_WAIT_SECONDS = 1200
+# Set by a caller that holds the turn itself while this Lean runs: the queue waits for it before it
+# starts the clock of a module's time (TauCetiWorker's tauceti_queue/module_times.py).
+HUGE_TURN_HELD_VARIABLE = "TAUCETI_LEAN_HUGE_TURN_HELD"
 MARKER = ".tauceti-lean.json"
 # A boosted TauCeti repair build (TauCetiWorker's tauceti_queue/repair_lean_budget.py): Lake's pool is
 # wider than today's per-build cap, and the worker can narrow it while it runs. Each Lean holds one of
@@ -314,6 +333,73 @@ def take_slot():
         time.sleep(random.uniform(0.2, 1.0))
 
 
+def huge_turn_holder(descriptor):
+    """The current Linux flock holder of this file, or None when it cannot be determined."""
+    try:
+        info = os.fstat(descriptor)
+        wanted = (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
+        with open("/proc/locks", encoding="ascii", errors="replace") as locks:
+            for line in locks:
+                fields = line.split()
+                if len(fields) >= 6 and fields[1] == "FLOCK":
+                    major, minor, inode = fields[5].split(":")
+                    if (int(major, 16), int(minor, 16), int(inode)) == wanted:
+                        return fields[4]
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def huge_turn(lean, args):
+    """On a host at the memory floor, let the files of HUGE_FILES compile one after another.
+
+    The lock is an exclusive flock on the real compiler binary, kept across exec: Lean holds it until
+    it exits, however it ends. Every sandbox that runs this compiler sees the same file, read-only
+    binds and separate cache directories included, and nothing is created. Hosts with room for two
+    worst files, every other source file, probes and server sessions never wait here, and any error
+    with the lock starts the compiler as before."""
+    if os.environ.get(HUGE_TURN_HELD_VARIABLE) == "1":
+        return None
+    try:
+        if "--server" in args or "--worker" in args:
+            return None
+        if not any(arg.endswith(".lean") and os.path.abspath(arg).endswith(HUGE_FILES) for arg in args):
+            return None
+        if memory_limit(memory()[0]) > MEMORY_FLOOR_PERCENT:
+            return None
+        descriptor = os.open(lean, os.O_RDONLY | os.O_CLOEXEC)
+    except (OSError, ValueError):
+        return None
+    deadline = time.monotonic() + HUGE_WAIT_SECONDS
+    holder = None
+    retry = False
+    while True:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            current = huge_turn_holder(descriptor)
+            now = time.monotonic()
+            if current is not None:
+                # While different compilers keep taking the turn, the holder is making progress.
+                if holder is not None and current != holder:
+                    deadline = now + HUGE_WAIT_SECONDS
+                holder = current
+            if now < deadline:
+                pause(random.uniform(1, 5), "ram")
+                continue
+            if not retry:
+                # Try once more before starting without the turn.
+                retry = True
+                continue
+        except OSError:
+            pass
+        else:
+            os.set_inheritable(descriptor, True)
+            return descriptor
+        os.close(descriptor)
+        return None
+
+
 def process_threads():
     """The per-process thread count of a boosted build's Lean, else LEAN_NUM_THREADS as it is."""
     threads = os.environ.get(PROCESS_THREADS_VARIABLE, "")
@@ -486,6 +572,7 @@ def main(args=None):
         # Lake probes these during discovery. Keep them fast and stdout pristine.
         if args not in (["--githash"], ["--version"], ["-v"], ["--help"], ["-h"], ["--print-libdir"]):
             _TRACE = None if "--server" in args else Trace()
+            huge_turn(lean, args)
             take_slot()
             process_threads()
             wait_for_capacity()
