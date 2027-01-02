@@ -30,7 +30,7 @@ from .constants import (
     SOURCE_FACTS_TTL,
 )
 from .github import GitHub
-from .github_transport import FALLBACK_UNSCOPED, CacheOnlyMiss, cache_hit, invalidate, read_context, shared_read
+from .github_transport import CacheOnlyMiss, cache_hit, invalidate, read_context, shared_read
 from .github_transport import scope as cache_identity
 from .survey_facts import compact_meta, newest_contest, scoreboard
 
@@ -444,8 +444,9 @@ class ReviewState:
         recheck = SIGNED_BOARD_RECHECK_S * (1 + pr % 97 / 97) if clock else SBCACHE_TTL
         # gh's credential store gives no cache identity, and a read without one is never kept: every
         # survey would read every board again. The answer is about comments whose board the survey
-        # facts already gave this account, so those hosts keep it under one shared name.
-        identity = cache_identity() or FALLBACK_UNSCOPED
+        # facts already gave this account, so those hosts keep it under one shared name, in the form
+        # of a credential's: the cache cleanup (read_cache.py) enters no other directory.
+        identity = cache_identity() or hashlib.sha256(b"gh-login").hexdigest()
 
         def settle():
             comments, _ = self._issue_comments(pr)

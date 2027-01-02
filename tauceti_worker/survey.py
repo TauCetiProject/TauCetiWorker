@@ -1433,9 +1433,10 @@ def classify_survey(
         _report_progress(progress, "checking review state")
     scope = peer_claims.scope_of(gh)
     # A pass may read only so many boards to learn who posted them (SIGNED_BOARD_READS_PER_PASS). The
-    # few PRs the fix step below asks about come first, whatever their build, then those awaiting
-    # review. The rest alternate between the newest changed, where new work is, and a random one: when
-    # more PRs change than a pass can read, each of the others still gets its turn.
+    # PRs the fix step below asks about come first, whatever their build: an account with hundreds of
+    # them starts reviews a few passes later on a new host. Then those awaiting review. The rest
+    # alternate between the newest changed, where new work is, and a random one: when more PRs change
+    # than a pass can read, each of the others still gets its turn.
     fixing = deep and "fix" in enabled
     if fixing and "review" in enabled:
         for p in tended:

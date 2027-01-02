@@ -559,7 +559,7 @@ class SurveyBoards(unittest.TestCase):
         self.assertEqual(state.gh_meta(2).provenance, "fresh")
         self.assertEqual(self.reads[5:], [1])
 
-    def classify(self, prs, stages):
+    def classify(self, prs, stages, count=0):
         """One survey by a new worker of `prs` ({number: (author, label, build state, day changed)})."""
         import importlib
 
@@ -586,7 +586,31 @@ class SurveyBoards(unittest.TestCase):
             mock.patch.object(survey, "can_push", return_value=False),
             mock.patch("tauceti_worker.github_state.read_survey", return_value=(True, rows)),
         ):
-            return survey.survey(state.cfg, state.gh, state, SimpleNamespace(read=lambda _: 0), stages=stages)
+            return survey.survey(state.cfg, state.gh, state, SimpleNamespace(read=lambda _: count), stages=stages)
+
+    def test_the_cache_cleanup_reaches_the_answers_of_a_host_logged_in_through_gh_alone(self):
+        from tauceti_worker.read_cache import prune_read_cache
+
+        os.environ.pop("GH_TOKEN")  # setUp's patch restores the environment
+        os.environ.pop("GITHUB_TOKEN", None)
+        self.comments = {pr: [self.board(1, "reviewer")] for pr in range(1, 6)}
+        state = self.worker()
+        self.survey(state)
+        for pr in self.comments:
+            state.gh_meta(pr)
+        cache = self.root / "shared" / "cache"
+        self.assertEqual(len(list(cache.glob("*/*.json"))), 5)
+        prune_read_cache(cache, max_files=2)
+        self.assertEqual(len(list(cache.glob("*/*.json"))), 2)
+
+    def test_each_token_keeps_its_own_answers(self):
+        self.comments = {1: [self.board(1, "reviewer")]}
+        for token, reads in (("fixture", 1), ("another", 2), ("fixture", 2)):
+            with mock.patch.dict(os.environ, {"GH_TOKEN": token}):
+                state = self.worker()
+                self.survey(state)
+                self.assertEqual(state.gh_meta(1).provenance, "fresh")
+            self.assertEqual(len(self.reads), reads)
 
     def test_a_survey_settles_the_prs_awaiting_review_first_then_new_changes_and_others_in_turn(self):
         prs = {
@@ -603,6 +627,9 @@ class SurveyBoards(unittest.TestCase):
                 found = self.classify(prs, ["review"])
         self.assertEqual(self.reads, [3, 5, 1, 4, 2])
         self.assertEqual([c.pr for c in found.reviewable.actionable], [1, 2, 3, 4, 5])
+        with drawn:  # every counter at 1,000: review errors are capped
+            found = self.classify(prs, ["review"], count=1000)
+        self.assertEqual(found.review_capped, [1, 2, 3, 4, 5])
 
     def test_a_backlog_of_reviews_does_not_keep_the_workers_own_red_pr_from_fix(self):
         prs = {number: ("author", "awaiting-review", "SUCCESS", number) for number in (1, 2, 3)}
