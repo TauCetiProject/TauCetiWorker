@@ -1112,7 +1112,7 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `prepare_min_members` | `20` | integer, at least 0 |
 | `prepare_quiet_seconds` | `600` | integer, at least 0 |
 | `pre_rebase_enabled` | `true` | `true` or `false` |
-| `pre_rebase_takeover_seconds` | `1200` | non-negative integer |
+| `pre_rebase_takeover_seconds` | `1200` | non-negative integer; a claimed rebase onto the current `main` at least this old is not taken over by a pre-rebase, while one onto an older `main` is as soon as the pre-rebase can start ([controller.md](controller.md), "Rebase ordering") |
 | `pre_rebase_overlap_enabled` | `true` | `true` or `false`; pre-rebase the batch behind the next one onto the next batch's pre-rebased chain while that is prepared ([controller.md](controller.md), "Pre-rebase behind the next batch") |
 | `pre_rebase_handoff_enabled` | `true` | `true` or `false`; at the handoff, supersede a young claimed resolution of the batch behind onto the old pre-rebased tip, and seal a batch when its pre-rebase onto the head's tip becomes a task ([controller.md](controller.md), "Pre-rebase behind the next batch") |
 | `prepare_pre_rebased` | `true` | `true` or `false` |
