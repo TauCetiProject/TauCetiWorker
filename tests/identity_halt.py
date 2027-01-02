@@ -12,6 +12,7 @@ import contextlib
 import io
 import json
 import os
+import select
 import subprocess
 import sys
 import tempfile
@@ -660,6 +661,42 @@ class _Response:
 
 
 class ForgejoHaltTests(unittest.TestCase):
+    def test_verified_copy_is_removed_after_owner_is_killed(self):
+        script = textwrap.dedent("""
+            import contextlib
+            from pathlib import Path
+            import sys
+            import tempfile
+            from tauceti_worker.worker_sources import _verified_token_copy
+
+            tempfile.tempdir = sys.argv[1]
+            copy = _verified_token_copy("synthetic Forgejo fixture")
+            with (contextlib.nullcontext(copy) if isinstance(copy, Path) else copy) as path:
+                print(path, flush=True)
+                sys.stdin.read(1)
+        """)
+        with tempfile.TemporaryDirectory() as root:
+            with subprocess.Popen(
+                [sys.executable, "-B", "-c", script, root],
+                cwd=REPO,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+            ) as child:
+                try:
+                    self.assertTrue(select.select([child.stdout], [], [], 5)[0], "no fixture credential")
+                    value = child.stdout.readline().strip()
+                    self.assertTrue(value, "fixture owner exited during setup")
+                    copied = Path(value)
+                    self.assertTrue(copied.is_file())
+                finally:
+                    child.kill()
+                    child.wait(timeout=5)
+            deadline = time.monotonic() + 5
+            while copied.parent.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(copied.parent.exists())
+
     answer = IdentityHaltTests.answer
     requests = IdentityHaltTests.requests
     run_cli = IdentityHaltTests.run_cli

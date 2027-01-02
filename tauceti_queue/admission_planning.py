@@ -13,6 +13,7 @@ import json
 import re
 import subprocess
 from collections import defaultdict
+from collections.abc import Iterator
 from pathlib import Path
 
 from .declaration_names import accepted
@@ -27,13 +28,10 @@ MAX_CONTEXT_BYTES = 512 * 1024
 PROJECT_MODULE_PREFIX = "TauCeti."
 MAX_GAP_TREES = 64  # memoised whole-tree import scans, keyed by tree id
 MAX_GAP_CANDIDATES = 64  # importers of an absent source one scan confirms by header before giving up
-# One line of a Lean import header naming a project module (POSIX ERE for `git grep`, and the
-# Python form that extracts the module from a matched line).
-IMPORT_LINE_ERE = (
-    r"^[[:space:]]*((public|private|meta)[[:space:]]+)*import[[:space:]]+(all[[:space:]]+)?"
-    r"TauCeti(\.[A-Za-z0-9_']+)+[[:space:]]*$"
-)
-IMPORT_LINE = re.compile(r"^\s*(?:(?:public|private|meta)\s+)*import\s+(?:all\s+)?(TauCeti(?:\.[A-Za-z0-9_']+)+)\s*$")
+# Keep Git's candidate search cheap. Parse simple single-line imports in Python
+# and confirm missing sources against the full header, including nested comments.
+IMPORT_LINE_ERE = r"import.*TauCeti\."
+IMPORT_LINE = re.compile(r"^\s*(?:(?:public|private|meta)\s+)*import\s+(?:all\s+)?(TauCeti(?:\.[\w']+)+)\s*(?:$|--|/-)")
 
 
 def imports(text: str) -> list[str]:
@@ -45,7 +43,8 @@ def imports(text: str) -> list[str]:
     from .repair_context import _strip_comments
 
     out = []
-    for line in _strip_comments(text.splitlines()):
+    # Lean line comments end at LF. splitlines() also treats e.g. U+2028 inside a comment as a newline.
+    for line in _strip_comments(text.split("\n")):
         line = line.strip()
         if not line or line in ("module", "prelude"):
             continue
@@ -340,12 +339,12 @@ def import_gaps(planner: Planner, tree: str) -> tuple[frozenset[tuple[str, str]]
                 reason = f"unsupported source entry {path}"
                 break
             files[path] = oid
+        del listing
         if reason is not None:
             result = (None, reason)
         else:
             candidates: dict[str, set[str]] = defaultdict(set)
-            matches = grep_imports(planner, tree)
-            for path, module in matches:
+            for path, module in grep_imports(planner, tree):
                 if path in files and module.replace(".", "/") + ".lean" not in files:
                     candidates[path].add(module)
             if len(candidates) > MAX_GAP_CANDIDATES:
@@ -367,28 +366,43 @@ def import_gaps(planner: Planner, tree: str) -> tuple[frozenset[tuple[str, str]]
     return result
 
 
-def grep_imports(planner: Planner, tree: str) -> list[tuple[str, str]]:
+def grep_imports(planner: Planner, tree: str) -> Iterator[tuple[str, str]]:
     """`(path, module)` for every line of a project source in `tree` that looks like a project import."""
     try:
         raw = planner.git(
-            "grep", "-I", "-z", "--no-color", "-E", "-e", IMPORT_LINE_ERE, tree, "--", "TauCeti/*.lean", "TauCeti.lean"
+            "grep",
+            "-I",
+            "-z",
+            "--no-color",
+            "--no-line-number",
+            "--no-column",
+            "-E",
+            "-e",
+            IMPORT_LINE_ERE,
+            tree,
+            "--",
+            "TauCeti/*.lean",
+            "TauCeti.lean",
         )
     except subprocess.CalledProcessError as error:
         if error.returncode == 1 and not error.stderr:
-            return []  # no match at all
+            return  # no match at all
         raise
-    out = []
-    prefix = tree + ":"
-    for line in raw.decode().split("\n"):
-        if "\0" not in line:
-            continue
-        location, content = line.split("\0", 1)
-        if not location.startswith(prefix):
+    # Git -z delimits paths with NUL (filenames may contain newlines). Decode
+    # one record at a time rather than widening the entire output to Unicode.
+    prefix = (tree + ":").encode()
+    start = 0
+    while start < len(raw):
+        if not raw.startswith(prefix, start):
             raise ValueError("unexpected git grep location")
+        sep = raw.index(b"\0", start)
+        end = raw.index(b"\n", sep + 1)
+        path = raw[start + len(prefix) : sep].decode()
+        content = raw[sep + 1 : end].decode()
+        start = end + 1
         match = IMPORT_LINE.match(content)
         if match:
-            out.append((location[len(prefix) :], match[1]))
-    return out
+            yield path, match[1]
 
 
 def task_context(context: dict) -> dict:

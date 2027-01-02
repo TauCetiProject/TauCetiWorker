@@ -17,6 +17,8 @@ Pinned here:
   4. A clean round says nothing, so the log does not grow a line per round for no reason.
   5. Output is bounded, and says how many it elided.
   6. Every git failure is silent: this is a log line and must never fail a round that succeeded.
+  7. Only the round's own commits count, through dispatch: not what the checkout held before the round
+     prepared it, nor main's files when the round merges main or rebases onto it.
 
 Exit 0 = all assertions hold; 1 = a mismatch.
 """
@@ -27,6 +29,7 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -75,14 +78,510 @@ def run(repo, pre_head):
     return "\n".join(lines)
 
 
+class Rounds:
+    """Real roadmap, fix and rebase rounds through dispatch, against a local origin with two open PRs.
+
+    Both PRs start at main's first commit. PR 7 changes shared.txt and seven.txt, PR 8 eight.txt; main
+    has since gained others.txt. A round's agent is a list of git commands and {file: text} edits."""
+
+    def __init__(self, root: Path, worktrees: str):
+        self.root, self.origin = root, fresh_repo(root / "upstream")
+        self.env = {
+            "TAUCETI_ROUND_WORKTREES": worktrees,
+            "TAUCETI_HOST_REPOSITORIES": str(root / "host"),
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+        git(self.origin, "branch", "-M", "main")
+        self.commit(self.origin, {"shared.txt": "one\n"})
+        for pr, files in ((7, {"shared.txt": "seven\n", "seven.txt": "7\n"}), (8, {"eight.txt": "8\n"})):
+            git(self.origin, "checkout", "-qb", f"pr-{pr}", "main")
+            self.commit(self.origin, files)
+        git(self.origin, "checkout", "-q", "main")
+        self.main_gains({"others.txt": "x\n"})
+        self.cfg = types.SimpleNamespace(
+            checkout=root / "state" / "checkout",
+            state=root / "state",
+            home=root / "home",
+            data_home=root / "home",
+            logdir=root / "logs",
+            quota_cache=root / "quota",
+            wid="test",
+        )
+        self.cfg.state.mkdir()
+        self.candidate = None
+
+    def commit(self, repo, files):
+        for name, text in files.items():
+            (repo / name).write_text(text)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "change " + " ".join(files))
+
+    def play(self, repo, steps):
+        for step in steps:
+            if isinstance(step, dict):
+                for name, content in step.items():
+                    (repo / name).parent.mkdir(parents=True, exist_ok=True)
+                    if isinstance(content, Path):
+                        (repo / name).symlink_to(content)
+                    else:
+                        (repo / name).write_text(content)
+            elif callable(step):
+                step()
+            else:
+                git(repo, *(step if isinstance(step, tuple) else step.split()))
+
+    def conflict(self, start, on_pr, on_main, resolve):
+        """A rebase round on a new PR 7 that `resolve`s its conflict with main; both begin from `start`."""
+        commit = ["add -A", "commit -qm work"]
+        self.play(self.origin, [start, *commit, "checkout -qB pr-7", *on_pr, *commit])
+        self.play(self.origin, ["checkout -qf main", *on_main, {"others.txt": self.head(7)}, *commit])
+        merge = ["fetch -q origin", "merge -q --no-edit origin/main"]
+        return self.round("rebase", [*merge, *resolve, "add -A", "commit -qm merge"], pr=7)
+
+    def main_gains(self, files):
+        self.commit(self.origin, files)
+
+    def head(self, pr):
+        return git(self.origin, "rev-parse", f"pr-{pr}").stdout.strip()
+
+    def round(self, stage, steps, *, pr=0, head=None, again=False, prepared=True):
+        """The committed and uncommitted halves of what the round logged, each None when absent."""
+        work = tc.work_units
+        head = head or (self.head(pr) if pr else "")
+        if not again:
+            self.candidate = tc.Candidate(pr, head, "Algebra", rebase_budget_key="rebase-test")
+        opened = [
+            tc.PRInfo(n, self.head(n), f"pr-{n}", "o", "r", False, "CONFLICTING", "a", True, False) for n in (7, 8)
+        ]
+        survey = tc.Survey(worker_id="test", open_prs=opened, me_login="me")
+        counters = types.SimpleNamespace(read=lambda _: 0, write=lambda *_: None, incr=lambda _: None)
+        worker = types.SimpleNamespace(
+            cfg=self.cfg,
+            counters=counters,
+            gh=types.SimpleNamespace(
+                pr_view=lambda *_: None, rebase_request_body=lambda *_: None, rebase_requested=lambda *_: False
+            ),
+            rs=types.SimpleNamespace(bust=lambda _: None),
+            claims=types.SimpleNamespace(begin_branch_work=lambda *_a, **_k: True),
+        )
+        opts = tc.RoundOpts(only=[stage], agent="claude", work_model="claude", sandbox_host=True, dry_run=False)
+
+        def gh_run(argv, cwd):
+            git(cwd, "fetch", "-q", "origin", f"pr-{argv[3]}")
+            return git(cwd, "checkout", "-q", "--force", "-B", f"local-{argv[3]}", "FETCH_HEAD")
+
+        def agent(checkout, *_args, **_kwargs):
+            self.play(checkout, steps)
+            return 0
+
+        def fetch_ref(_repo, dest):
+            Path(dest).mkdir(parents=True, exist_ok=True)
+            return True
+
+        lines.clear()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, self.env))
+            for name, value in (
+                ("log", lambda m: lines.append(str(m))),
+                ("gh_run", gh_run),
+                ("run_agent_host", agent),
+                ("fetch_ref", fetch_ref),
+                ("ensure_fork", lambda: "me/TauCeti"),
+                ("avoid_list", lambda *_: "none"),
+                ("claims_repo", lambda: "me/TauCeti"),
+                ("_still_actionable", lambda *_a, **_k: True),
+                ("_host_agent_binary", lambda *_: "python3"),
+                ("_check_stage_read_quota", lambda _: None),
+                ("_progress_snapshot", lambda *_: {}),
+                ("_progressed", lambda *_: True),
+                ("report_runtime", lambda *_a, **_k: None),
+                *(() if prepared else (("prepare_checkout", lambda *_a, **_k: False),)),
+            ):
+                stack.enter_context(patch.object(work, name, value))
+            stack.enter_context(patch.object(tc.agents, "CHECKOUT_URL", str(self.origin)))
+            stack.enter_context(patch("tauceti_worker.round_worktrees.FETCH_INTERVAL", 0))
+            stack.enter_context(patch("tauceti_worker.claude_api.api_mode", return_value=False))
+            stack.enter_context(
+                patch("tauceti_worker.claude_api.api_context", side_effect=lambda *_a, **_k: contextlib.nullcontext())
+            )
+            stack.enter_context(patch("tauceti_worker.self_tested_label.label_round_pushes", return_value=[]))
+            work.dispatch(stage, worker, survey, self.candidate, opts)
+        halves = {"committed": None, "uncommitted": None}
+        half = None
+        for line in lines:
+            if line.startswith("  files "):
+                half = "committed" if "committed this round" in line else "uncommitted"
+                halves[half] = []
+            elif half and line.startswith("    "):
+                # With conflicts the whole line counts: a mark on the files in conflict, no line counts.
+                name = line.strip() if any(ln.endswith(" | conflict") for ln in lines) else line.split("|")[0].strip()
+                halves[half].append(name if half == "committed" else name.split()[-1])
+            else:
+                half = None
+        committed = halves["committed"]
+        if committed and re.match(r"\d+ files? changed", committed[-1]):
+            committed.pop()  # git's summary line
+        return committed and sorted(committed), halves["uncommitted"] and sorted(halves["uncommitted"])
+
+
+def dispatched_rounds(root: Path, worktrees: str):
+    rounds = Rounds(root, worktrees)
+    mode = "worktree" if worktrees == "1" else "clone"
+
+    def expect(name, got, committed, uncommitted=None):
+        check(f"{mode}: {name}" + ("" if got == (committed, uncommitted) else f" (got {got})"), got[0] == committed)
+        check(f"{mode}: ...and its uncommitted files", got[1] == uncommitted)
+
+    commit = ["add -A", "commit -qm work"]
+    expect(
+        "a first roadmap round lists its commit",
+        rounds.round("roadmap", ["checkout -qb a", {"a.txt": "a\n"}, *commit]),
+        ["a.txt"],
+    )
+    rounds.main_gains({"others2.txt": "x\n"})
+    expect(
+        "a roadmap round on a checkout left at an older main",
+        rounds.round("roadmap", ["checkout -qb b", {"b.txt": "b\n"}, *commit]),
+        ["b.txt"],
+    )
+    expect("a roadmap round that commits nothing", rounds.round("roadmap", []), None)
+    expect("a fix round", rounds.round("fix", [{"fix8.txt": "f\n"}, *commit], pr=8), ["fix8.txt"])
+    expect(
+        "a fix round on a checkout left on another PR's branch, with two commits and a leftover",
+        rounds.round("fix", [{"f1.txt": "f\n"}, *commit, {"f2.txt": "f\n"}, *commit, {"left.txt": "l\n"}], pr=7),
+        ["f1.txt", "f2.txt"],
+        ["left.txt"],
+    )
+    expect(
+        "a round whose checkout is never ready reports only the leftover",
+        rounds.round("fix", [], pr=7, again=True, prepared=False),
+        None,
+        ["left.txt"],
+    )
+    expect("a round whose PR moved starts no agent", rounds.round("fix", [], pr=7, head="f" * 40), None)
+    expect(
+        "an amended commit",
+        rounds.round("fix", [{"f1.txt": "f\n"}, "add -A", "commit -q --amend --no-edit"], pr=7),
+        ["f1.txt"],
+    )
+    expect("a round that ends back on main", rounds.round("fix", ["checkout -q --detach origin/main"], pr=7), None)
+
+    def main_moves():
+        rounds.main_gains({"others3.txt": "x\n"})
+
+    merge = [main_moves, "fetch -q origin", "merge -q --no-edit origin/main"]
+    expect("a merge of main alone", rounds.round("fix", merge, pr=7), None)
+    expect("a fix that also merges main", rounds.round("fix", [*merge, {"f.txt": "f\n"}, *commit], pr=7), ["f.txt"])
+    rounds.main_gains({"shared.txt": "main\n"})
+    resolve = [{"shared.txt": "both\n"}, "add -A"]
+    expect(
+        "a merge of main with a conflict lists the resolved file",
+        rounds.round("rebase", [*merge[1:], *resolve, "commit -qm merge"], pr=7),
+        ["shared.txt | conflict"],
+    )
+    expect(
+        "a rebase onto main with a conflict likewise",
+        rounds.round("rebase", ["rebase -q origin/main", *resolve, "-c core.editor=true rebase --continue"], pr=7),
+        ["shared.txt | conflict"],
+    )
+    expect("a clean rebase onto main", rounds.round("rebase", ["rebase -q origin/main"], pr=8), None)
+
+    # A round that ends in the middle of a rebase: HEAD lacks the PR's commits not replayed yet.
+    rounds.play(rounds.origin, ["checkout -qB pr-7 main", {"first.txt": "1\n"}, *commit])
+    rounds.play(rounds.origin, [{"shared.txt": "pr\n", "later.txt": "2\n"}, *commit, "checkout -q main"])
+    rounds.main_gains({"shared.txt": "main again\n"})
+
+    def expect_note(present):
+        noted = "  a rebase is still in progress: files committed this round are not listed" in lines
+        check(f"{mode}: ...and {'says' if present else 'does not say'} that a rebase is in progress", noted is present)
+
+    stopped = ["later.txt", "shared.txt"]
+    expect("a rebase left at a conflict", rounds.round("rebase", ["rebase -q origin/main"], pr=7), None, stopped)
+    expect_note(True)
+    expect(
+        "a rebase with the apply backend left at a conflict",
+        rounds.round("rebase", ["rebase --quit", "rebase -q --apply origin/main"], pr=7),
+        None,
+        stopped,
+    )
+    expect_note(True)
+
+    # Git keeps the rebase's state until `git rebase --continue`, also when HEAD is already complete.
+    committed = [{"shared.txt": "both\n"}, "add -A", "commit -qm resolved"]
+    give_up = [("reset", "-q", "--hard", rounds.head(7)), "merge -q --no-edit origin/main"]
+    for backend in ("--merge", "--apply"):
+        start = ["rebase --quit", f"rebase -q {backend} origin/main"]
+        for name, steps in (
+            ("finished with a commit", [*start, *committed]),
+            ("given up for a merge of main", [*start, *give_up, *committed]),
+        ):
+            expect(f"a rebase {backend} {name}", rounds.round("rebase", steps, pr=7), ["shared.txt | conflict"])
+            expect_note(False)
+    rounds.play(rounds.origin, ["checkout -q pr-7", {"last.txt": "3\n"}, *commit, "checkout -q main"])
+    amend = [{"next.txt": "n\n"}, "add -A", "commit -q --amend --no-edit"]  # HEAD no longer contains the PR's head
+    for backend in ("--merge", "--apply"):
+        start = ["rebase --quit", f"rebase -q {backend} origin/main"]
+        give_up = [("reset", "-q", "--hard", rounds.head(7)), "merge -q --no-edit origin/main"]
+        expect(
+            f"a rebase {backend} given up with a commit left to replay",
+            rounds.round("rebase", [*start, *give_up, *committed], pr=7),
+            ["shared.txt | conflict"],
+        )
+        expect_note(False)
+        name = f"a rebase {backend} with a commit left to replay"
+        expect(name, rounds.round("rebase", [*start, *committed], pr=7), None)
+        expect_note(True)
+        # A clone keeps that rebase's state.
+        expect("the next round, on its own branch", rounds.round("fix", amend, pr=8), ["next.txt"])
+        expect_note(False)
+    rounds.play(rounds.origin, ["checkout -q pr-7", "reset -q --hard HEAD~1", "checkout -q main"])
+
+    patches = str(root / "patches")
+    export = ("format-patch", "-q", "-2", "--numbered-files", "-o", patches, "origin/pr-7")
+    expect(
+        "an amended commit with patches applied up to a conflict",
+        rounds.round(
+            "fix",
+            [
+                "rebase --quit",
+                "checkout -q --detach",
+                *amend,
+                export,
+                ("am", "-q", "-3", f"{patches}/1", f"{patches}/2"),
+            ],
+            pr=8,
+        ),
+        ["first.txt", "next.txt"],
+        stopped,
+    )
+    expect_note(False)
+
+    # The branch the worker authors against need not be main.
+    rounds.play(rounds.origin, ["checkout -qb develop", {"develop.txt": "d\n"}, *commit, "checkout -q main"])
+    rounds.env["TAUCETI_BASE_BRANCH"] = "develop"
+    expect(
+        "a merge of another base branch",
+        rounds.round("fix", ["merge -q --no-edit origin/develop", {"f.txt": "f\n"}, *commit], pr=8),
+        ["f.txt"],
+    )
+    del rounds.env["TAUCETI_BASE_BRANCH"]
+
+    # Conflicts of structure leave no markers in git's merged tree, or a file under a made-up name there.
+    text = "".join(f"{n}\n" for n in range(20))
+    dropped = ["rm -q --cached --ignore-unmatch link link~HEAD link~origin_main", "clean -fdq"]
+    child = [("rm", "-q", "d f.txt"), {"d f.txt/child.txt": "c\n"}]
+    for name, start, on_pr, on_main, resolve, expected in (
+        (
+            "a file main deleted, kept, with another edit",
+            {"gone.txt": text},
+            [{"gone.txt": text + "pr\n"}],
+            ["rm -q gone.txt"],
+            [{"mine.txt": "m\n"}],
+            ["gone.txt | conflict", "mine.txt"],
+        ),
+        (
+            "a file main deleted, deleted",
+            {"gone2.txt": text},
+            [{"gone2.txt": text + "pr\n"}],
+            ["rm -q gone2.txt"],
+            ["rm -q gone2.txt"],
+            ["gone2.txt | conflict"],
+        ),
+        (
+            "a file main made a directory, dropped",
+            {"d f.txt": text},
+            [{"d f.txt": text + "pr\n"}],
+            child,
+            [("rm", "-q", "d f.txt~HEAD")],
+            ["d f.txt | conflict"],
+        ),
+        (
+            "a file main made a directory, kept",
+            {"df.txt": text},
+            [{"df.txt": text + "pr\n"}],
+            ["rm -q df.txt", {"df.txt/child.txt": "c\n"}],
+            ["rm -qrf df.txt", "add -A", "mv df.txt~HEAD df.txt"],
+            ["df.txt | conflict", "df.txt/child.txt"],
+        ),
+        (
+            "a renamed file main deleted",
+            {"old.txt": text},
+            [("mv", "old.txt", "new name.txt")],
+            ["rm -q old.txt"],
+            [],
+            ["new name.txt | conflict"],
+        ),
+        (
+            "a file renamed on both sides",
+            {"r.txt": text},
+            ["mv r.txt r-pr.txt"],
+            ["mv r.txt r-main.txt"],
+            ["rm -q r-main.txt"],
+            ["r-main.txt | conflict", "r-pr.txt | conflict"],
+        ),
+        (
+            "a file added on both sides",
+            {},
+            [{"both~added.txt": "pr\n"}],
+            [{"both~added.txt": "main\n"}],
+            [{"both~added.txt": "both\n"}],
+            ["both~added.txt | conflict"],
+        ),
+        (
+            "a file added with two modes",
+            {},
+            [{"mode.txt": text}, "add -A", "update-index --chmod=+x mode.txt", "commit -qm mode", "reset -q --hard"],
+            [{"mode.txt": text}],
+            [],
+            ["mode.txt | conflict"],
+        ),
+        (
+            "a link main added as a file",
+            {},
+            [{"link": Path("others.txt")}],
+            [{"link": "main\n"}],
+            [*dropped, {"link": "both\n"}],
+            ["link | conflict"],
+        ),
+        (
+            "a file main added to a directory the PR renamed, moved along",
+            {"was/a.txt": text},
+            ["mv was now"],
+            [{"was/b.txt": "b\n"}],
+            [],
+            ["now/b.txt | conflict"],
+        ),
+        (
+            "the same, put back",
+            {"was2/a.txt": text},
+            ["mv was2 now2"],
+            [{"was2/b.txt": "b\n"}],
+            ["add -A", {"was2/b.txt": "b\n"}, "rm -qf now2/b.txt"],
+            ["was2/b.txt | conflict"],
+        ),
+        (
+            "the same, deleted",
+            {"was3/a.txt": text},
+            ["mv was3 now3"],
+            [{"was3/b.txt": "b\n"}],
+            ["rm -qf now3/b.txt"],
+            ["was3/b.txt | conflict"],
+        ),
+        (
+            "the same, moved elsewhere",
+            {"was4/a.txt": text},
+            ["mv was4 now4"],
+            [{"was4/b.txt": "b\n"}],
+            ["add -A", "mv now4/b.txt b4.txt"],
+            ["b4.txt", "was4/b.txt | conflict"],
+        ),
+        (
+            "a file main renamed into a directory the PR renamed, deleted",
+            {"was5/a.txt": text, "x5.txt": "x5\n" + text},
+            ["mv was5 now5"],
+            ["mv x5.txt was5/x5.txt"],
+            ["rm -qf now5/x5.txt"],
+            ["was5/x5.txt | conflict"],
+        ),
+        (
+            "the same, where the PR had deleted the file",
+            {"was6/a.txt": text, "x6.txt": "x6\n" + text},
+            ["mv was6 now6", "rm -q x6.txt"],
+            ["mv x6.txt was6/x6.txt"],
+            ["rm -qf now6/x6.txt"],
+            ["was6/x6.txt | conflict"],
+        ),
+        (
+            "a file main added to it that the PR also added there",
+            {"was7/a.txt": text},
+            ["mv was7 now7", {"now7/b.txt": "pr\n"}],
+            [{"was7/b.txt": "b\n"}],
+            [{"now7/b.txt": "both\n"}],
+            ["now7/b.txt | conflict"],
+        ),
+        (
+            "a file main added to both directories, left there",
+            {"was0/a.txt": text},
+            ["mv was0 now0"],
+            [{"was0/b.txt": "b\n", "now0/b.txt": "n\n"}],
+            [],
+            ["now0/b.txt | conflict", "was0/b.txt | conflict"],
+        ),
+        (
+            "two files main added that the PR's renames would put in one place, left there",
+            {"was8/a.txt": text, "was9/c.txt": "c\n" + text},
+            [{"now8/n.txt": "n\n"}, "mv was8/a.txt now8/a.txt", "mv was9/c.txt now8/c.txt"],
+            [{"was8/b.txt": "8\n", "was9/b.txt": "9\n"}],
+            [],
+            ["was8/b.txt | conflict", "was9/b.txt | conflict"],
+        ),
+        (
+            "a file main added to a directory the PR split, left there",
+            {"split/a.txt": text, "split/c.txt": "c\n" + text},
+            [{"half1/n.txt": "1\n", "half2/n.txt": "2\n"}, "mv split/a.txt half1/a.txt", "mv split/c.txt half2/c.txt"],
+            [{"split/b.txt": "b\n"}],
+            [],
+            ["split/b.txt | conflict"],
+        ),
+        (
+            "a file renamed onto one main added",
+            {"from.txt": text},
+            ["mv from.txt onto.txt"],
+            [{"onto.txt": "main\n"}],
+            [{"onto.txt": "both\n"}],
+            ["onto.txt | conflict"],
+        ),
+        (
+            "a renamed file main deleted, deleted",
+            {"old2.txt": text},
+            ["mv old2.txt new2.txt"],
+            ["rm -q old2.txt"],
+            ["rm -qf new2.txt"],
+            ["new2.txt | conflict"],
+        ),
+        (
+            "a file renamed on both sides, deleted",
+            {"r2.txt": text},
+            ["mv r2.txt r2-pr.txt"],
+            ["mv r2.txt r2-main.txt"],
+            ["rm -qf r2-pr.txt r2-main.txt r2.txt"],
+            ["r2-main.txt | conflict", "r2-pr.txt | conflict"],
+        ),
+        (
+            "a link main added as a file, deleted",
+            {},
+            [{"link2": Path("others.txt")}],
+            [{"link2": "main\n"}],
+            ["rm -q --cached --ignore-unmatch link2 link2~HEAD link2~origin_main", "clean -fdq"],
+            ["link2 | conflict"],
+        ),
+        (
+            "a binary file",
+            {"b.bin": "\0one"},
+            [{"b.bin": "\0pr"}],
+            [{"b.bin": "\0main"}],
+            ["checkout --ours b.bin"],
+            ["b.bin | conflict"],
+        ),
+    ):
+        expect("a conflict over " + name, rounds.conflict(start, on_pr, on_main, resolve), expected)
+
+
 def main():
+    for worktrees in ("0", "1"):
+        with tempfile.TemporaryDirectory() as tmp:
+            dispatched_rounds(Path(tmp), worktrees)
+
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         repo = fresh_repo(root)
         head = git(repo, "rev-parse", "HEAD").stdout.strip()
 
         candidate = tc.Candidate(1, head)
-        cfg = types.SimpleNamespace(checkout=repo)
+        cfg = types.SimpleNamespace(checkout=repo, home=repo.parent / "home", quota_cache=repo.parent / "quota")
         check(
             "an unchanged candidate can yield to other work",
             tc.work_units._candidate_checkout_unchanged(cfg, candidate),

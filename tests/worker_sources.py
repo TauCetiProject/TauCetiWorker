@@ -339,7 +339,7 @@ class Sources(unittest.TestCase):
             "updatedAt": "2026-11-11T00:00:00Z",
         }
 
-    def native_survey(self, rows, *, blocking=False, metadata=None, numbers=()):
+    def native_survey(self, rows, *, blocking=False, metadata=None, numbers=(), stages=("review", "fix", "rebase")):
         self.source.open_prs.return_value = rows
         rs = Mock()
         if metadata is None and blocking:
@@ -357,10 +357,22 @@ class Sources(unittest.TestCase):
             roadmap="any",
             skip=[],
             deep=True,
-            stages=["review", "fix", "rebase"],
+            stages=list(stages),
             numbers=numbers,
             count_all_roadmaps=True,
         )
+
+    def test_only_a_forgejo_only_worker_is_offered_audits_by_its_forgejo_survey(self):
+        audits = {"TAUCETI_AUDITS": "1", "TAUCETI_AUDITS_PER_DAY": "5"}
+        with patch.dict(os.environ, {**audits, "TAUCETI_WORKER_FORGES": "forgejo"}):
+            offered = self.native_survey([self.row()], stages=("review", "audit"))
+            self.assertEqual([(c.pr, c.reason) for c in offered.audit.actionable], [(0, "section audit (5 a day)")])
+            self.assertFalse(self.native_survey([self.row()]).audit.actionable)
+        with patch.dict(os.environ, {**audits, "TAUCETI_WORKER_FORGES": "both"}):
+            self.assertFalse(self.native_survey([self.row()], stages=("review", "audit")).audit.actionable)
+        with patch.dict(os.environ, {"TAUCETI_AUDITS": "0", "TAUCETI_WORKER_FORGES": "forgejo"}):
+            paused = self.native_survey([self.row()], stages=("audit",))
+            self.assertIn("audit rounds are off", paused.audit.suppressed[0].reason)
 
     def test_shared_inventory_surveys_preserve_explicit_targets_and_binding_checks(self):
         self.source.shared_inventory = True
@@ -836,6 +848,13 @@ ci="one/project"
             self.assertFalse(w.gh.rebase_requested(1, "not-a-sha"))
         with patch.dict(os.environ, {"TAUCETI_FORGEJO_RECOVERY_AUTHOR_IDS": "9"}):
             self.assertTrue(w.gh.rebase_requested(1, head))
+            # Too long for a prompt: the text is left out, the request stays one (the conflict round
+            # of work_units._do_fixlike keeps its scope on this answer).
+            long = request(9, head)
+            long["body"] += "\n" + "x" * 32768
+            w.gh.issue_comments = Mock(return_value=[long])
+            self.assertTrue(w.gh.rebase_requested(1, head))
+            self.assertEqual(w.gh.rebase_request_body(1, head), "")
 
     def test_unavailable_history_never_becomes_unreviewed_work(self):
         result = self.native_survey([self.row()], metadata=Meta({}, "fetch_failed"))

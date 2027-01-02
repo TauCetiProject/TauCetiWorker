@@ -4,10 +4,13 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
 import importlib
+import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -161,11 +164,11 @@ class Namespace(unittest.TestCase):
         self.assertIn("Skip the `claim.sh acquire` step", seen[0][1])
         self.worker.claims.begin_target_work.assert_not_called()
 
-    def test_separate_claim_processes_reacquire_and_release_the_same_local_lease(self):
+    def local_claims(self):
+        """A local bare repository standing in for the claim namespace, and the environment using it."""
         bare = self.root / "claim-remote.git"
         subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
-        script = Path(__file__).resolve().parents[1] / "scripts/claim.sh"
-        env = {
+        return bare, {
             "CLAIM_GITDIR": str(self.root / "claim-cache.git"),
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
@@ -177,6 +180,10 @@ class Namespace(unittest.TestCase):
             "GIT_CONFIG_KEY_2": "protocol.file.allow",
             "GIT_CONFIG_VALUE_2": "always",
         }
+
+    def test_separate_claim_processes_reacquire_and_release_the_same_local_lease(self):
+        bare, env = self.local_claims()
+        script = Path(__file__).resolve().parents[1] / "scripts/claim.sh"
 
         def agent(*args, **kwargs):
             self.assertEqual(os.environ["CLAIM_REPO"], NAMESPACE)
@@ -195,6 +202,55 @@ class Namespace(unittest.TestCase):
             check=True,
         )
         self.assertEqual(refs.stdout, "")
+
+    def test_the_prompted_claim_outlasts_the_round_and_keeps_a_longer_configured_lease(self):
+        """Nothing renews the claim a free-choice agent takes, so the lifetime the prompt has it ask
+        for is read back from the claim it stores (issue 1400): never shorter than the round limit,
+        and never shorter than the lease an operator configured."""
+        bare, env = self.local_claims()
+        command = r'^ *("[^"\n]+/claim\.sh" %s "author/<target-roadmap>/<slug>"%s)$'
+        cases = (  # TAUCETI_ROUND_TIMEOUT, CLAIM_TTL, the lifetime of the stored claim
+            (21600, 1500, 21600),  # the defaults: a whole round instead of 25 minutes
+            (28800, 28800, 28800),  # an operator's longer round, with the lease set to match it
+            (28800, 1500, 28800),  # the longer round alone
+            (7200, 28800, 28800),  # a configured lease longer than the round is kept
+        )
+        for helper in ("0", "1"):  # prompts/v0/roadmap.md and prompts/roadmap.md
+            for limit, ttl, lifetime in cases:
+                key = f"author/Algebra/goal-{helper}-{limit}-{ttl}"
+                ref = ["git", "--git-dir", str(bare), "show", "-s", "--format=%B", f"refs/tauceti-claims/{key}"]
+                asked = []
+
+                def agent(_checkout, prompt, *args, key=key, ref=ref, asked=asked, **kwargs):
+                    """Run the two claim commands of the prompt as the agent would, for one target."""
+
+                    def run(pattern):
+                        (line,) = re.findall(pattern, prompt, re.M)
+                        line = line.replace("author/<target-roadmap>/<slug>", key)
+                        return subprocess.run(["bash", "-c", line], capture_output=True, text=True)
+
+                    started = int(time.time())
+                    acquired = run(command % ("acquire", r" \d+"))
+                    self.assertEqual(acquired.returncode, 0, acquired.stderr)
+                    stored = subprocess.run(ref, capture_output=True, text=True, check=True)
+                    asked.append((started, json.loads(stored.stdout)["expires_at"], int(time.time())))
+                    released = run(command % ("release", ""))
+                    self.assertEqual(released.returncode, 0, released.stderr)
+                    return 0
+
+                with (
+                    self.subTest(helper=helper, limit=limit, ttl=ttl),
+                    patch.dict(os.environ, {**env, "TAUCETI_VERIFY_HELPER": helper, "CLAIM_TTL": str(ttl)}),
+                    patch.object(work, "ROUND_TIMEOUT", limit),
+                    patch.object(work, "CLAIM_TTL_S", ttl),
+                ):
+                    self.launch.side_effect = agent
+                    self.assertEqual(self.author(), 0)
+                    ((started, expires, finished),) = asked
+                    self.assertGreaterEqual(expires, started + lifetime)
+                    self.assertLessEqual(expires, finished + lifetime)
+                    # The release the prompt gives for a target given up removes the claim.
+                    self.assertNotEqual(subprocess.run(ref, capture_output=True).returncode, 0)
 
 
 if __name__ == "__main__":

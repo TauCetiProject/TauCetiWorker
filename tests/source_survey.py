@@ -509,6 +509,43 @@ class SharedIndexSurveys(unittest.TestCase):
         self.assertEqual(result.detail_reads, 0)
         self.assertEqual(self.api.pulls.call_count, 1, "one shared listing serves surveys within its TTL")
 
+    def test_dashboard_progress_reaches_the_steps_of_a_forgejo_survey(self):
+        from tauceti_worker.forgejo_worker import ForgejoWorkerSource
+        from tauceti_worker.multi_source import collect
+
+        original = self.api.pulls.side_effect
+        self.api.pulls.side_effect = lambda *args, **kwargs: [{**row, "mergeable": False} for row in original()]
+        steps = []  # (message, per-PR reads made before it)
+        resolved = []
+
+        def resolve(*args, **kwargs):
+            resolved.append((args, kwargs))
+            steps.append(("resolved a PR", len(self.detail)))
+            return "MERGEABLE"
+
+        worker = SimpleNamespace(cfg=self.cfg, gh=self.source, rc=None)
+        opts = SimpleNamespace(only=["rebase", "fix", "review"], prs=(1,))
+        with (
+            patch.dict(os.environ, TAUCETI_WORKER_FORGES="forgejo"),
+            patch("tauceti_worker.multi_source.native_source", return_value=self.source),
+            patch("tauceti_worker.multi_source.source_config", return_value=self.cfg),
+            patch.object(ForgejoWorkerSource, "resolve_mergeability", resolve),
+        ):
+            [(forge, _, result)] = collect(worker, opts, progress=lambda step: steps.append((step, len(self.detail))))
+        self.assertEqual((forge, result.github_failed), ("forgejo", False))
+        self.assertEqual(resolved, [((self.source, self.cfg.state, 1, self.heads[1]), {"shared": True})])
+        self.assertTrue(self.detail)
+        self.assertEqual(
+            steps,
+            [
+                ("surveying Forgejo PRs", 0),
+                ("checking mergeability", 0),
+                ("resolved a PR", 0),
+                ("checking review state", 0),
+                ("checking review state", 1),  # from `classify_survey`, after the per-PR read
+            ],
+        )
+
     def test_every_survey_sees_all_review_and_fix_work(self):
         # No PR has a scoreboard: every one needs review, and every worker is offered all of them.
         result = self.survey(seed=1)

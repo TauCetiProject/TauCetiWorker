@@ -58,7 +58,9 @@ use the direct facade and its existing transport budgets.
 
 A missing scoreboard in a complete issue
 history means absence; missing issue coverage uses the existing comment reader.
-Partial review coverage similarly uses the existing contest reader. Claim expiry
+Partial review coverage similarly uses the existing contest reader. Global discovery
+still offers a contest reply it finds on an `awaiting-author` PR when the complete
+issue history shows a scoreboard at the current head that has not answered it. Claim expiry
 is checked against the worker clock and the exact head, never against projection
 time. Existing targeted checks and post-write cache invalidation discard the
 survey seed for that PR.

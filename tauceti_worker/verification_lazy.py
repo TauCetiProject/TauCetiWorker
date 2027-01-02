@@ -229,7 +229,7 @@ def module_files(root: Path) -> dict[str, Path]:
     return found
 
 
-def import_graph(root: Path) -> dict[str, list[str]]:
+def import_graph(root: Path, *, deleted=()) -> dict[str, list[str]]:
     """Module to the library modules it imports, from the full source tree's headers."""
     files = module_files(root)
     tracked = {
@@ -237,7 +237,18 @@ def import_graph(root: Path) -> dict[str, list[str]]:
         for entry in git(root, "ls-files", "-z", "--", LEAN_DIR, LEAN_DIR + ".lean").split(b"\0")
         if entry.endswith(b".lean")
     }
-    absent = sorted(name for name in tracked if name[:-5].replace("/", ".") not in files)
+    # Exempt a missing tracked source only when it is both a genuine working-tree deletion
+    # (excluding --skip-worktree) and represented in the deletion seeds (excluding --assume-unchanged).
+    exempt: set[str] = set()
+    if deleted:
+        seeded = set(deleted)
+        exempt = {
+            name
+            for entry in git(root, "ls-files", "--deleted", "-z", "--", LEAN_DIR, LEAN_DIR + ".lean").split(b"\0")
+            if entry.endswith(b".lean")
+            and (name := entry.decode(errors="surrogateescape"))[:-5].replace("/", ".") in seeded
+        }
+    absent = sorted(name for name in tracked - exempt if name[:-5].replace("/", ".") not in files)
     if absent:
         raise Unplannable(f"tracked sources missing from the checkout (sparse or partial): {absent[0]}")
     prefix = LEAN_ROOT + "."
@@ -256,12 +267,14 @@ class Plan:
     targets: list[str] = field(default_factory=list)
     fetch: bool = True  # whether the build needs the cache map fetched first
     extra: int = 0  # targets that are neither changed nor importers: modules named for lint only
+    deleted: list[str] = field(default_factory=list)
 
     def summary(self) -> dict:
         return dict(
             mode=self.mode,
             reason=self.reason,
             changed=len(self.changed),
+            deleted=len(self.deleted),
             importers=max(len(self.targets) - len(self.changed) - self.extra, 0),
             lint_modules=self.extra,
             targets=len(self.targets),
@@ -269,7 +282,7 @@ class Plan:
 
 
 def plan(root: Path, scope: dict, *, extra=(), environ=None) -> Plan:
-    """The modules to build: the changed ones and everything that transitively imports them.
+    """The modules to build: the changed ones and everything that transitively imports them or a deleted module.
 
     `extra` names unchanged modules the lint phase will import (`--lint-modules`); they are built too,
     which fetches them, but their importers are not.
@@ -277,22 +290,29 @@ def plan(root: Path, scope: dict, *, extra=(), environ=None) -> Plan:
     environ = os.environ if environ is None else environ
     if environ.get(SHARED_INSTALLED) == "1":
         return Plan("full", "this round's TauCeti outputs are installed from the host's shared store", fetch=False)
-    if scope["mode"] != "scoped":
+    if scope["mode"] == "scoped":
+        deleted: list[str] = []
+    elif scope["mode"] == "full" and scope.get("broad_reasons") == [] and scope.get("deleted_modules"):
+        deleted = sorted(scope["deleted_modules"])
+    else:
         return Plan("full", f"{scope['mode']} scope: {scope['reason']}")
     changed = sorted(scope["modules"])
     try:
-        graph = import_graph(root)
+        graph = import_graph(root, deleted=deleted)
         missing = [module for module in changed if module not in graph]
         if missing:
             raise Unplannable(f"changed module not in the source tree: {missing[0]}")
+        present = [module for module in deleted if module in graph]
+        if present:
+            raise Unplannable(f"deleted module still in the source tree: {present[0]}")
     except (Unplannable, OSError) as error:
-        return Plan("full", f"import graph unavailable: {error}", changed)
+        return Plan("full", f"import graph unavailable: {error}", changed, deleted=deleted)
     importers: dict[str, list[str]] = {}
     for module, imports in graph.items():
         for name in imports:
             importers.setdefault(name, []).append(module)
     seen = set(changed)
-    queue = list(changed)
+    queue = list(changed) + list(deleted)
     while queue:
         for module in importers.get(queue.pop(), ()):
             if module not in seen:
@@ -302,5 +322,8 @@ def plan(root: Path, scope: dict, *, extra=(), environ=None) -> Plan:
     targets = sorted(seen | set(added))
     size = sum(len(module) + 2 for module in targets)
     if size > ARGV_LIMIT:
-        return Plan("full", f"{len(targets)} modules to build exceed the argument limit", changed, targets)
-    return Plan("lazy", f"against {scope['merge_base']}", changed, targets, fetch=bool(targets), extra=len(added))
+        return Plan(
+            "full", f"{len(targets)} modules to build exceed the argument limit", changed, targets, deleted=deleted
+        )
+    reason = f"against {scope['merge_base']}" + (f" ({len(deleted)} deleted)" if deleted else "")
+    return Plan("lazy", reason, changed, targets, fetch=bool(targets), extra=len(added), deleted=deleted)

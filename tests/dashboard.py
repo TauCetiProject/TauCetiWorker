@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -582,6 +583,63 @@ async def test_persistent_workers_view():
         tc.worker_manager.ensure_manager = old_ensure
 
 
+async def test_worker_cursor_survives_refresh():
+    """A refresh that lands after the user moves the Workers cursor keeps that worker selected."""
+    config = tc.default_workers_config()
+    tc.save_worker_specs(config, [tc.WorkerSpec(id="worker1"), tc.WorkerSpec(id="worker2")])
+    tui = sys.modules["tauceti_worker.tui"]
+    original_snapshots = tui.worker_snapshots
+    old_ensure = tc.worker_manager.ensure_manager
+    tc.worker_manager.ensure_manager = lambda _config: False
+    started = threading.Event()
+    release = threading.Event()
+    hold = threading.Event()
+
+    def snapshots(specs):
+        if hold.is_set():
+            hold.clear()
+            started.set()
+            release.wait(timeout=30)
+        return original_snapshots(specs)
+
+    async def settled(app, pilot):
+        deadline = time.monotonic() + 5
+        while app._workers_thread is not None and app._workers_thread.is_alive() and time.monotonic() < deadline:
+            await pilot.pause(0.02)
+        return not app._workers_thread.is_alive()
+
+    tui.worker_snapshots = snapshots
+    try:
+        app = tc._dashboard_app(CFG, loader=loader)
+        async with app.run_test() as pilot:
+            await await_survey(app, pilot)
+            await pilot.press("w")
+            check("worker cursor test: initial load finished", await settled(app, pilot))
+            check("worker cursor test: first worker selected", app.worker_selected_id == "worker1")
+            hold.set()
+            app.action_refresh()
+            deadline = time.monotonic() + 5
+            while not started.is_set() and time.monotonic() < deadline:
+                await pilot.pause(0.02)
+            check("worker cursor test: refresh is held", started.is_set())
+            await pilot.press("down")
+            release.set()
+            check("worker cursor test: refresh finished", await settled(app, pilot))
+            rows = app.worker_rows
+            selected = rows[app.worker_sel]["id"] if rows else None
+            check("refresh keeps the worker selected during the load", selected == "worker2")
+            await pilot.press("space")
+            specs = tc.load_worker_specs(config)
+            check(
+                "space after a refresh stops only the selected worker",
+                [spec.enabled for spec in specs] == [True, False],
+            )
+    finally:
+        release.set()
+        tui.worker_snapshots = original_snapshots
+        tc.worker_manager.ensure_manager = old_ensure
+
+
 def test_dashboard_migrates_host_pref():
     """The sandbox pref key was renamed host -> bubble when the default flipped to host. An old prefs
     file (only the `host` key) must migrate as bubble = not host, so a user who was reviewing untrusted
@@ -611,6 +669,140 @@ def test_dashboard_migrates_host_pref():
             os.environ["TAUCETI_ROADMAP_SKIP"] = old_skip
 
 
+async def test_loading_progress_status():
+    """Live progress reporting updates the loading header during initial load and refreshes,
+    ignores stale sequence numbers, and clears once loaded."""
+    step1_seen = threading.Event()
+    step2_seen = threading.Event()
+    finish = threading.Event()
+
+    def staged_loader(progress):
+        progress("surveying open PRs")
+        step1_seen.wait(timeout=5)
+        progress("updating overlap mirror")
+        step2_seen.wait(timeout=5)
+        finish.wait(timeout=5)
+        return fake_survey(), {}, ["algebra", "topology"]
+
+    app = tc._dashboard_app(CFG, loader=staged_loader)
+    try:
+        async with app.run_test() as pilot:
+            for _ in range(40):
+                if app.loading_stage == "surveying open PRs":
+                    break
+                await pilot.pause(0.02)
+            check("initial load shows first progress stage", app.loading_stage == "surveying open PRs")
+            hdr = str(app.query_one("#hdr").content.renderable)
+            check("header renders loading… with stage", "loading… surveying open PRs" in hdr)
+
+            # Stale sequence must not overwrite the current stage.
+            app._set_loading_stage(app._load_seq - 1, "stale stage")
+            check("stale progress stage ignored", app.loading_stage == "surveying open PRs")
+
+            step1_seen.set()
+            for _ in range(40):
+                if app.loading_stage == "updating overlap mirror":
+                    break
+                await pilot.pause(0.02)
+            check("initial load advances to second progress stage", app.loading_stage == "updating overlap mirror")
+            hdr = str(app.query_one("#hdr").content.renderable)
+            check("header renders updated stage", "loading… updating overlap mirror" in hdr)
+
+            step2_seen.set()
+            finish.set()
+            await await_survey(app, pilot)
+            check("loading cleared once survey lands", app.loading is False and app.loading_stage == "")
+
+            # Subsequent refresh shows refreshing… while keeping the loaded header.
+            step1_seen.clear()
+            step2_seen.clear()
+            finish.clear()
+            app._refresh()
+            for _ in range(40):
+                if app.loading_stage == "surveying open PRs":
+                    break
+                await pilot.pause(0.02)
+            hdr = str(app.query_one("#hdr").content.renderable)
+            check("subsequent refresh shows refreshing… stage", "refreshing… surveying open PRs" in hdr)
+            step1_seen.set()
+            step2_seen.set()
+            finish.set()
+            for _ in range(40):
+                if not app.loading:
+                    break
+                await pilot.pause(0.02)
+            check("subsequent refresh clears loading stage", app.loading is False and app.loading_stage == "")
+    finally:
+        step1_seen.set()
+        step2_seen.set()
+        finish.set()
+
+
+async def test_quit_responsive_during_slow_load():
+    """Pressing `q` while a slow survey thread is blocked must return immediately (daemon thread),
+    not wait for the abandoned survey to finish."""
+    started = threading.Event()
+    unblock = threading.Event()
+
+    def blocking_loader(progress):
+        progress("updating overlap mirror")
+        started.set()
+        unblock.wait(timeout=30)
+        return fake_survey(), {}, []
+
+    app = tc._dashboard_app(CFG, loader=blocking_loader)
+    t0 = time.monotonic()
+    try:
+        async with app.run_test() as pilot:
+            for _ in range(40):
+                if started.is_set():
+                    break
+                await pilot.pause(0.02)
+            check("slow survey thread started as daemon", bool(app._survey_thread and app._survey_thread.daemon))
+            await pilot.press("q")
+        elapsed = time.monotonic() - t0
+        check("q exits immediately without waiting for slow survey", elapsed < 2.0)
+        check("app marked closing on quit", app._dashboard_closing is True)
+    finally:
+        unblock.set()
+
+
+def test_survey_progress_callback():
+    """survey() reports major phases when a progress callback is provided."""
+    survey_mod = sys.modules["tauceti_worker.survey"]
+
+    stages = []
+
+    class FakeGH:
+        repo = "TauCetiProject/TauCeti"
+
+        def open_prs(self):
+            return []
+
+    class FakeRS:
+        def observe(self, _prs):
+            pass
+
+    cfg = SimpleNamespace(wid="tester", state=Path(_CFGDIR) / "state")
+    orig_me = survey_mod.me
+    survey_mod.me = lambda: "tester"
+    try:
+        sv = tc.survey(
+            cfg,
+            FakeGH(),
+            FakeRS(),
+            tc.Counters(cfg),
+            deep=True,
+            stages={"review"},
+            progress=stages.append,
+        )
+    finally:
+        survey_mod.me = orig_me
+    check("survey completed with progress callback", not sv.github_failed)
+    check("survey reported open PR fetch", "surveying open PRs" in stages)
+    check("survey reported review state check", "checking review state" in stages)
+
+
 async def run_all():
     await test_dashboard()
     await test_cursor_before_load()
@@ -626,6 +818,10 @@ async def run_all():
     await test_skip_dashboard()
     await test_umbrella_skip_dial()
     await test_persistent_workers_view()
+    await test_worker_cursor_survives_refresh()
+    await test_loading_progress_status()
+    await test_quit_responsive_during_slow_load()
+    test_survey_progress_callback()
 
 
 asyncio.run(run_all())

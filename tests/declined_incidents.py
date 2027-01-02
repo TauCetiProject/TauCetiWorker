@@ -285,7 +285,14 @@ def test_survey(root):
 
 
 def test_round(root, tmp):
-    cfg = SimpleNamespace(checkout=tmp / "checkout", wid="test", logdir=tmp / "logs", state=tmp / "state")
+    cfg = SimpleNamespace(
+        checkout=tmp / "checkout",
+        wid="test",
+        logdir=tmp / "logs",
+        state=tmp / "state",
+        home=tmp / "home",
+        quota_cache=tmp / "quota",
+    )
     counts, launched = {}, []
     counters = SimpleNamespace(read=lambda key: counts.get(key, 0), write=counts.__setitem__)
     worker = SimpleNamespace(cfg=cfg, counters=counters, gh=None, rs=None)
@@ -575,7 +582,7 @@ def test_multi_source_budgets(root):
                 7, "head-7", "conflicting", attempts=3, budget=3, budget_unread=unread, source_repository=FORGEJO
             )
         ]
-        worker = SimpleNamespace(gh=SimpleNamespace(repository=FORGEJO, repo=tc.TAUCETI))
+        worker = SimpleNamespace(gh=SimpleNamespace(repository=FORGEJO, repo=tc.TAUCETI), counters=None)
         options = {"dry_run": False, **options}
         opts = tc.RoundOpts(only=["rebase"], agent="claude", work_model="claude", sandbox_host=True, **options)
         with (
