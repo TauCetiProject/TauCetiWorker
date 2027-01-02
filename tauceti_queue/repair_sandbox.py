@@ -193,7 +193,7 @@ def lean_job_budget(env: dict | None = None) -> int | None:
 def jobs_env(env: dict | None = None, *, build: bool = False) -> dict[str, str]:
     """``LEAN_NUM_THREADS`` set to the cap (:func:`lean_jobs`), or nothing when uncapped. While this
     process runs a task in the host-wide budget (``repair_lean_budget``), the command's grant instead:
-    narrower for other tasks while the critical prepare builds wider, and for the critical prepare's
+    narrower for other tasks while a critical task builds wider, and for a critical task's
     ``build`` (a ``lake build``, :func:`lake_build`) wider, with the compiler wrapper's slot variables."""
     jobs = lean_jobs(env)
     if not jobs:
