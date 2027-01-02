@@ -14,6 +14,8 @@ round rather than letting the loop march on. Exit 0 = every case agrees; 1 = a m
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -187,7 +189,11 @@ with tempfile.TemporaryDirectory() as state:
     check("cap survives a moving head", charged_again, True)
     check("cap leaves the attempt charged", w.counters.read(KEYS[0]), 3)
 
-for refusal in ("provider credit balance exhausted", "provider subscription limit reached"):
+for refusal in (
+    "provider credit balance exhausted",
+    "provider subscription limit reached",
+    "Codex refused authoring access before doing work",
+):
     with tempfile.TemporaryDirectory() as state:
         w = fresh(state)
         for _ in range(wu.MAX_INFRA_REFUNDS + 3):
@@ -208,6 +214,98 @@ for refusal in ("provider credit balance exhausted", "provider subscription limi
         except NoProgress:
             pass
         check("a later genuine 529 still gets its refund", w.counters.read(KEYS[0]), 0)
+
+# Exercise the CLI's actual 401 text through the renderer, process wrapper and on-disk counters.
+with tempfile.TemporaryDirectory() as state:
+    w = fresh(state)
+    failure = {
+        "type": "turn.failed",
+        "error": {"message": "unexpected status 401 Unauthorized: expired access token"},
+    }
+    work_event = {"type": "item.completed", "item": {"id": "m", "type": "agent_message", "text": "working"}}
+    for completed_work in (False, False, False, True):
+        events = [work_event, failure] if completed_work else [failure]
+        jsonl = "\n".join(map(json.dumps, events))
+        w.counters.incr(KEYS[0])
+        rc = agents.run_agent_proc(
+            [sys.executable, "-c", f"print({jsonl!r}); raise SystemExit(1)"],
+            env=dict(os.environ),
+            logdir=Path(state) / "logs",
+            label="agent-codex",
+            provider="codex",
+        )
+        check("Codex 401 exits unsuccessfully", rc, 1)
+        check("Codex JSONL preserves the evidence of work", agents.take_last_agent_run()["saw_work"], completed_work)
+        try:
+            wu._refund_infra_failure(w, CAND, "fix", KEYS)
+        except NoProgress as error:
+            paused = agents.CODEX_AUTHORING_ACCESS_REFUSED in str(error)
+        else:
+            paused = False
+        check("Codex 401 pauses only a zero-work turn", paused, not completed_work)
+        check("Codex 401 persisted fix attempts", fresh(state).counters.read(KEYS[0]), int(completed_work))
+
+# Codex 0.169.1 reports these when it cannot renew a ChatGPT login.
+for message in (
+    "Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again.",
+    "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.",
+    "Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.",
+    "Your access token could not be refreshed. Please log out and sign in again.",
+    "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.",
+):
+    with tempfile.TemporaryDirectory() as state:
+        w = fresh(state)
+        home = Path(state) / "home"
+        (home / ".codex").mkdir(parents=True)
+        auth = home / ".codex" / "auth.json"
+        auth.write_text(json.dumps({"tokens": {"account_id": "acct-test", "access_token": "initial"}}))
+        cfg = SimpleNamespace(home=home, quota_cache=Path(state) / "cache")
+        profile = agents.resolve_authoring_profile("codex", cli_model="gpt-6.2-sol")
+        events = [
+            {"type": "error", "message": message},
+            {"type": "turn.failed", "error": {"message": message}},
+        ]
+        jsonl = "\n".join(map(json.dumps, events))
+        env = dict(os.environ, CODEX_HOME=str(home / ".codex"))
+        w.counters.incr(KEYS[0])
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, {"CODEX_HOME": str(home / ".codex")}):
+            rc = agents.run_agent_proc(
+                [sys.executable, "-c", f"print({jsonl!r}); raise SystemExit(1)"],
+                env=env,
+                logdir=Path(state) / "logs",
+                label="agent-codex",
+                provider="codex",
+                quota_cfg=cfg,
+            )
+        check("Codex refresh failure exits unsuccessfully", rc, 1)
+        with patch.dict(os.environ, {"CODEX_HOME": str(home / ".codex")}):
+            agents.note_codex_round_rejection(cfg, profile, profile, agents.take_last_agent_run())
+        try:
+            wu._refund_infra_failure(w, CAND, "fix", KEYS)
+        except NoProgress as error:
+            paused = agents.CODEX_AUTHORING_ACCESS_REFUSED in str(error)
+        else:
+            paused = False
+        check("Codex refresh failure pauses the round", paused, True)
+        check("Codex refresh failure refunds the saved counter", fresh(state).counters.read(KEYS[0]), 0)
+        with patch.dict(os.environ, {"CODEX_HOME": str(home / ".codex")}):
+            try:
+                agents.validate_codex_authoring_access(cfg, profile)
+            except NoProgress:
+                paused = True
+            else:
+                paused = False
+            check("the same credential remains paused", paused, True)
+            auth.write_text(json.dumps({"tokens": {"account_id": "acct-test", "access_token": "renewed"}}))
+            try:
+                agents.validate_codex_authoring_access(cfg, profile)
+            except NoProgress:
+                paused = True
+            else:
+                paused = False
+            check("a new credential for the same account ends the pause", paused, False)
 
 # --- rounds with no PR ----------------------------------------------------------------------------
 # A roadmap round has no attempt counter, but an agent that never ran still did nothing rather than

@@ -451,6 +451,65 @@ class InvestigationTests(unittest.TestCase):
                 overlaps.do_scan(worker, None, None, SimpleNamespace(only=["overlap-scan"]), False)
             state.advance.assert_not_called()
 
+    def test_paused_codex_can_publish_a_retained_scan(self):
+        from contextlib import nullcontext
+
+        from tauceti_worker import agents
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prior = root / "overlap-runs" / "prior"
+            prior.mkdir(parents=True)
+            pin = "p" * 40
+            packet = {**self.batch, "pin": pin}
+            (prior / "batch.json").write_text(json.dumps(packet))
+            result = prior / "result.json"
+            result.write_text(json.dumps(self.result))
+            profile = agents.resolve_authoring_profile("codex", cli_model="gpt-6.2-sol")
+            cfg = SimpleNamespace(state=root, quota_cache=root / "cache", wid="test")
+            cfg.quota_cache.mkdir()
+            (cfg.quota_cache / "codex-authoring-refusal.json").write_text(
+                json.dumps({"fp": "fixture-login", "model": profile.model, "until": time.time() + 300})
+            )
+            state = SimpleNamespace(cursor=lambda: ("checkpoint", packet["from"]), advance=Mock(return_value=True))
+            lease = SimpleNamespace(require=Mock(), state=state)
+            worker = SimpleNamespace(cfg=cfg, gh=Mock(), counters=Mock())
+            sv, candidate = Survey(worker_id="test"), Candidate(0, "cursor")
+            opts = work_units.RoundOpts(["overlap-scan"], "codex", "codex", True, False, authoring_profile=profile)
+            with (
+                patch.object(overlaps, "require_shared"),
+                patch.object(overlaps, "require_publication_rights"),
+                patch.object(overlaps, "me", return_value="alice"),
+                patch.object(overlaps, "state_for", return_value=state),
+                patch.object(overlaps, "Lease", return_value=nullcontext(lease)),
+                patch.object(overlaps, "sources", return_value=(root, "t" * 40, pin)),
+                patch.object(overlaps, "mathlib_history", return_value=root),
+                patch.object(overlaps, "select_batch", return_value=[row["sha"] for row in packet["commits"]]),
+                patch.object(overlaps, "publish", return_value=[123]) as publish,
+                patch.object(overlaps, "make_packet") as prepare,
+                patch.object(agents, "run_agent_proc") as model,
+                patch.object(agents, "Quota") as quota,
+                patch.object(agents, "_codex_model_probe") as probe,
+                patch.object(work_units, "_still_actionable", return_value=True),
+                patch.object(work_units, "_check_stage_read_quota"),
+                patch.object(work_units.shutil, "which", return_value="/usr/bin/codex"),
+                patch("tauceti_worker.activity.select"),
+                patch("tauceti_worker.claude_api.api_mode", return_value=False),
+            ):
+                quota.return_value.codex_account_fingerprint.return_value = "fixture-login"
+                self.assertEqual(work_units.dispatch("overlap-scan", worker, sv, candidate, opts), 0)
+                publish.assert_called_once_with(worker.gh, [self.finding], lease)
+                state.advance.assert_called_once_with("checkpoint", packet["through"])
+                self.assertTrue(json.loads((prior / "metrics.json").read_text())["publication_retried"])
+                result.unlink()
+                with self.assertRaisesRegex(NoProgress, "authoring paused"):
+                    work_units.dispatch("overlap-scan", worker, sv, candidate, opts)
+                self.assertEqual(publish.call_count, 1)
+                probe.assert_not_called()
+                prepare.assert_not_called()
+                model.assert_not_called()
+                worker.counters.write.assert_not_called()
+
     def test_paginated_inventory_and_peer_pr(self):
         rows = [{"number": i, "body": "", "state": "open"} for i in range(250)]
         gh = SimpleNamespace(

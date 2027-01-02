@@ -482,6 +482,82 @@ check(
     (LUNA, 0, True),
 )
 check("no account fingerprint: reported, not cached", round_outcome(METADATA_MISS, account=False)[2], True)
+
+
+def authoring_paused(cfg, profile):
+    try:
+        tc.agents.validate_codex_authoring_access(cfg, profile)
+    except tc.config.NoProgress:
+        return True
+    return False
+
+
+with tempfile.TemporaryDirectory() as td:
+    cfg = make_cfg(Path(td))
+    profile = tc.agents.replace(make_profile(), fallback_models=())
+    refusal = {
+        "provider": "codex",
+        "account": tc.quota.Quota(cfg).codex_account_fingerprint(),
+        "rc": 1,
+        "saw_work": False,
+        "terminal_failure": PLAIN_UNSUPPORTED,
+    }
+    tc.agents.note_codex_round_rejection(cfg, profile, profile, dict(refusal, saw_work=True))
+    check("a rejection after work does not pause a pinned model", authoring_paused(cfg, profile), False)
+    tc.agents.note_codex_round_rejection(cfg, profile, profile, refusal)
+    check("a zero-work rejection pauses this pin", authoring_paused(cfg, profile), True)
+    check("another model is not paused", authoring_paused(cfg, tc.agents.replace(profile, model=LUNA)), False)
+    codex_login(cfg, "acct-replacement")
+    check("a replacement login is not paused", authoring_paused(cfg, profile), False)
+
+
+def same_account_access_recheck():
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = make_cfg(Path(td))
+        profile = make_profile()
+        ttl = tc.agents.CODEX_MODEL_ACCESS_TTL
+        now = 100_000
+        with (
+            patch.object(tc.agents.time, "time", side_effect=lambda: now),
+            patch.object(tc.agents, "run_process", return_value=OK) as probe,
+        ):
+            selected = tc.resolve_codex_model_access(cfg, profile)
+            now += ttl - 10
+            login = tc.quota.Quota(cfg).codex_account_fingerprint()
+            refusal = {
+                "provider": "codex",
+                "account": login,
+                "rc": 1,
+                "saw_work": False,
+                "terminal_failure": json.dumps({"status": 401, "error": {"message": "expired access token"}}),
+            }
+            tc.agents.note_codex_round_rejection(cfg, profile, selected, refusal)
+            cached = tc.resolve_codex_model_access(cfg, profile)
+            check("cached Codex access leaves the later refusal in force", authoring_paused(cfg, cached), True)
+            check("the valid cache did not probe again", probe.call_count, 1)
+            auth = cfg.home / ".codex" / "auth.json"
+            auth.write_text(json.dumps({"tokens": {"account_id": "acct-test", "access_token": "renewed"}}))
+            check(
+                "renewed credentials have the same account fingerprint",
+                tc.quota.Quota(cfg).codex_account_fingerprint(),
+                login,
+            )
+            check("renewed credentials end the login pause", authoring_paused(cfg, cached), False)
+            # A later login refusal under the renewed credential lasts until a fresh probe succeeds.
+            tc.agents.note_codex_round_rejection(cfg, profile, selected, refusal)
+            check("the later refusal pauses the renewed credential", authoring_paused(cfg, cached), True)
+            now += 11
+            refreshed = tc.resolve_codex_model_access(cfg, profile)
+            models = [call.args[0][call.args[0].index("--model") + 1] for call in probe.call_args_list]
+            check("the expired cache triggers a fresh probe of the same model", models, [SOL, SOL])
+            check("the successful fresh probe ends the older pause", authoring_paused(cfg, refreshed), False)
+
+
+same_account_access_recheck()
+
+
 check(
     "a refusal is not charged to a login switched to during the round",
     round_outcome(METADATA_MISS, switch_to="acct-other")[:3],

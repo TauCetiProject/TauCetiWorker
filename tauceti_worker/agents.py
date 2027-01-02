@@ -32,7 +32,7 @@ if TYPE_CHECKING:  # annotations only; importing at runtime would invert the lay
 
 from . import build_caches, claim_outage
 from .agy_oauth_proxy import AGY_OAUTH_NO_PROXY, AgyOAuthMailboxProxy, AgyOAuthProxy, start_agy_oauth_proxy
-from .config import Config, Die, GitHubUnavailable, NoProgress, full_quality, log, warn_red
+from .config import CodexAuthoringPaused, Config, Die, GitHubUnavailable, NoProgress, full_quality, log, warn_red
 from .constants import (
     AGY_AUTHORING_FALLBACK_MODELS,
     AGY_CMD,
@@ -260,10 +260,32 @@ def _codex_error_details(transcript: str) -> tuple[int | None, str | None, str |
     return None, None, None
 
 
+# Codex 0.169.1, login/src/auth/manager.rs: the terminal errors when a login cannot be renewed.
+_CODEX_REFRESH_FAILURES = frozenset(
+    {
+        "Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again.",
+        "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.",
+        "Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.",
+        "Your access token could not be refreshed. Please log out and sign in again.",
+        "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.",
+    }
+)
+
+
+def _codex_credential(cfg: Config) -> str | None:
+    from .quota import Quota as CredentialQuota
+
+    return CredentialQuota(cfg).codex_credential_fingerprint()
+
+
 def _codex_payload_details(payload) -> tuple[int | None, str | None, str | None] | None:
     """Decode one Codex error payload into its HTTP status, message and error code."""
     if not isinstance(payload, str):
         return None
+    if payload.startswith("unexpected status 401 Unauthorized:"):
+        return 401, "Unauthorized", None
+    if payload.strip() in _CODEX_REFRESH_FAILURES:
+        return 401, "Unauthorized", None
     if _CODEX_PLAIN_MODEL_ERROR.fullmatch(payload.strip()):
         return None, payload.strip(), "model_not_found"
     try:
@@ -429,6 +451,7 @@ def resolve_codex_model_access(
         # If the login changed during the probes, we cannot tell which login each answer is from, so the
         # answers are dropped and the current login is probed.
         for _ in range(3):
+            probe_started_at = time.time()
             selected_model = next(
                 (model for model in chain[:-1] if codex_model_accessible(cfg, model, account=account)), chain[-1]
             )
@@ -441,6 +464,8 @@ def resolve_codex_model_access(
 
         if fp is not None:
             _record_codex_model_access(cfg, fp, profile, selected_model)
+            if selected_model != chain[-1]:  # the final fallback is selected without a probe
+                _retire_codex_authoring_refusal(cfg, fp, selected_model, probe_started_at)
 
     if selected_model == profile.model:
         return replace(profile, fallback_models=())
@@ -475,6 +500,54 @@ def _refused_login(run: dict, current: str | None, cache_path: Path, *, fallback
     return fp
 
 
+CODEX_AUTHORING_ACCESS_REFUSED = "Codex refused authoring access before doing work"
+
+
+def _codex_authoring_refusal(run: dict | None) -> tuple[int | None, str | None, str | None] | None:
+    if not run or run.get("provider") != "codex" or not run.get("rc") or run.get("saw_work"):
+        return None
+    details = _codex_payload_details(run.get("terminal_failure"))
+    if details and (details[0] == 401 or _codex_model_rejected(*details)):
+        return details
+    return None
+
+
+def _retire_codex_authoring_refusal(cfg: Config, fp: str, model: str, probe_started_at: float) -> None:
+    """A positive probe for this login and model supersedes a refusal recorded before it started."""
+    path = cfg.quota_cache / "codex-authoring-refusal.json"
+    refusal = _read_json_file(path)
+    if not isinstance(refusal, dict) or refusal.get("fp") != fp or refusal.get("model") != model:
+        return
+    until = refusal.get("until")
+    if type(until) not in (int, float) or not until < probe_started_at + CODEX_MODEL_ACCESS_TTL:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as error:
+        warn_red(f"codex: could not clear the authoring pause after a successful probe: {error}")
+
+
+def validate_codex_authoring_access(cfg: Config, profile: AuthoringProfile) -> None:
+    """Pause only the Codex model and login that rejected a previous authoring round."""
+    refusal = _read_json_file(cfg.quota_cache / "codex-authoring-refusal.json")
+    if not isinstance(refusal, dict) or refusal.get("model") != profile.model:
+        return
+    until = refusal.get("until")
+    if not isinstance(until, (int, float)) or not time.time() < until:
+        return
+    login = Quota(cfg).codex_account_fingerprint()
+    if login is not None and refusal.get("fp") == login:
+        credential = refusal.get("credential")
+        if credential is not None:
+            current = _codex_credential(cfg)
+            if current is not None and current != credential:
+                # The operator signed in again, or the credential was renewed, after a login refusal.
+                return
+        raise CodexAuthoringPaused(
+            f"codex: {profile.model} rejected this login; authoring paused until the access recheck"
+        )
+
+
 def note_codex_round_rejection(
     cfg: Config, profile: AuthoringProfile, selected: AuthoringProfile, run: dict | None
 ) -> None:
@@ -484,10 +557,8 @@ def note_codex_round_rejection(
     model the host CLI accepts. ``profile`` is the unresolved default, ``selected`` what the round ran,
     and ``run`` the round's ``take_last_agent_run()`` record.
     """
-    if not run or run.get("provider") != "codex" or not run.get("rc") or run.get("saw_work"):
-        return
-    details = _codex_payload_details(run.get("terminal_failure"))
-    if not details or not _codex_model_rejected(*details):
+    details = _codex_authoring_refusal(run)
+    if details is None:
         return
     detail = details[1] or details[2] or f"HTTP {details[0]}"
     chain = (profile.model, *profile.fallback_models)
@@ -495,8 +566,25 @@ def note_codex_round_rejection(
         idx = chain.index(selected.model)
     except ValueError:
         idx = len(chain) - 1
-    if idx >= len(chain) - 1:
-        warn_red(f"codex: the authoring round rejected the fallback model {selected.model} ({detail})")
+    if details[0] == 401 or idx >= len(chain) - 1:
+        fp = _refused_login(
+            run, Quota(cfg).codex_account_fingerprint(), cfg.quota_cache / "codex-model-access.json", fallback=False
+        )
+        if fp is not None:
+            try:
+                cfg.quota_cache.mkdir(parents=True, exist_ok=True)
+                saved = {"fp": fp, "model": selected.model, "until": time.time() + CODEX_MODEL_ACCESS_TTL}
+                if details[0] == 401:
+                    credential = run.get("credential") if run and "credential" in run else _codex_credential(cfg)
+                    if credential is not None:
+                        saved["credential"] = credential
+                _write_json_atomic(cfg.quota_cache / "codex-authoring-refusal.json", saved)
+            except OSError as error:
+                warn_red(f"codex: could not save the authoring pause: {error}")
+            else:
+                warn_red(f"codex: {selected.model} rejected this login ({detail}); pausing authoring for this model")
+                return
+        warn_red(f"codex: the authoring round rejected {selected.model} ({detail})")
         return
     next_model = chain[idx + 1]
     fp = _refused_login(
@@ -2194,6 +2282,7 @@ def run_agent_proc(
         ),
     )
     authoring_account = None
+    authoring_credential = None
     tail: deque[str] = deque(maxlen=20)
 
     def write_rendered(destination, rendered: str) -> None:
@@ -2207,7 +2296,7 @@ def run_agent_proc(
         tail.extend(rendered.splitlines())
 
     def run_rendered(destination) -> int:
-        nonlocal authoring_account
+        nonlocal authoring_account, authoring_credential
         if cancel_event is not None and cancel_event.is_set():
             raise NoProgress("shared lease lost before agent launch")
         from .fleet_capacity import check_launch_admission
@@ -2224,6 +2313,8 @@ def run_agent_proc(
                 authoring_account = (
                     quota.claude_account_fingerprint() if provider == "claude" else quota.codex_account_fingerprint()
                 )
+                if provider == "codex":
+                    authoring_credential = _codex_credential(quota_cfg)
         stack = contextlib.ExitStack()
         try:
             proc = stack.enter_context(
@@ -2335,6 +2426,7 @@ def run_agent_proc(
         _LAST_AGENT_RUN = {
             "provider": provider,
             "account": authoring_account,  # Claude and Codex: the fingerprint of the login at launch
+            **({"credential": authoring_credential} if authoring_credential is not None else {}),
             "rc": rc,
             "saw_work": renderer.saw_work,
             "session": renderer.session_id,
@@ -2358,6 +2450,8 @@ def run_agent_proc(
             return None
         classification_text = "\n".join(tail)
         if renderer.terminal_failure_final and renderer.terminal_failure_text:
+            if _codex_authoring_refusal(_LAST_AGENT_RUN) is not None:
+                return CODEX_AUTHORING_ACCESS_REFUSED
             classification_text = renderer.terminal_failure_text
         reason = classify_agent_failure(classification_text)
         if reason == "provider credit balance exhausted" and not all(

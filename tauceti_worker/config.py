@@ -637,6 +637,10 @@ class NoProgress(Exception):
     """Round did no productive work → exit EX_NOPROGRESS (75)."""
 
 
+class CodexAuthoringPaused(NoProgress):
+    """Codex authoring is paused after a login or model refusal; reviews can still run."""
+
+
 class ClaimCollision(NoProgress):
     """Available candidates were claimed by peers; reselect without failure backoff."""
 
