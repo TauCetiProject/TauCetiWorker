@@ -1451,13 +1451,15 @@ def whole_library_checks(task: Task) -> bool:
 
 def heavy_check_priority(task: Task) -> bool:
     """Whether the task's checks go ahead of other workers' for the host's heavy-check lock
-    (``repair_audit.heavy_lock``): it is on the queue's critical path. That is the preparation of the
+    (``repair_audit.heavy_lock``) and its builds may be widened (`lean_budget_lease`): it is on the
+    queue's critical path. That is the preparation of the
     next head's pre-rebased chain (`pre_rebased`), which staging runs as soon as the head lands, and the
     head's own repair or rebase conflict, which the queue waits for, but not the head's proactive
     parallel check (`parallel_check_task`) or proactive prediction repair, which run while staging
     checks the same tip and are superseded when staging passes it. Everything else waits in turn, as
     before. The claim fixes the answer: a proactive task the controller converts to the required
-    repair while it runs (staging failed the tip) keeps waiting without priority, as all tasks did."""
+    repair while it runs (staging failed the tip) keeps waiting without priority, and building at the
+    per-build cap, as all tasks did."""
     if pre_rebased(task) is not None:
         return True
     proactive = parallel_check_task(task) or bool(
@@ -2840,13 +2842,14 @@ def run_task(
 
 
 def lean_budget_lease(task: Task) -> repair_lean_budget.Lease:
-    """The task's place in the host-wide Lean job budget (``repair_lean_budget``): the next head's
-    pre-rebased preparation is the critical prepare, which may build wider while the others narrow."""
+    """The task's place in the host-wide Lean job budget (``repair_lean_budget``): a task on the queue's
+    critical path, by the heavy-check lock's rule, may build wider while the others narrow."""
     return repair_lean_budget.Lease(
         task,
         repair_sandbox.lean_jobs(),
         repair_lean_budget.directory(),
-        critical=pre_rebased(task) is not None,
+        critical=heavy_check_priority(task),
+        early=pre_rebased(task) is not None,
     )
 
 
@@ -5408,7 +5411,7 @@ def serve(
     require_task_execution(cfg=cfg)
     admin = admin or AdminCheck(cfg)
     # This worker's lease in the host-wide Lean job budget, idle until it claims: another worker's
-    # critical prepare boosts only once every worker holds one (``repair_lean_budget.grant``).
+    # critical task boosts only once every worker holds one (``repair_lean_budget.grant``).
     lean_budget_root = repair_lean_budget.directory()
     if lean_budget_root is not None and repair_sandbox.lean_jobs():
         repair_lean_budget.register(lean_budget_root)

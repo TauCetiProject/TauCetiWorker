@@ -116,7 +116,7 @@ def plan(cfg, task, env: dict | None = None) -> tuple[int, int | None]:
         count = min(helpers, share)
         return count, max(1, min(per_build, share // count))
 
-    # Within the host-wide budget (``repair_lean_budget``): while another worker's critical prepare
+    # Within the host-wide budget (``repair_lean_budget``): while another worker's critical task
     # builds wider this task's serial build is narrowed and its budget shrinks in proportion, and the
     # helpers' jobs are reserved with the serial grant in one allocation.
     return repair_lean_budget.plan_lookahead(per_build, budget, split)
@@ -206,19 +206,24 @@ class Lookahead:
         """Replay the dependencies' build in the task worktree once (``lake build Mathlib``). Lake moves a
         replayed artifact into its artifact cache, which writes in ``.lake/packages``; the helpers share
         the task's packages read-only, so they replay nothing there themselves. It runs at ``onto``
-        before any agent builds, and the task's cancellation stops it. Never fails."""
+        before any agent builds, at the per-build cap (a replay is no reason to hold a boost), and the
+        task's cancellation stops it. Never fails."""
         from tauceti_worker.processes import owned_process
 
         try:
             # At the target, whose dependencies the helpers build against; the serial replay checks the
             # worktree out at each conflict itself.
             git(self.worktree, "checkout", "--quiet", "--force", "--detach", self.task.onto)
-            argv = repair_sandbox.sandboxed_lake([*self.cfg.lake, "build", "Mathlib"], self.worktree, self.env_lake)
+            jobs = repair_sandbox.jobs_env(self.env_lake)  # not as a ``build``: never boosted
+            env = {**(self.env_lake or os.environ), **jobs}
+            argv = repair_sandbox.sandboxed_lake(
+                [*self.cfg.lake, "build", "Mathlib"], self.worktree, env, extra_env=jobs
+            )
             with (
                 repair_tools.build_lock(self.worktree, log=lambda *a, **k: None),
                 (self.logdir / "lookahead-packages.log").open("ab") as output,
                 owned_process(
-                    argv, cwd=self.worktree, env=self.env_lake, stdin=subprocess.DEVNULL, stdout=output, stderr=output
+                    argv, cwd=self.worktree, env=env, stdin=subprocess.DEVNULL, stdout=output, stderr=output
                 ) as proc,
             ):
                 while proc.poll() is None:

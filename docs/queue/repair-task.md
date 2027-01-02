@@ -572,9 +572,13 @@ continued has `continued: true`, and each continuation's prompt is kept under th
    bounds those checks.
 
    **Host-wide Lean job budget** (decision 330, option A; decision 231, option C;
-   `tauceti_queue/repair_lean_budget.py`). The next head's pre-rebased preparation is the queue's long
-   pole, and its whole-library build is about two thirds of it, so that one build may run wider while
-   the other workers' builds run narrower and the host's total stays as it was. The controller's
+   `tauceti_queue/repair_lean_budget.py`). A task on the queue's critical path holds up every batch
+   behind it, and much of it is its whole-library build, so one such task's build may run wider while
+   the other workers' builds run narrower and the host's total stays as it was. The critical tasks are
+   those with priority for the heavy-check lock (`repair_task.heavy_check_priority`): the preparation of
+   the next head's pre-rebased chain, and the head's own required repair or rebase conflict. The head's
+   proactive checks beside staging, own-base preparations and open batches' rebases are not. The claim
+   fixes this: a proactive check that becomes the required repair while it runs stays at the cap. The controller's
    runtime settings `critical_lean_jobs` (default 32) and `repair_lean_job_budget` (default 48, three
    builds at 16) reach the worker in the claim's `extra.lean_budget` and in every renewal; a
    controller that sends neither, `critical_lean_jobs` at most the per-build cap, or a budget of 0
@@ -583,22 +587,23 @@ continued has `continued: true`, and each continuation's prompt is kept under th
      lock; `TAUCETI_REPAIR_LEAN_BUDGET_DIR` overrides, `off` disables) from its start for as long as
      it lives, idle or not (a worker that cannot publish its task's reservation gives its lease up,
      so no boost runs beside it unseen): it holds the flock of `worker-<pid>.lock`, so the next reader clears a killed worker's
-     lease, and `worker-<pid>.json` says whether its task is the critical preparation
-     (`repair_task.pre_rebased`) and the task's reservation: the most Lean jobs granted to one of its
+     lease, and `worker-<pid>.json` says whether its task is critical
+     (`repair_task.lean_budget_lease`) and the task's reservation: the most Lean jobs granted to one of its
      builds plus its lookahead helpers' jobs. The reservation only grows during a task, even when a
      fallback narrows it (the compilers already running keep their memory until they finish), and
      drops to 0 when the task ends. Workers read the leases, decide and publish under one host-wide
      flock, `lean-jobs/allocation.lock`, so two workers never decide on the same stale picture.
-   - Each worker `lake build` at the per-build cap is granted its jobs as it starts. The critical
-     preparation gets `critical_lean_jobs` when both other workers hold leases (a worker on older
+   - Each worker `lake build` at the per-build cap is granted its jobs as it starts. A critical
+     task gets `critical_lean_jobs` when both other workers hold leases (a worker on older
      code, or one that could not register, never builds unseen beside a boost), none holds a boost,
      and memory allows (every enclosing cgroup's `full` memory pressure under 10% over a minute,
      and 1.5 GiB for each job above the cap, at least 32 GiB, both available and left below the
-     cgroups' limits: 72 GiB for a 64-job boost), less what the others' reservations take beyond
-     the budget, never below the cap. With less memory the boost is as wide as the memory pays for
+     cgroups' limits: 72 GiB for a 64-job boost), less what the others' reservations and its
+     own lookahead helpers' take beyond the budget, never below the cap. With less memory the boost is as wide as the memory pays for
      (49 jobs on 50 GiB) and widens later as below. Until 25 Dec 2026 any boost started on 32 GiB,
-     so a 64-job one would have relied on the 8 GiB fallback (ref-563). Any other task, while a critical lease holds more than the cap (or has
-     not built yet, or may still widen, below), gets half of what that leaves of the budget, no more than the budget has left,
+     so a 64-job one would have relied on the 8 GiB fallback (ref-563). Any other task, while a critical lease holds more than the cap (or may
+     still widen, below: a preparation from its start, the head's own task from its first build, so
+     that its agent's work before that narrows nobody), gets half of what that leaves of the budget, no more than the budget has left,
      at least 4 and at most the cap: 32 + 8 + 8 with the defaults, and its lookahead budget shrinks
      in proportion and to what the others' reservations leave (with the defaults 4 helpers at 1 job
      beside a boost alone). A worker that was already building at 16
@@ -610,7 +615,14 @@ continued has `continued: true`, and each continuation's prompt is kept under th
      lookahead plan whose reservation cannot be written gets one helper at one job. Boosting off, a
      fallback or unreadable memory stop new boosts only: another task still narrows beside a boost
      whose compilers may be running.
-   - A critical preparation's build refused its boost starts widenable instead: its Lake pool is
+   - Two tasks can be critical at once: the head's repair beside a preparation still running. Only one is
+     boosted, the first whose build asks for it, and it keeps its reservation until its task ends. The
+     other builds at the cap, not at the share beside a boost, and widens once the first has ended.
+     This is rare: the preparation is withdrawn when the head fails CI.
+     Until it builds, a critical task holds the cap, so it takes no running boost away; its own
+     reservation may narrow that boost to what the budget leaves (64 to 56 jobs when a third worker
+     holds 8).
+   - A critical task's build refused its boost starts widenable instead: its Lake pool is
      `critical_lean_jobs` behind a slot `limit` at the cap, and its lease says `widen`, so the others'
      new builds take the share beside a boost while it runs at 16. The memory watch (below) raises
      `limit` to what the others' reservations leave, within the pool, as soon as a boost could start
@@ -630,12 +642,12 @@ continued has `continued: true`, and each continuation's prompt is kept under th
      as its current modules finish. A Lean started by a slot holder runs under its holder's slot
      (`TAUCETI_LEAN_SLOT_HELD`), so nested compilers never wait for each other; a lock error that is
      not contention runs Lean without a slot rather than wait.
-   - While the critical preparation runs, the worker samples memory every 10 s. When it is tight
+   - While a critical task runs, its worker samples memory every 10 s. When it is tight
      (under 8 GiB available, a cgroup's `full` pressure over 10 s at 50%, or at 40% in three samples
      in a row; systemd-oomd kills a repair unit when the repair slice is above 80% for 30 s), `limit`
-     drops to the cap at once and `lean-jobs/fallback.json` keeps later critical preparations at the
-     cap until 30 minutes after the last sample at 40% or tight that the fallen-back preparation's
-     watch took (a later preparation starts a boost only at under 10% pressure over a minute and
+     drops to the cap at once and `lean-jobs/fallback.json` keeps later critical tasks at the
+     cap until 30 minutes after the last sample at 40% or tight that the fallen-back task's
+     watch took (a later task starts a boost only at under 10% pressure over a minute and
      the memory above). A single sample at 40% is not
      enough: on tauchonki2 such one-off readings ended 12 of 39 boosts (6 to 10 Dec), while each
      oomd kill followed minutes of climbing pressure. Three samples in a row missing either
@@ -645,7 +657,7 @@ continued has `continued: true`, and each continuation's prompt is kept under th
      `repair_lean_job_budget` narrows it to what they now allow. A `limit` write that fails is
      retried at every sample. The compilers already running finish their current modules, so memory
      recovers as they do, not at once.
-   - The preparation that fell back stays at the cap until its watch has seen 30 minutes of calm
+   - The task that fell back stays at the cap until its watch has seen 30 minutes of calm
      samples (both memory figures read, none tight or at 40%) and no `fallback.json` is in force,
      and `critical_lean_jobs` is on. Its lease stops saying `widen` at the next sample after the
      fallback, and builds it starts meanwhile are widenable ones held at the cap. After the calm its
@@ -1519,7 +1531,8 @@ waits stops waiting and runs no check (`checks.cancelled`); one stopped or losin
 checks run stops them and releases the lock, since nobody reads their result. A lock file that cannot
 be opened is logged and recorded, and the checks then run without it rather than stop every repair.
 
-Tasks on the queue's critical path wait with priority (`repair_task.heavy_check_priority`, ref 330):
+Tasks on the queue's critical path wait with priority (`repair_task.heavy_check_priority`, ref 330,
+the same rule as the Lean job budget's above):
 the preparation of the next head's pre-rebased chain and the head's own repair or rebase conflict,
 but not the head's proactive parallel check or an own-base preparation. A priority waiter holds a
 shared flock on `heavy-checks.lock.priority` beside the lock while it waits; a waiter without

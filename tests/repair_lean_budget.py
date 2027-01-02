@@ -413,6 +413,143 @@ class Leases(unittest.TestCase):
             self.assertEqual(self.capped(budget.build_env(16)), 16)
         self.assertEqual(len(list(self.root.glob("worker-*.lock"))), 3)
 
+    def write_other(self, pid, **record):
+        """Replace the lease record of a worker made with ``other``."""
+        (self.root / f"worker-{pid}.json").write_text(json.dumps(record))
+
+    def test_a_critical_task_that_has_not_built_leaves_another_ones_boost(self):
+        """A head task may spend hours with its agent before its first build: the preparation beside it
+        keeps its boost."""
+        with self.lease(task(critical_jobs=64, host_jobs=80), critical=True):
+            waiting = self.own()
+        self.assertEqual(budget.grant(16, False, 64, 80, [waiting, IDLE], True), 8, "beside a preparation")
+        self.other(101, critical=False, jobs=0)
+        self.other(102, critical=False, jobs=0)
+        with self.lease(task(critical_jobs=64, host_jobs=80), critical=True) as lease:
+            env = budget.build_env(16)
+            self.assertEqual(self.capped(env), 64)
+            self.write_other(101, **waiting)
+            lease.check(dict(ROOMY))
+            self.assertEqual(self.capped(env), 64, "the running boost stays")
+            self.assertEqual(self.capped(budget.build_env(16)), 64, "and so does its next build's")
+
+    def test_of_two_critical_tasks_one_is_boosted_and_the_other_follows(self):
+        """Guards existing behaviour: a second critical task builds at the cap beside a boost and widens
+        when the first task ends."""
+        self.other(101, critical=True, jobs=64)
+        self.other(102, critical=False, jobs=0)
+        with self.lease(task(critical_jobs=64, host_jobs=80), critical=True) as lease:
+            env = budget.build_env(16)
+            lease.check(dict(ROOMY))
+            self.assertEqual(self.capped(env), 16, "never two boosts")
+            self.write_other(101, critical=False, jobs=0)
+            lease.check(dict(ROOMY))
+            self.assertEqual(self.capped(env), 64)
+
+    def test_the_others_narrow_for_the_heads_task_only_once_it_builds(self):
+        """While the head's agent works the others keep the cap. Its first build then takes what two
+        full builds leave, and widens as their tasks end and later ones start narrower."""
+        self.other(101, critical=False, jobs=16)
+        self.other(102, critical=False, jobs=16)
+        head = SimpleNamespace(kind="rebase_conflict", diagnostics=[], **vars(task(critical_jobs=64, host_jobs=80)))
+        with (
+            patch.dict(os.environ, {budget.DIR_VARIABLE: str(self.root)}),
+            patch.object(repair_sandbox, "lean_jobs", return_value=16),
+            repair_task.lean_budget_lease(head) as lease,
+        ):
+            self.assertEqual(budget.agent_jobs(16), 16)
+            self.assertEqual(budget.grant(16, False, 64, 80, [self.own(), {"jobs": 16}], True), 16)
+            budget.plan_lookahead(16, 24, lambda per_build, jobs: (jobs - per_build, 1))
+            self.assertEqual(budget.grant(16, False, 64, 80, [self.own(), {"jobs": 16}], True), 16, "with helpers")
+            lease.helpers = 0  # a repair has none
+            budget.memory_sample.return_value = {**ROOMY, "available": 20 * GIB}
+            env = budget.build_env(16)
+            self.assertEqual(self.capped(env), 16)
+            self.assertEqual(budget.grant(16, False, 64, 80, [self.own(), IDLE], True), 8, "a refused boost counts")
+            budget.memory_sample.return_value = dict(ROOMY)
+            for jobs, limit in (((16, 16), 48), ((16, 8), 56), ((8, 8), 64)):
+                self.write_other(101, critical=False, jobs=jobs[0])
+                self.write_other(102, critical=False, jobs=jobs[1])
+                lease.check(dict(ROOMY))
+                self.assertEqual(self.capped(env), limit, jobs)
+
+    def test_a_boost_narrows_to_fit_a_second_critical_task_and_a_third_worker(self):
+        """Guards existing behaviour: the watch keeps the host's total in the budget."""
+        self.idle_others()
+        with self.lease(task(critical_jobs=64, host_jobs=80), critical=True) as lease:
+            env = budget.build_env(16)
+            self.write_other(201, critical=True, jobs=16, boosted=False, widen=True)
+            lease.check(dict(ROOMY))
+            self.assertEqual(self.capped(env), 64, "the two fit")
+            self.write_other(202, critical=False, jobs=8)
+            lease.check(dict(ROOMY))
+            self.assertEqual(self.capped(env), 56)
+
+    def test_an_older_workers_critical_task_that_has_not_built(self):
+        """Its lease says ``jobs`` None and has no ``boosted``: unknown, so no boost beside it until it
+        says more."""
+        old = {"critical": True, "jobs": None, "widen": True}
+        for lease in (old, {"critical": True}):
+            self.assertFalse(budget.boosted(lease, 16))
+        self.assertTrue(budget.boosted({"critical": True, "jobs": 64}, 16))
+        self.idle_others()
+        with self.lease(task(critical_jobs=64, host_jobs=80), critical=True) as lease:
+            env = budget.build_env(16)
+            self.write_other(201, **old)
+            lease.check(dict(ROOMY))
+            self.assertEqual(self.capped(env), 16)
+            self.write_other(201, **{**old, "jobs": 16})
+            lease.check(dict(ROOMY))
+            self.assertEqual(self.capped(env), 64)
+
+    def test_the_lookaheads_mathlib_replay_takes_no_boost(self):
+        from tauceti_queue import repair_lookahead
+
+        self.idle_others()
+        ahead = SimpleNamespace(
+            cfg=SimpleNamespace(lake=["lake"]),
+            task=task(critical_jobs=64, host_jobs=80),
+            worktree=self.root,
+            logdir=self.root,
+            env_lake={repair_sandbox.LEAN_JOBS_VARIABLE: "16"},
+        )
+        ahead.task.onto = "a" * 40
+        with (
+            self.lease(ahead.task, critical=True) as lease,
+            patch.object(repair_lookahead, "git"),
+            patch.object(repair_lookahead, "log"),
+            patch.object(repair_sandbox, "sandbox_argv", return_value=["true"]) as sandbox,
+            patch.object(repair_sandbox, "disabled", return_value=False),
+        ):
+            repair_lookahead.Lookahead._cache_packages(ahead)
+            self.assertEqual(sandbox.call_args.kwargs["extra_env"], {"LEAN_NUM_THREADS": "16"})
+            self.assertEqual((lease.grants, lease.jobs), ([], 0))
+
+    def test_lookahead_helpers_are_not_a_boost(self):
+        """A head rebase holds 16 jobs and its helpers' 8: no boost, so the preparation beside it may
+        still have one. Counted as one, it would keep both tasks at the cap when neither is boosted."""
+        rebase = task(critical_jobs=64, host_jobs=80)
+        with self.lease(rebase, critical=True):
+            self.assertEqual(budget.plan_lookahead(16, 24, lambda per_build, jobs: (jobs - per_build, 1)), (8, 1))
+            held = self.own()
+        self.assertEqual(held["jobs"], 24)
+        self.other(101, critical=True, jobs=24)
+        self.write_other(101, **held)
+        self.other(102, critical=False, jobs=0)
+        with self.lease(task(critical_jobs=64, host_jobs=80), critical=True):
+            self.assertEqual(self.capped(budget.build_env(16)), 80 - 24)
+
+    def test_a_critical_rebase_counts_its_own_helpers_in_the_budget(self):
+        self.other(101, critical=False, jobs=16)
+        self.other(102, critical=False, jobs=0)
+        with self.lease(task(critical_jobs=64, host_jobs=80), critical=True) as lease:
+            budget.plan_lookahead(16, 24, lambda per_build, jobs: (jobs - per_build, 1))
+            env = budget.build_env(16)
+            self.assertEqual(self.capped(env), 80 - 16 - 8)
+            lease.check(dict(ROOMY))
+            self.assertEqual(self.capped(env), 80 - 16 - 8, "nor does the watch widen past it")
+            self.assertEqual(self.own()["jobs"] + 16, 80)
+
     def test_other_tasks_narrow_while_a_boost_runs(self):
         self.other(101, critical=True, jobs=32)
         with self.lease(critical=False):
@@ -448,7 +585,7 @@ class Leases(unittest.TestCase):
         self.memory.start()
         with self.lease(critical=True):
             self.assertEqual(self.capped(budget.build_env(16)), 16)
-        self.assertIn("critical prepare builds at 16", self.said.call_args_list[0].args[0])
+        self.assertIn("critical task builds at 16", self.said.call_args_list[0].args[0])
 
     def test_tight_memory_narrows_the_running_build_and_holds_every_worker_back(self):
         self.idle_others()
@@ -880,6 +1017,16 @@ class Leases(unittest.TestCase):
                 self.assertEqual(budget.build_env(16)["LEAN_NUM_THREADS"], "16")
             self.assertEqual(lease.jobs, 0)
 
+    def test_a_first_build_that_cannot_be_published_narrows_nobody_later(self):
+        self.idle_others()
+        with budget.Lease(task(), 16, self.root, critical=True, early=False, watch=False) as lease:
+            with patch.object(lease, "_publish", side_effect=OSError("disk full")):
+                budget.build_env(16)
+            budget.plan_lookahead(16, 24, lambda per_build, jobs: (jobs - per_build, 1))
+            self.assertFalse(self.own()["widen"], "published by the lookahead's plan, with no build to widen")
+            budget.build_env(16)
+            self.assertTrue(self.own()["widen"])
+
     def test_a_narrowed_task_shrinks_its_lookahead_and_reserves_it(self):
         from tauceti_queue import repair_lookahead
 
@@ -1090,15 +1237,23 @@ class Settings(unittest.TestCase):
             client.renew(current)
         self.assertEqual(budget.settings(current), (0, 48))
 
-    def test_the_critical_prepare_is_the_next_heads_pre_rebased_preparation(self):
-        prepare = SimpleNamespace(kind="prepare", extra={"pre_rebased": {"source": "a"}}, task_id="1")
-        own_base = SimpleNamespace(kind="prepare", extra={}, task_id="2")
-        repair_kind = SimpleNamespace(kind="repair", extra={}, task_id="3")
+    def test_the_critical_tasks_are_the_heavy_check_locks_priority_tasks(self):
+        def lease(kind, *diagnostics, **extra):
+            return repair_task.lean_budget_lease(
+                SimpleNamespace(kind=kind, extra=extra, task_id="1", diagnostics=list(diagnostics))
+            )
+
         with patch.dict(os.environ, {budget.DIR_VARIABLE: "off"}):
-            self.assertTrue(repair_task.lean_budget_lease(prepare).critical)
-            self.assertFalse(repair_task.lean_budget_lease(own_base).critical)
-            self.assertFalse(repair_task.lean_budget_lease(repair_kind).critical)
-            self.assertIsNone(repair_task.lean_budget_lease(prepare).root)
+            self.assertTrue(lease("prepare", pre_rebased={"source": "a"}, background=True).critical)
+            self.assertTrue(lease("repair").critical, "the head's required repair")
+            self.assertTrue(lease("rebase_conflict").critical, "the head's rebase")
+            self.assertFalse(lease("prepare", background=True).critical, "on the batch's own base")
+            self.assertFalse(lease("pre_rebase", background=True).critical)
+            self.assertFalse(lease("rebase_conflict", background=True).critical, "an open batch's rebase")
+            self.assertFalse(lease("repair", background=True).critical, "an evicted batch's retained repair")
+            for kind in ("parallel_check", "admission_predictions"):
+                self.assertFalse(lease("repair", {"kind": kind, "proactive": True}).critical, "beside staging")
+            self.assertIsNone(lease("repair").root)
 
 
 if __name__ == "__main__":

@@ -706,16 +706,17 @@ succeeds before then continues the claim.
   build and the helpers' builds together: the serial build keeps `TAUCETI_REPAIR_LEAN_JOBS` and the
   helpers share the rest, which caps both their number and each one's jobs (by default 8 helpers at
   1 job each; decisions 219 and 231).
-- **Host-wide Lean job budget.** The next head's pre-rebased preparation builds at up to
-  `critical_lean_jobs` (32) Lean jobs while the other workers' builds narrow to their share of
-  `repair_lean_job_budget` (48), with memory watched (decision 330, option A; [repair-task.md](repair-task.md),
+- **Host-wide Lean job budget.** The next head's pre-rebased preparation, or the head's own required
+  repair or rebase conflict, builds at up to `critical_lean_jobs` (32) Lean jobs while the other
+  workers' builds narrow to their share of `repair_lean_job_budget` (48), with memory watched (decision 330, option A; [repair-task.md](repair-task.md),
   "Host-wide Lean job budget"). Turn it off without a deploy with
   `uv run tauceti-queue settings set critical_lean_jobs 0`: the next renewal (within 15 s for a
-  preparation) plus the worker's next 10 s memory check lowers a running boosted build's limit to
+  preparation, a third of `claim_ttl_seconds`, 5 min, for the head's task) plus the worker's next
+  10 s memory check lowers a running boosted build's limit to
   16, its extra compilers finish their current modules, and every later build stays at 16. The workers'
   leases, the boosted build's slot `limit` and any memory fallback (`fallback.json`, with its reason and
   `until`) are in `~/TauCetiQueue-data/lean-jobs/`; deleting `fallback.json` ends a fallback early. The
-  worker journals log `[lean-budget]` lines: a critical preparation that builds at 16 and why, a
+  worker journals log `[lean-budget]` lines: a critical task that builds at 16 and why, a
   fallback and its reason, and each task's grants with the lowest memory available and the highest
   memory pressure its watch saw.
   Each worker takes its lease when it starts, and a boost starts only once both other repair workers
