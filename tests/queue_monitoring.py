@@ -209,7 +209,7 @@ url = "https://private.invalid"
         self.assertEqual(history["releases_since_submission"], 0)
         self.assertEqual(len(history["recent_releases"]), 4)
 
-        # Only open tasks carry a history, and at most RECENT_RELEASES releases.
+        # At most RECENT_RELEASES releases.
         with patch.object(monitoring, "RECENT_RELEASES", 2):
             self.assertEqual(
                 len(
@@ -219,8 +219,14 @@ url = "https://private.invalid"
                 ),
                 2,
             )
+        # A finished task keeps its history while there is room beside the open ones.
         self.controller.store.update("tasks", {"id": task_id}, state="superseded")
-        self.assertNotIn("claim_history", next(t for t in self.export()["tasks"] if t["id"] == str(task_id)))
+        finished = next(t for t in self.export()["tasks"] if t["id"] == str(task_id))["claim_history"]
+        self.assertEqual(finished, history)
+        self.controller._create_task(batch, "repair", batch["base"], [], self.clock())
+        with patch.object(monitoring, "HISTORY_TASKS", 1):
+            shown = {t["state"] for t in self.export()["tasks"] if "claim_history" in t}
+        self.assertEqual(shown, {"open"}, "open tasks first")
 
     def test_recent_releases_are_newest_released_first(self):
         # Releases are ordered by release time, not by claim id, and a long worker-supplied reason is

@@ -45,9 +45,10 @@ MAX_CONDITIONS = 100
 # The live projection's encoded size target, inside the receiver's 15 MB snapshot budget.
 PROJECTION_BUDGET = 12_000_000
 DETAIL = ("members", "attempts", "tasks", "events")
-# An open task's claim history (docs/queue/monitoring.md, "Open task attempts"): its newest releases
-# shown, the open tasks summarized, and the release reasons published by name. A release reason is
-# the worker's or controller's code; any other text (the release API takes a string) is "other".
+# A task's claim history (docs/queue/monitoring.md, "Task attempts"): its newest releases shown, the
+# tasks summarized (open ones first, then the newest finished), and the release reasons published by
+# name. A release reason is the worker's or controller's code; any other text (the release API takes a
+# string) is "other".
 RECENT_RELEASES = 5
 HISTORY_TASKS = 100
 RELEASE_REASONS = frozenset(
@@ -489,17 +490,18 @@ class TaskObservations:
 
 
 def claim_history(rows, tasks):
-    """Each open task's claims, submissions and newest releases, for telling a working repair from a
-    looping one. Indexed read-only queries per snapshot over the open tasks: one for their newest
+    """The claims, submissions and newest releases of each open task, for telling a working repair from a
+    looping one, and of the newest finished ones, for the time their claims took: HISTORY_TASKS in
+    all. Indexed read-only queries per snapshot over those tasks: one for their newest
     submission (`submissions_task`), then per task, on `claims_batch` (batch, release time), the count
     of releases since that submission (or the task's opening) and the ids of the newest
     RECENT_RELEASES, whose rows alone are then read. No query sorts or returns a whole release
     history or an arbitrary release reason: a reason outside RELEASE_REASONS becomes "other" inside
     SQLite. Claim tokens, workers' release errors and submission reasons stay private."""
-    open_tasks = [t for t in tasks if t["state"] == "open"][:HISTORY_TASKS]
-    if not open_tasks:
+    listed = sorted(tasks, key=lambda t: (t["state"] != "open", -t["id"]))[:HISTORY_TASKS]
+    if not listed:
         return {}
-    ids = [t["id"] for t in open_tasks]
+    ids = [t["id"] for t in listed]
     marks = ",".join("?" * len(ids))
     submitted = {
         r["task_id"]: r["at"]
@@ -510,7 +512,7 @@ def claim_history(rows, tasks):
     reasons = sorted(RELEASE_REASONS)
     delivered = sorted(DELIVERED)
     result = {}
-    for task in open_tasks:
+    for task in listed:
         last = submitted.get(task["id"])
         since = last if last is not None else task["created_at"]
         [counted] = rows(
